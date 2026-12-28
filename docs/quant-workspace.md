@@ -172,7 +172,7 @@ src/quant/
    - 主系统 `qmt_export.py` 实现同一 `DataSource` 协议，仅在 `.fin` 与 `sha256` 校验通过后读取，自动核验终端 `volume` 单位（手/股）。数据仅限本人本机自用，严禁对外转发。
 4. **数据集分工与兜底合并**：
    - `raw/{provider}/{dataset}/` 按来源严格隔离存档，互不覆盖。
-   - 通过 `config/sources.yaml` 为每个数据集声明 `primary`、`fallback`、`verify_with`：
+   - 通过 `config/sources.yaml` 为每个数据集声明 `primary`、`fallback`、`daily_verify` 与 `missing_policy`：
      - 历史研究主库（Tushare）：`trade_cal`、`stock_basic(L/D/P 全量含退市)`、`namechange(重建历史 ST 区间)`、`daily`、`adj_factor`、`dividend`、`daily_basic`、`stk_limit`、`suspend_d`、`index_daily`、`index_weight`；
      - 盘前状态 / 盘中实时 / 盘后当日校验首选（QMT `qmt_export`）：当日涨跌停与停牌校验、盘后当日未复权日线对账（零反爬、与实盘柜台一致）、模拟盘实时行情；
      - 免费补充与离线备选源（AKShare）：Tushare 2,000 积分受限接口的替代（如行业分类，显式标记 `industry_pit_quality: current_snapshot_approx`），以及 QMT 未开机时的盘后快照对账与模拟盘行情备选。

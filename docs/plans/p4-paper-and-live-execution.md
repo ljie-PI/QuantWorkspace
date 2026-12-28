@@ -109,12 +109,12 @@ class TargetFilePackage(BaseModel):
     content_sha256: str                     # 排除本字段后的 canonical JSON sha256
 ```
 
-**原子写入协议**（主系统写目标包与客户端写快照均严格遵守）：
+**原子写入协议**（主系统写目标包与客户端写快照均严格遵守，与 Phase 1 `p1 §2.5` 共用同一 `.fin` JSON Schema）：
 1. 序列化 canonical JSON 写入同目录隐藏文件 `.tmp-<name>.json`；
 2. 执行 `f.flush()` + `os.fsync(f.fileno())`；
 3. 调用 `os.replace(tmp_path, final_path)` 原子改名；
-4. 同法原子写入同名 `.fin` 标志文件（内容含 `content_sha256` 与写入时间）；
-5. 读端只在检测到 `.fin` 且 `content_sha256` 校验一致时才受理。
+4. 同法原子写入同名 `<final_filename>.fin` JSON（字段：`schema_version`、`file`、`sha256`、`bytes`、`rows: null`、`exported_at`、`producer`、`terminal_version`）；
+5. 读端只在检测到 `.fin` 且 `sha256` 校验一致时才受理。
 
 ### 2.2 SQLite（WAL）状态机与防重表（`state.py`）
 
@@ -132,7 +132,7 @@ class TargetFilePackage(BaseModel):
 ### 2.3 QMT 内置策略与 PTrade 薄脚本规范
 
 #### QMT 内置策略（`brokers/qmt_builtin/qmt_target_follower.py`）
-- **零第三方依赖**：仅用 QMT 内置 Python 标准库（`json`, `os`, `hashlib`, `datetime`, `pathlib`）及原生策略 API（`passorder`, `get_trade_detail_data`, `run_time`）。
+- **零第三方依赖 + 兼容旧版内置 Python（`>=3.6`）**：仅用 Python 标准库（`json`, `os`, `hashlib`, `datetime`）及原生策略 API（`init`/`handlebar`/`passorder`/`get_trade_detail_data`/`run_time`），不使用 3.10+ 语法；交换目录按旁路配置 `qmt_bridge_config.json`（或 `~/.quant_qmt_bridge.json`）→ 环境变量 → 顶部常量三级加载。
 - **主线程安全**：所有文件扫描、下单与快照导出全部在 `run_time` 回调主线程内完成，**禁止**开后台线程调用 `ContextInfo`，不监听任何网络端口，不导入 `xtquant`。
 - **端内执行步骤**：
   1. 定时写 `heartbeat.json`（含当前时间与账号状态）；

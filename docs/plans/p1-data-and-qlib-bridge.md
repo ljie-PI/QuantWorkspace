@@ -25,7 +25,7 @@
 1. `uv run pytest tests/data` 在无网络、无 token 下 100% 通过（使用录制 Fixture 与合成数据）；
 2. 质检拦截测试通过：单位错乱（手/股、千元/元）、OHLC 倒挂、当日股票覆盖骤降、主备收盘价超 1 分钱、复权因子跨源混拼均能稳定拦截报错；
 3. PIT 测试通过：已退市股票在退市前仍入选历史股票池；历史上曾 ST 后摘帽的股票只在 ST 区间内被剔除；篡改 `T` 日之后的复权因子或价格不改变 `T` 日的 PIT 后复权序列；
-4. 在线验收（人工执行）：用真实 2,000 积分 token 跑通 `quant data probe`、增量拉取最近 10 个交易日全市场数据、跑通 `quant data check` 与 `quant data export-qlib`，验证导出目录结构合法。
+4. 在线与真机验收（人工执行）：① 用真实 2,000 积分 token 跑通 `quant data probe`、增量拉取最近 10 个交易日全市场数据、跑通 `quant data check` 与 `quant data export-qlib`；② 在本地真实 QMT 终端运行一次 `qmt_exporter_script.py` 盘前与盘后导出，核验 `qmt_meta.json` 中的 `python_version`/`terminal_version`/`volume_unit`、`get_instrumentdetail`/`get_full_tick` 实际字段映射与 `qmt_export.py` `.fin`/`sha256` 校验全通过。
 
 ---
 
@@ -84,15 +84,16 @@ tests/
 ### 2.0 `core/` 冻结领域契约（T1.1 精确落地，下游只引用不自造）
 
 #### 1. 证券 ID、板块枚举与推导规则（`core/models.py`）
-- **`InstrumentId`**：格式 `^(XSHG|XSHE|XBSE):[0-9]{6}$`，提供 `normalize_instrument_id(raw: str) -> str`（支持 `600000.SH` / `SH600000` / `sh600000` / `XSHG:600000` 等标准互转）与 `to_qlib_symbol(instrument_id: str) -> tuple[str, str]`（返回 `(大写清单名, 小写目录名)`，如 `("SH600000", "sh600000")`）。
+- **`InstrumentId`**：定义为 Pydantic 校验类型别名 `InstrumentId = Annotated[str, AfterValidator(normalize_instrument_id)]`，规范格式 `^(XSHG|XSHE|XBSE):[0-9]{6}$`；提供 `normalize_instrument_id(raw: str) -> str`（支持 `600000.SH` / `SH600000` / `sh600000` / `XSHG:600000` 等标准互转）与 `to_qlib_symbol(instrument_id: str) -> tuple[str, str]`（返回 `(大写清单名, 小写目录名)`，如 `("SH600000", "sh600000")`）。
 - **`Board = Literal["main", "chinext", "star", "bse"]`** 与 `derive_board(exchange: str, symbol: str, tushare_market: str | None = None) -> Board`：
-  1. 若提供 `tushare_market`：`"主板"` / `"中小板"` → `"main"`，`"创业板"` → `"chinext"`，`"科创板"` → `"star"`，`"北交所"` → `"bse"`；
-  2. 以 `(exchange, symbol 前缀)` 交叉校验（未提供 `tushare_market` 时直接按前缀推导）：
+  1. 已知 `tushare_market` 映射表：`{"主板": "main", "中小板": "main", "创业板": "chinext", "科创板": "star", "北交所": "bse"}`；**未列出的标签（如 Tushare `market="CDR"` 或 `None`/空串）不视为冲突，直接按下方前缀推导**；
+  2. 按 `(exchange, symbol 前缀)` 推导并校验：
      - `exchange == "XBSE"` 或前缀 `43`/`83`/`87`/`88`/`92` → `"bse"`；
-     - `exchange == "XSHG"` 且前缀 `688`/`689`（含科创板 CDR）→ `"star"`；
+     - `exchange == "XSHG"` 且前缀 `688`/`689`（含科创板 CDR，如 `689009.SH`）→ `"star"`；
      - `exchange == "XSHE"` 且前缀 `300`/`301` → `"chinext"`；
      - `exchange == "XSHG"` 且前缀 `600`/`601`/`603`/`605`，或 `exchange == "XSHE"` 且前缀 `000`/`001`/`002`/`003` → `"main"`；
-  3. 无法识别或 `tushare_market` 与代码前缀明显冲突 → 抛 `QuantError(code="CFG_INVALID")`，禁止静默回落默认值。
+  3. 当已知 `tushare_market` 映射结果与前缀推导矛盾、或前缀本身无法识别时 → 抛 `QuantError(code="CFG_INVALID")`，禁止静默回落默认值。
+  4. **B 股过滤（`sources/tushare.py`）**：`fetch_stock_basic()` 必须请求 `curr_type` 字段，在调用 `derive_board` 前**先过滤排除 `curr_type != "CNY"` 及 B 股前缀 `900`/`200`**（记录跳过数量），避免少量 B 股导致整表抛 `CFG_INVALID`；`probe` 时同步确认实际样本是否含 B 股。
 
 #### 2. 核心 Pydantic v2 模型（`core/models.py`）
 
@@ -102,10 +103,11 @@ Board = Literal["main", "chinext", "star", "bse"]
 AvailabilityBasis = Literal["observed", "estimated"]
 QualityLayer = Literal["layer1", "layer2", "layer3"]
 QualityStatus = Literal["pass", "warning", "blocked"]
+InstrumentId = Annotated[str, AfterValidator(normalize_instrument_id)]
 
 class BarRecord(BaseModel):
     trade_date: date
-    instrument_id: str                  # 已校验 InstrumentId
+    instrument_id: InstrumentId
     open: float                         # 未复权原价，CNY
     high: float
     low: float
@@ -116,11 +118,13 @@ class BarRecord(BaseModel):
     source: str                         # "tushare" | "qmt_export" | "akshare"
 
 class DividendEvent(BaseModel):
-    instrument_id: str
+    instrument_id: InstrumentId
+    end_date: date | None = None        # 分红年度/报告期（配合 ex_date 区分中报/年报分红）
     ann_date: date | None = None
     record_date: date | None = None
     ex_date: date                       # 除权除息日（必填）
-    pay_date: date | None = None        # 缺失时账本按配置回退 ex_date
+    pay_date: date | None = None        # 现金派息到账日（缺失时账本回退 ex_date）
+    div_listdate: date | None = None    # 红股/送转股上市可卖日（Phase 3 账本优先据此结转可卖量）
     cash_div_per_share: Decimal         # 每股税前现金股息（CNY/股）
     bonus_ratio: Decimal                # 每股送转总比例 = 送股 + 转增（如 10送2转3 → Decimal("0.5")）
     source: str
@@ -185,7 +189,8 @@ class RunMeta(BaseModel):
 
 #### 3. 分红字段口径（`T1.2` 采集与 `T1.4`/`T1.5`/Phase 3 统一遵守）
 - **`cash_div_per_share`**：**每股税前现金股息（CNY/股）**。
-  - Tushare `dividend` 接口：**严格过滤 `div_proc == '实施'` 且 `ex_date` 非空**（排除未实施的“预案/股东大会通过”行，防止重复记账），取 `cash_div_tax`（本身已是每股税前元）；
+  - Tushare `dividend` 接口：**严格过滤 `div_proc == '实施'` 且 `ex_date` 非空**（排除未实施的“预案/股东大会通过”行，防止重复记账），取 `cash_div_tax`（本身已是每股税前元），并同步保留 `end_date`（分红年度）与 `div_listdate`（红股上市可卖日）；
+  - **分页与去重策略**：Tushare `dividend` 单次返回上限 2,000 行，必须按时间片或 `limit=2000, offset=0, 2000, ...` 循环分页直至 `len(page) < limit`，按业务键 `(instrument_id, end_date, ex_date)` 跨页去重（离线单测以 `page_size=2`、相邻页重叠 1 条验证去重）；
   - AKShare 对应分红接口若给的是“每 10 股派 X 元”，必须在 `sources/akshare.py` 边界除以 `10` 转为每股税前元。
 - **`bonus_ratio`**：**每股送股与转增合并总比例**。
   - Tushare 取 `stk_div`（若为空则取 `coalesce(stk_bo_rate, 0) + coalesce(stk_co_rate, 0)`，如 10 送 2 转 3 存 `0.5`）；
@@ -280,7 +285,7 @@ data_store/
 │   ├── daily_basic/year=YYYY/part.parquet # trade_date, instrument_id, turnover_rate, circ_mv_cny, total_mv_cny, pe_ttm, pb, source
 │   ├── stk_limit/year=YYYY/part.parquet   # trade_date, instrument_id, up_limit, down_limit, source
 │   ├── suspend/year=YYYY/part.parquet     # trade_date, instrument_id, suspend_type, source
-│   ├── dividend.parquet                # instrument_id, ann_date, record_date, ex_date, pay_date, cash_div_per_share, bonus_ratio, source
+│   ├── dividend.parquet                # instrument_id, end_date, ann_date, record_date, ex_date, pay_date, div_listdate, cash_div_per_share, bonus_ratio, source
 │   ├── index_daily.parquet             # trade_date, index_id, open, high, low, close, source
 │   ├── industry_map.parquet            # instrument_id, industry_l1, effective_from, effective_to, pit_quality, source
 │   ├── quality_log.parquet             # trade_date, layer, status, blocker_count, warning_count, checked_at, available_at, availability_basis, report_uri
@@ -290,19 +295,21 @@ data_store/
 
 ### 2.3 Tushare 2,000 积分 + QMT 内置导出 + AKShare 路由配置（`config/sources.yaml`）
 
+> 约定：`fallback` 只填可实际拉取的 `DataSource` 名称（`tushare`/`qmt_export`/`akshare`）；缺行后的下游推导策略单独放在 `missing_policy`，Phase 1 `sync.py` 遇到所有源均不可用时仅记 `warning` 日志并跳过（不调用 Phase 3 的 `rules.py`，不因 `missing_policy` 报 `SOURCE_UNSUPPORTED`）。
+
 ```yaml
 datasets:
-  trade_cal:     {primary: tushare, fallback: akshare}
-  stock_basic:   {primary: tushare, fallback: null}       # 退市股依赖 Tushare L/D/P
-  namechange:    {primary: tushare, fallback: null}       # 历史 ST 区间依赖 Tushare
+  trade_cal:     {primary: tushare, fallback: [akshare]}
+  stock_basic:   {primary: tushare, fallback: []}         # 退市股依赖 Tushare L/D/P
+  namechange:    {primary: tushare, fallback: []}         # 历史 ST 区间依赖 Tushare
   daily:         {primary: tushare, fallback: [qmt_export, akshare], daily_verify: [qmt_export, akshare]}
-  adj_factor:    {primary: tushare, fallback: null, forbid_cross_source_mix: true}
-  daily_basic:   {primary: tushare, fallback: null}
-  stk_limit:     {primary: tushare, fallback: [qmt_export, derive_from_rules]}
-  suspend:       {primary: tushare, fallback: [qmt_export, infer_missing_bar]}
-  dividend:      {primary: tushare, fallback: akshare}
-  index_daily:   {primary: tushare, fallback: akshare}
-  industry_map:  {primary: tushare, fallback: akshare}    # 2000 积分若申万历史无权限则自动切 AKShare 并打标
+  adj_factor:    {primary: tushare, fallback: [], forbid_cross_source_mix: true}
+  daily_basic:   {primary: tushare, fallback: []}
+  stk_limit:     {primary: tushare, fallback: [qmt_export], missing_policy: derive_in_backtest}
+  suspend:       {primary: tushare, fallback: [qmt_export], missing_policy: infer_missing_bar}
+  dividend:      {primary: tushare, fallback: [akshare]}
+  index_daily:   {primary: tushare, fallback: [akshare]}
+  industry_map:  {primary: tushare, fallback: [akshare]}  # 2000 积分若申万历史无权限则自动切 AKShare 并打标
 
 tushare:
   max_calls_per_min: 180          # 保守限流，遇频控自动指数退避
@@ -333,18 +340,41 @@ quality:
 
 > 边界约束：严格遵循 ADR-0005，**不安装、不导入 `xtquant` / miniQMT**，仅使用 QMT 客户端内置 Python 标准库与原生 `ContextInfo` 策略 API；导出数据仅限本人本机自用。
 
-#### 客户端薄导出脚本（`src/quant/data/sources/qmt_exporter_script.py`）
-部署在本地 QMT 客户端内置策略中，全部操作在 `run_time` 主线程定时完成，所有文件严格按 `.tmp → flush+fsync → os.replace → .fin` 原子落盘到 `EXPORT_DIR`：
-1. **盘前合约与涨跌停（08:55 执行）**：
-   - 通过 `ContextInfo.get_stock_list_in_sector` 获取当日全市场代码，逐只调 `ContextInfo.get_instrumentdetail(code)` 导出 `qmt_preopen_<YYYYMMDD>.csv` + `.fin`；
-   - 列：`qmt_code, trade_date, pre_close, up_limit, down_limit, instrument_status, is_suspended`。
-2. **盘后当日未复权日线（15:05 执行，支持可选参数批量回补指定历史交易日）**：
-   - 调用 `ContextInfo.get_market_data_ex(['open','high','low','close','volume','amount','preClose'], codes, period='1d', dividend_type='none')`（**必须传 `dividend_type='none'` 强制取未复权原价**），拼合当日 `up_limit/down_limit/is_suspended` 导出 `qmt_daily_<YYYYMMDD>.csv` + `.fin`；
-   - 列：`qmt_code, trade_date, open, high, low, close, pre_close, volume, amount, up_limit, down_limit, is_suspended`。
-3. **盘中/模拟盘实时快照（可选定时，如交易时段每 60 秒或 09:25 开盘后）**：
-   - 调用 `ContextInfo.get_full_tick(codes)` 导出 `qmt_tick_snapshot.csv` + `.fin`（供 Phase 4 模拟盘与盘前价格漂移检查使用）；
-   - 列：`qmt_code, ts, last_price, open, high, low, pre_close, volume, amount, bid1, ask1, stock_status`。
-4. **元信息文件 `qmt_meta.json`**：记录 `terminal_version`、`sector_used`、`volume_unit`（默认 `lot`，按券商终端实测调整）、`last_heartbeat_at`。
+#### 共用 `.fin` 原子标志文件契约（Phase 1 `qmt_export` 与 Phase 4 `TargetFilePackage`/快照统一共用）
+先写 `.tmp-<name>` → `f.flush(); os.fsync(f.fileno())` → `os.replace()` 改名为目标文件 → 同法原子写出同名 `<target_filename>.fin`（UTF-8 JSON）：
+```json
+{
+  "schema_version": "1.0",
+  "file": "qmt_daily_20260706.csv",
+  "sha256": "<hex sha256 of target file raw bytes>",
+  "bytes": 123456,
+  "rows": 5120,
+  "exported_at": "2026-07-06T15:05:02+08:00",
+  "producer": "qmt_exporter",
+  "terminal_version": "unknown"
+}
+```
+（CSV 文件填实际数据行数 `rows`，JSON 目标包/快照文件 `rows` 填 `null`；`producer` 取 `"qmt_exporter"` / `"qmt_follower"` / `"quant_live"`。）
+
+#### 客户端薄导出脚本运行契约（`src/quant/data/sources/qmt_exporter_script.py`）
+- **最低 Python 兼容基线：`>=3.6` 纯标准库**（券商 QMT 内置解释器常为 3.6–3.8：严禁使用 `X | Y`、`list[str]`、`:=`、`match`、`from __future__ import annotations`；`pyproject.toml` 已对其配置 `ruff` 忽略 `UP` 与 `mypy` 豁免）。
+- **QMT 策略入口签名**：提供标准 `init(ContextInfo)`（在其中调用 `ContextInfo.run_time(...)` 注册盘前/盘后/可选盘中定时器）与空实现 `handlebar(ContextInfo)`（全部工作在 `run_time` 主线程回调内完成，禁止后台线程操作 `ContextInfo`）。
+- **`EXPORT_DIR` 与配置加载优先级**（因为 Windows 券商快捷方式启动的 QMT 往往继承不到 Shell 环境变量）：
+  1. 旁路配置文件：优先读脚本同目录 `qmt_bridge_config.json`，次之读 `os.path.expanduser("~/.quant_qmt_bridge.json")`（示例：`{"export_dir": "D:/QuantBridge/qmt", "sectors": ["沪深A股"], "volume_unit": "lot", "enable_intraday_tick": false}`）；
+  2. 回退 `os.environ.get("QUANT_QMT_EXPORT_DIR")`；
+  3. 兜底脚本顶部常量 `DEFAULT_EXPORT_DIR`（粘贴到 QMT IDE 时可直改）。
+- **默认板块范围**：`sectors` 默认 `["沪深A股"]`（与默认排除北交所策略口径一致；若真机需含北交所，在 `qmt_bridge_config.json` 中追加 `"北证A股"` 并核验终端板块名）。
+- **三类导出文件 + `qmt_meta.json`**（全部按上述 `.fin` 协议原子落盘）：
+  1. **盘前合约与涨跌停（08:55 执行）**：
+     - 遍历 `sectors` 调 `ContextInfo.get_stock_list_in_sector` + `ContextInfo.get_instrumentdetail(code)` 导出 `qmt_preopen_<YYYYMMDD>.csv` + `.fin`；
+     - 列：`qmt_code, trade_date, pre_close, up_limit, down_limit, instrument_status, is_suspended`。
+  2. **盘后当日未复权日线（15:05 执行，支持显式 `start_time`/`end_time`/`count` 历史回补函数）**：
+     - 调用 `ContextInfo.get_market_data_ex(['open','high','low','close','volume','amount','preClose'], codes, period='1d', dividend_type='none')`（**必须传 `dividend_type='none'` 强制取未复权原价**），拼合当日 `up_limit/down_limit/is_suspended` 导出 `qmt_daily_<YYYYMMDD>.csv` + `.fin`；
+     - 列：`qmt_code, trade_date, open, high, low, close, pre_close, volume, amount, up_limit, down_limit, is_suspended`。
+  3. **盘中/模拟盘实时快照（可选定时，默认关闭，开启后交易时段每 60 秒或 09:25 执行）**：
+     - 调用 `ContextInfo.get_full_tick(codes)` 导出 `qmt_tick_snapshot.csv` + `.fin`；
+     - 列：`qmt_code, ts, last_price, open, high, low, pre_close, volume, amount, bid1, ask1, stock_status`。
+  4. **元信息文件 `qmt_meta.json`**：记录 `python_version`（`sys.version`）、`terminal_version`、`sectors_used`、`volume_unit`、`last_heartbeat_at`。
 
 #### 主系统读取适配器（`src/quant/data/sources/qmt_export.py`）
 实现 `DataSource` Protocol：

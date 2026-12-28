@@ -59,6 +59,12 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
+[tool.ruff.lint.per-file-ignores]
+# QMT / PTrade 客户端薄脚本需兼容券商内置旧版 Python（>=3.6），禁止 pyupgrade 自动升级为 3.10+ 语法
+"src/quant/data/sources/qmt_exporter_script.py" = ["UP"]
+"src/quant/live/brokers/qmt_builtin/qmt_target_follower.py" = ["UP"]
+"src/quant/live/brokers/ptrade/ptrade_target_follower.py" = ["UP"]
+
 [tool.mypy]
 python_version = "3.12"
 disallow_untyped_defs = true
@@ -69,6 +75,15 @@ warn_unused_ignores = true
 [[tool.mypy.overrides]]
 module = ["tushare.*", "akshare.*", "duckdb.*", "pyarrow.*", "scipy.*", "statsmodels.*", "cvxpy.*", "psutil.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = [
+    "quant.data.sources.qmt_exporter_script",
+    "quant.live.brokers.qmt_builtin.qmt_target_follower",
+    "quant.live.brokers.ptrade.ptrade_target_follower",
+]
+disallow_untyped_defs = false
+check_untyped_defs = false
 ```
 
 ### 3.2 仓库目录约定
@@ -93,6 +108,7 @@ ignore_missing_imports = true
 │   └── live/
 ├── tests/
 │   ├── fixtures/                # 离线小型合成与脱敏录制数据（可零网络复跑）
+│   ├── core/
 │   ├── data/
 │   ├── research/
 │   ├── portfolio/
