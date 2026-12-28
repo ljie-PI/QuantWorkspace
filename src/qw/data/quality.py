@@ -997,8 +997,8 @@ class DataQualityChecker:
                 blocker_rows.append(base_rec)
                 continue
 
-            # Detect genuinely missing prior-day history via DATE columns (not DOUBLE NaN).
-            if prev_daily_date is None or prev_adj_date is None:
+            # Detect genuinely missing prior-day daily history (e.g. first day of store).
+            if prev_daily_date is None:
                 if adj_curr_f is None or adj_curr_f <= 0.0:
                     base_rec["severity"] = "blocker"
                     base_rec["reason"] = "missing_or_invalid_ex_date_adj_factor"
@@ -1009,7 +1009,7 @@ class DataQualityChecker:
                     warning_rows.append(base_rec)
                 continue
 
-            if prev_adj_date < prev_daily_date:
+            if prev_adj_date is None or prev_adj_date < prev_daily_date:
                 base_rec["severity"] = "blocker"
                 base_rec["reason"] = "missing_prev_day_adj_factor"
                 blocker_rows.append(base_rec)
@@ -1688,12 +1688,25 @@ class DataQualityChecker:
         source_names: Sequence[str],
         cache: _Layer3FallbackCache,
     ) -> tuple[str | None, float | None, float | None]:
-        """Fetch fallback raw close for ``(prev_date, trade_date)`` for one anomalous symbol."""
+        """Fetch fallback raw close for ``(prev_date, trade_date)`` across fallback sources.
+
+        Continues through ``source_names`` until both dates are resolved so partial
+        providers (e.g. ``qmt_export`` with ``trade_date`` only) can be completed by a
+        subsequent source (e.g. ``akshare`` for ``prev_date``).
+        """
+        resolved_prev: float | None = None
+        resolved_curr: float | None = None
+        contributing_sources: list[str] = []
+
         for src_name in source_names:
+            if resolved_prev is not None and resolved_curr is not None:
+                break
             adapter = self.sources.get(src_name)
             if adapter is None:
                 continue
 
+            prev_close: float | None = None
+            curr_close: float | None = None
             by_sym_fn = getattr(adapter, "fetch_daily_by_symbol", None)
             if callable(by_sym_fn):
                 try:
@@ -1710,15 +1723,30 @@ class DataQualityChecker:
                         exc.message,
                     )
                     continue
-                prev_close = self._extract_symbol_close_for_date(
-                    df, instrument_id=instrument_id, target_date=prev_date, provider_name=src_name
-                )
-                curr_close = self._extract_symbol_close_for_date(
-                    df, instrument_id=instrument_id, target_date=trade_date, provider_name=src_name
-                )
+                if resolved_prev is None:
+                    prev_close = self._extract_symbol_close_for_date(
+                        df,
+                        instrument_id=instrument_id,
+                        target_date=prev_date,
+                        provider_name=src_name,
+                    )
+                if resolved_curr is None:
+                    curr_close = self._extract_symbol_close_for_date(
+                        df,
+                        instrument_id=instrument_id,
+                        target_date=trade_date,
+                        provider_name=src_name,
+                    )
             else:
+                needed: tuple[tuple[date, bool], ...] = (
+                    (prev_date, resolved_prev is None),
+                    (trade_date, resolved_curr is None),
+                )
                 extracted: list[float | None] = []
-                for target_d in (prev_date, trade_date):
+                for target_d, is_needed in needed:
+                    if not is_needed:
+                        extracted.append(None)
+                        continue
                     cache_key = (src_name, target_d)
                     if cache_key not in cache.daily_by_date:
                         try:
@@ -1744,10 +1772,18 @@ class DataQualityChecker:
                     )
                 prev_close, curr_close = extracted[0], extracted[1]
 
-            if curr_close is not None or prev_close is not None:
-                return src_name, prev_close, curr_close
+            contributed = False
+            if resolved_prev is None and prev_close is not None:
+                resolved_prev = prev_close
+                contributed = True
+            if resolved_curr is None and curr_close is not None:
+                resolved_curr = curr_close
+                contributed = True
+            if contributed and src_name not in contributing_sources:
+                contributing_sources.append(src_name)
 
-        return None, None, None
+        src_label = ",".join(contributing_sources) if contributing_sources else None
+        return src_label, resolved_prev, resolved_curr
 
     def _lookup_fallback_adj_pair(
         self,
@@ -2067,7 +2103,7 @@ class DataQualityChecker:
                 )
                 if curr_bad or prev_bad:
                     close_status = "mismatch"
-                elif verify_curr_close is not None:
+                elif verify_curr_close is not None and verify_prev_close is not None:
                     close_status = "consistent"
                 else:
                     close_status = "fallback_unavailable"

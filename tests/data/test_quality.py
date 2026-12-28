@@ -625,6 +625,61 @@ class TestLayer1HardQualityChecks:
         assert by_inst.loc["XSHG:600000", "severity"] == "blocker"
         assert by_inst.loc["XSHG:600001", "severity"] == "warning"
 
+    def test_ex_dividend_prior_daily_exists_but_no_prior_adj_factor_is_blocker(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        ex_td = date(2026, 7, 6)
+
+        # Prior daily bar exists on t-1, and adj_factor exists on ex_date,
+        # but NO adj_factor row exists prior to ex_date -> MUST be blocker (not warning)!
+        store.write_canonical("daily", _make_clean_daily_rows(prev_td, count=2, base_price=10.0))
+        store.write_canonical("daily", _make_clean_daily_rows(ex_td, count=2, base_price=10.0))
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [ex_td],
+                    "instrument_id": ["XSHG:600000"],
+                    "adj_factor": [1.05],
+                    "source": ["tushare"],
+                }
+            ),
+        )
+        store.write_canonical(
+            "dividend",
+            pd.DataFrame(
+                {
+                    "instrument_id": ["XSHG:600000"],
+                    "end_date": [date(2025, 12, 31)],
+                    "ann_date": [date(2026, 4, 1)],
+                    "record_date": [prev_td],
+                    "ex_date": [ex_td],
+                    "pay_date": [ex_td],
+                    "div_listdate": [None],
+                    "cash_div_per_share": [0.50],
+                    "bonus_ratio": [0.0],
+                    "source": ["tushare"],
+                }
+            ),
+        )
+
+        report = run_layer1(
+            store,
+            ex_td,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "blocked"
+        assert report.blocker_count == 1
+        assert report.warning_count == 0
+        ex_check = next(
+            c for c in report.checks if c.check_id == "layer1_ex_dividend_consistency"
+        )
+        assert ex_check.severity == "blocker"
+        sample_df = pd.read_csv(Path(ex_check.sample_uri or ""))
+        assert sample_df["reason"].tolist() == ["missing_prev_day_adj_factor"]
+
     def test_trade_cal_anchors_coverage_ignores_stray_closed_day_and_flags_closed_bars(
         self, tmp_path: Path
     ) -> None:
@@ -1274,17 +1329,17 @@ class TestLayer3AnomalyReview:
         store.write_canonical("adj_factor", pd.DataFrame(adj_rows))
 
         # Fallback source:
-        #   - 600001 matches raw close=10.00 AND has 10x scaled adj (20.0 -> 26.0, ratio 1.30)
+        #   - 600001 matches raw close on both prev_td and td AND has 10x scaled adj (20 -> 26)
         #   - 688999 disagrees on raw close (7.50 vs 7.00) AND adj ratio (20->22 vs 2->2)
         fallback_src = _FakeVerifySource(
             "akshare",
             daily_by_symbol={
-                "XSHG:600001": pd.DataFrame([_bar(td, "XSHG:600001", 10.00)]).assign(
-                    source="akshare"
-                ),
-                "XSHG:688999": pd.DataFrame([_bar(td, "XSHG:688999", 7.50)]).assign(
-                    source="akshare"
-                ),
+                "XSHG:600001": pd.DataFrame(
+                    [_bar(prev_td, "XSHG:600001", 10.00), _bar(td, "XSHG:600001", 10.00)]
+                ).assign(source="akshare"),
+                "XSHG:688999": pd.DataFrame(
+                    [_bar(prev_td, "XSHG:688999", 10.00), _bar(td, "XSHG:688999", 7.50)]
+                ).assign(source="akshare"),
             },
             adj_by_date={
                 prev_td: pd.DataFrame(
@@ -1401,7 +1456,11 @@ class TestLayer3AnomalyReview:
         # Fallback has daily_by_symbol; adj_by_date=None raises SOURCE_UNSUPPORTED on adj_factor
         fallback_src = _FakeVerifySource(
             "akshare",
-            daily_by_symbol={"XSHG:600000": df_curr.iloc[[0]].assign(source="akshare")},
+            daily_by_symbol={
+                "XSHG:600000": pd.concat(
+                    [df_prev.iloc[[0]], df_curr.iloc[[0]]], ignore_index=True
+                ).assign(source="akshare")
+            },
             adj_by_date=None,
         )
         report = run_layer3(
@@ -1647,6 +1706,133 @@ class TestLayer3AnomalyReview:
         assert review_df["close_status"].iloc[0] == "mismatch"
         assert review_df["prev_close_abs_diff"].iloc[0] == pytest.approx(3.0, abs=1e-6)
         assert review_df["review_conclusion"].iloc[0] == "mismatch_detected"
+
+    def test_layer3_partial_single_date_fallback_close_is_unavailable_not_consistent(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        df_prev = _make_clean_daily_rows(prev_td, count=1, base_price=10.0)
+        df_curr = _make_clean_daily_rows(td, count=1, base_price=13.5)
+        store.write_canonical("daily", df_prev)
+        store.write_canonical("daily", df_curr)
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [prev_td, td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600000"],
+                    "adj_factor": [1.0, 1.0],
+                    "source": ["tushare", "tushare"],
+                }
+            ),
+        )
+
+        # Fallback only provides trade_date close (missing prev_td close) + matching adj ratio
+        fallback_partial = _FakeVerifySource(
+            "akshare",
+            daily_by_symbol={"XSHG:600000": df_curr.assign(source="akshare")},
+            adj_by_date={
+                prev_td: pd.DataFrame(
+                    {
+                        "trade_date": [prev_td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [10.0],
+                        "source": ["akshare"],
+                    }
+                ),
+                td: pd.DataFrame(
+                    {
+                        "trade_date": [td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [10.0],
+                        "source": ["akshare"],
+                    }
+                ),
+            },
+        )
+        report = run_layer3(
+            store,
+            td,
+            sources={"akshare": fallback_partial},
+            now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        jump_check = next(c for c in report.checks if c.check_id == "layer3_return_jump")
+        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
+        assert review_df["close_status"].iloc[0] == "fallback_unavailable"
+        assert review_df["adj_ratio_status"].iloc[0] == "consistent"
+        assert review_df["review_conclusion"].iloc[0] == "needs_manual_review"
+
+    def test_layer3_combines_qmt_curr_close_and_akshare_prev_close(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        df_prev = _make_clean_daily_rows(prev_td, count=1, base_price=10.0)
+        df_curr = _make_clean_daily_rows(td, count=1, base_price=13.5)
+        store.write_canonical("daily", df_prev)
+        store.write_canonical("daily", df_curr)
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [prev_td, td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600000"],
+                    "adj_factor": [1.0, 1.0],
+                    "source": ["tushare", "tushare"],
+                }
+            ),
+        )
+
+        # qmt_export has ONLY today's (td) daily bar; akshare completes prev_td (and adj_factor)
+        qmt_partial = _FakeVerifySource(
+            "qmt_export",
+            daily_by_symbol={"XSHG:600000": df_curr.assign(source="qmt_export")},
+            adj_by_date=None,
+        )
+        ak_prev = _FakeVerifySource(
+            "akshare",
+            daily_by_symbol={"XSHG:600000": df_prev.assign(source="akshare")},
+            adj_by_date={
+                prev_td: pd.DataFrame(
+                    {
+                        "trade_date": [prev_td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [10.0],
+                        "source": ["akshare"],
+                    }
+                ),
+                td: pd.DataFrame(
+                    {
+                        "trade_date": [td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [10.0],
+                        "source": ["akshare"],
+                    }
+                ),
+            },
+        )
+
+        report = run_layer3(
+            store,
+            td,
+            sources={"qmt_export": qmt_partial, "akshare": ak_prev},
+            sources_config=sources_cfg,
+            now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        jump_check = next(c for c in report.checks if c.check_id == "layer3_return_jump")
+        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
+        assert review_df["verify_close"].iloc[0] == pytest.approx(13.5)
+        assert review_df["verify_prev_close"].iloc[0] == pytest.approx(10.0)
+        assert review_df["close_status"].iloc[0] == "consistent"
+        assert review_df["adj_ratio_status"].iloc[0] == "consistent"
+        assert review_df["review_conclusion"].iloc[0] == "verified_consistent"
+        assert review_df["verify_source"].iloc[0] == "qmt_export,akshare"
 
     def test_check_date_orchestrates_all_layers_and_persists_logs(
         self, tmp_path: Path
