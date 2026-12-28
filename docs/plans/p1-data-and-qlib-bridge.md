@@ -1,6 +1,6 @@
 # Phase 1 实施方案：多源数据底座、PIT 股票池、本地复权与 Qlib 导出
 
-> 对应包：`src/quant/core/`、`src/quant/data/`
+> 对应包：`src/qw/core/`、`src/qw/data/`
 > 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §3、[`docs/adr/0003-multi-source-data-and-adjustment-policy.md`](../adr/0003-multi-source-data-and-adjustment-policy.md)
 
 ---
@@ -37,7 +37,7 @@ pyproject.toml
 config/
   sources.yaml                   # 数据集主/备源路由与容差配置
   capabilities.yaml              # probe 生成的实测权限清单（附默认模板）
-src/quant/
+src/qw/
   __init__.py
   __main__.py                    # CLI 主入口
   core/
@@ -290,7 +290,7 @@ data_store/
 │   ├── industry_map.parquet            # instrument_id, industry_l1, effective_from, effective_to, pit_quality, source
 │   ├── quality_log.parquet             # trade_date, layer, status, blocker_count, warning_count, checked_at, available_at, availability_basis, report_uri
 │   └── revisions_log.parquet           # logged_at, dataset, instrument_id, trade_date, field, old_value, new_value, source
-└── quant.duckdb                        # DuckDB 视图与同步断点表 sync_checkpoints
+└── qw.duckdb                           # DuckDB 视图与同步断点表 sync_checkpoints
 ```
 
 ### 2.3 Tushare 2,000 积分 + QMT 内置导出 + AKShare 路由配置（`config/sources.yaml`）
@@ -356,7 +356,7 @@ quality:
 ```
 （CSV 文件填实际数据行数 `rows`，JSON 目标包/快照文件 `rows` 填 `null`；`producer` 取 `"qmt_exporter"` / `"qmt_follower"` / `"quant_live"`。）
 
-#### 客户端薄导出脚本运行契约（`src/quant/data/sources/qmt_exporter_script.py`）
+#### 客户端薄导出脚本运行契约（`src/qw/data/sources/qmt_exporter_script.py`）
 - **最低 Python 兼容基线：`>=3.6` 纯标准库**（券商 QMT 内置解释器常为 3.6–3.8：严禁使用 `X | Y`、`list[str]`、`:=`、`match`、`from __future__ import annotations`；`pyproject.toml` 已对其配置 `ruff` 忽略 `UP` 与 `mypy` 豁免）。
 - **QMT 策略入口签名**：提供标准 `init(ContextInfo)`（在其中调用 `ContextInfo.run_time(...)` 注册盘前/盘后/可选盘中定时器）与空实现 `handlebar(ContextInfo)`（全部工作在 `run_time` 主线程回调内完成，禁止后台线程操作 `ContextInfo`）。
 - **`EXPORT_DIR` 与配置加载优先级**（因为 Windows 券商快捷方式启动的 QMT 往往继承不到 Shell 环境变量）：
@@ -376,7 +376,7 @@ quality:
      - 列：`qmt_code, ts, last_price, open, high, low, pre_close, volume, amount, bid1, ask1, stock_status`。
   4. **元信息文件 `qmt_meta.json`**：记录 `python_version`（`sys.version`）、`terminal_version`、`sectors_used`、`volume_unit`、`last_heartbeat_at`。
 
-#### 主系统读取适配器（`src/quant/data/sources/qmt_export.py`）
+#### 主系统读取适配器（`src/qw/data/sources/qmt_export.py`）
 实现 `DataSource` Protocol：
 - **`probe()`**：检查 `QUANT_QMT_EXPORT_DIR` 是否存在、`qmt_meta.json` 心跳状态、最新 `qmt_daily_*.fin` 与 `qmt_preopen_*.fin` 是否完整；目录未配置或无文件时返回 `status="unavailable"`（不崩溃，上层平滑回退 AKShare）。
 - **原子读取与防篡改**：必须先校验同名 `.fin` 文件存在且 CSV 文件 `sha256` 与 `.fin` 内记录一致，未出现 `.fin` 的半写文件直接忽略，校验失败抛 `DATA_QUALITY_BLOCKER`。
@@ -456,7 +456,7 @@ quality:
 
 | 任务卡 | 内容 | 依赖 | 可并行 |
 |---|---|---|---|
-| **T1.1** | 初始化 `pyproject.toml`（含 `[project.scripts] qw = "quant.__main__:main"`、`psutil` 与 `ruff`/`mypy` 严格度基线）、`uv.lock`、`.gitignore`、`config/sources.yaml`、`config/capabilities.yaml` 默认模板、`src/quant/core/`（§2.0 全部冻结模型/`derive_board`/`TradingCalendar`/冻结错误码/`psutil` `RunMeta`）、**`src/quant/data/sources/base.py`（冻结 `DataSource` Protocol，彻底消除 T1.2/T1.3/T1.7 并行源码依赖）** 与 CLI 骨架（**须先串行合入 `main`**） | 无 | 否 |
+| **T1.1** | 初始化 `pyproject.toml`（含 `[project.scripts] qw = "qw.__main__:main"`、`psutil` 与 `ruff`/`mypy` 严格度基线）、`uv.lock`、`.gitignore`、`config/sources.yaml`、`config/capabilities.yaml` 默认模板、`src/qw/core/`（§2.0 全部冻结模型/`derive_board`/`TradingCalendar`/冻结错误码/`psutil` `RunMeta`）、**`src/qw/data/sources/base.py`（冻结 `DataSource` Protocol，彻底消除 T1.2/T1.3/T1.7 并行源码依赖）** 与 CLI 骨架（**须先串行合入 `main`**） | 无 | 否 |
 | **T1.2** | 基于已冻结的 `DataSource` Protocol 实现 `sources/tushare.py`（按 `trade_date` 批量、限流退避、单位换算、过滤 B 股与 `board` 推导、分红 2,000 行分页+仅取 `div_proc=='实施'` 税前 `cash_div_tax` 与 `stk_div`）、`sources/akshare.py`（快照+行业/指数+分红 `÷10` 换算+复核）与 `sources/probe.py` + 离线测试 | T1.1 | 与 T1.3 / T1.7 并行 |
 | **T1.7** | 基于已冻结的 `DataSource` Protocol 实现 QMT 内置数据导出模块：`sources/qmt_exporter_script.py`（Python 3.6+ 零三方依赖薄脚本 + 旁路配置 + 共用 `.fin` JSON 协议）+ `sources/qmt_export.py`（`DataSource` 适配器、`.fin`/`sha256` 校验、手/股单位自检）+ `test_qmt_export.py` | T1.1 | 与 T1.2 / T1.3 / T1.4 / T1.5 并行 |
 | **T1.3** | 基于已冻结的 `DataSource` Protocol 实现 `data/store.py`（Parquet 分区存储、DuckDB 视图、断点表、`quality_log.parquet` 与 `revisions_log.parquet` 读写、禁混复权因子校验）与 `data/sync.py`（回填与每日增量）+ 测试 | T1.1 | 与 T1.2 / T1.7 并行 |

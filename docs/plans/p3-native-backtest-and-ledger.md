@@ -1,6 +1,6 @@
 # Phase 3 实施方案：版本化 A 股规则库、未复权事件账本与原生日频回测
 
-> 对应包：`src/quant/backtest/`
+> 对应包：`src/qw/backtest/`
 > 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §6、[`docs/adr/0004-native-backtest-drop-backtrader.md`](../adr/0004-native-backtest-drop-backtrader.md)
 
 ---
@@ -33,7 +33,7 @@
 config/
   cn_market_rules.yaml           # 版本化 A 股规则表（含 2026-07-06 ST 5%→10%、2023-08-28 印花税减半、科创板 200+1）
   backtest_200k.yaml             # 20 万个人资金默认回测配置
-src/quant/backtest/
+src/qw/backtest/
   __init__.py
   rules.py                       # RuleRegistry、规则匹配与订单合法性校验
   cost.py                        # 费用精确取整（5 元最低佣金/印花税/过户费）、滑点与参与率

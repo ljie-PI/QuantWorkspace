@@ -41,7 +41,7 @@ Qlib 已经把**因子表达式（Alpha158/360）与机器学习建模（LightGB
 
 ## 2. 总体架构与模块划分（5 模块 + 上游 Qlib 解耦）
 
-采用单仓库、扁平清晰的 Python 模块化结构。**核心包 `quant` 不依赖 `pyqlib`、不依赖 `backtrader`**，Python 要求 `>=3.12`。
+采用单仓库、扁平清晰的 Python 模块化结构。**核心包 `qw` 不依赖 `pyqlib`、不依赖 `backtrader`**，Python 要求 `>=3.12`。
 
 ```mermaid
 flowchart LR
@@ -89,9 +89,9 @@ flowchart LR
 ### 目录结构
 
 ```text
-src/quant/
+src/qw/
 ├── __init__.py
-├── __main__.py                  # CLI 入口（[project.scripts] qw = "quant.__main__:main"）
+├── __main__.py                  # CLI 入口（[project.scripts] qw = "qw.__main__:main"）
 ├── core/                        # 轻量共享模型、配置、交易日历、错误码、run_meta 日志
 │   ├── models.py
 │   ├── config.py

@@ -1,6 +1,6 @@
 # Phase 2 实施方案：Qlib 上游桥接、统计防坑与个人资金组合构建
 
-> 对应包：`src/quant/research/`、`src/quant/portfolio/`
+> 对应包：`src/qw/research/`、`src/qw/portfolio/`
 > 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §4–§5、[`docs/adr/0002-qlib-upstream-file-decoupling.md`](../adr/0002-qlib-upstream-file-decoupling.md)
 
 ---
@@ -17,7 +17,7 @@
 4. 实现面向个人资金的**规则化可交易 Top-K 组合构建器**（停牌锁仓、换手缓冲带、行业/单票上限、百股整手可买性过滤、现金缓冲），以及**可选轻量 CVXPY 优化器**与**先卖后买持仓差额计算器**（`position_diff.py`）。
 
 ### 0.2 明确不做（Non-goals）
-- 不在 `src/quant/` 中导入 `pyqlib` 或重写因子表达式引擎；
+- 不在 `src/qw/` 中导入 `pyqlib` 或重写因子表达式引擎；
 - 不实现完整基本面 Barra 风险模型（用行业/市值中性化与行业上限覆盖核心风控）；
 - 不实现因子指数、因子择时、多策略资金分配与内部净额。
 
@@ -37,7 +37,7 @@
 ```text
 config/
   portfolio_200k.yaml            # 个人 20 万资金默认 Top-K 组合构建参数示例
-src/quant/
+src/qw/
   research/
     __init__.py
     signals.py                   # signals.parquet 加载、Schema/覆盖/异常值校验
@@ -151,7 +151,7 @@ class TopKConfig(BaseModel):
 
 ### 3.2 先卖后买持仓差额（`portfolio/position_diff.py`）
 
-> **无循环依赖约束**：跨模块共享交易模型（`TargetPortfolio`、`TargetPosition`、`AccountSnapshot`、`Position`、`OrderIntent`、`FeeBreakdown`、`RuleDecision`）与 `LotRuleProvider` / `CostCalculator` Protocol 统一定义于 `src/quant/core/`（在拆出 Phase 2 子卡前先行冻结）。`portfolio/` **只依赖 `core/`，绝不导入 `backtest/`**；Phase 3 的 `backtest/engine.py` 实现这些 Protocol 并注入 `build_position_diff(...)`。
+> **无循环依赖约束**：跨模块共享交易模型（`TargetPortfolio`、`TargetPosition`、`AccountSnapshot`、`Position`、`OrderIntent`、`FeeBreakdown`、`RuleDecision`）与 `LotRuleProvider` / `CostCalculator` Protocol 统一定义于 `src/qw/core/`（在拆出 Phase 2 子卡前先行冻结）。`portfolio/` **只依赖 `core/`，绝不导入 `backtest/`**；Phase 3 的 `backtest/engine.py` 实现这些 Protocol 并注入 `build_position_diff(...)`。
 
 输入：`TargetPortfolio`、`AccountSnapshot`（真实 `cash`、每股 `total_shares` 与 `sellable_shares`）、执行时点参考价 `prices`、以及注入的 `lot_rules: LotRuleProvider` 与 `cost_calc: CostCalculator`。
 

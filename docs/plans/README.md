@@ -39,7 +39,7 @@ Phase 1 (数据 + Qlib 导出) → Phase 2 (信号防坑 + 组合构建) → Pha
 ### 3.1 Python 与依赖分组（`pyproject.toml`）
 
 - **Python 版本**：`requires-python = ">=3.12"`（兼容本机 3.12 / 3.14；上游 Qlib 研究环境如需使用，另建独立 `.venv-qlib` 绑定 Python 3.12）。
-- **包管理与构建**：`uv` + `hatchling`，`src/` 布局，Python 包名为 `quant`，CLI 命令入口注册为 **`qw`**（`[project.scripts] qw = "quant.__main__:main"`），提交 `uv.lock`。
+- **包管理与构建**：`uv` + `hatchling`，`src/` 布局，Python 包/模块名为 **`qw`**，CLI 命令入口注册为 **`qw`**（`[project.scripts] qw = "qw.__main__:main"`），提交 `uv.lock`。
 
 | 依赖组 | 包含依赖 | 首次引入阶段 |
 |---|---|---|
@@ -61,9 +61,9 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
 # QMT / PTrade 客户端薄脚本需兼容券商内置旧版 Python（>=3.6），禁止 pyupgrade 自动升级为 3.10+ 语法
-"src/quant/data/sources/qmt_exporter_script.py" = ["UP"]
-"src/quant/live/brokers/qmt_builtin/qmt_target_follower.py" = ["UP"]
-"src/quant/live/brokers/ptrade/ptrade_target_follower.py" = ["UP"]
+"src/qw/data/sources/qmt_exporter_script.py" = ["UP"]
+"src/qw/live/brokers/qmt_builtin/qmt_target_follower.py" = ["UP"]
+"src/qw/live/brokers/ptrade/ptrade_target_follower.py" = ["UP"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -78,9 +78,9 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = [
-    "quant.data.sources.qmt_exporter_script",
-    "quant.live.brokers.qmt_builtin.qmt_target_follower",
-    "quant.live.brokers.ptrade.ptrade_target_follower",
+    "qw.data.sources.qmt_exporter_script",
+    "qw.live.brokers.qmt_builtin.qmt_target_follower",
+    "qw.live.brokers.ptrade.ptrade_target_follower",
 ]
 disallow_untyped_defs = false
 check_untyped_defs = false
@@ -97,7 +97,7 @@ check_untyped_defs = false
 │   ├── cn_market_rules.yaml
 │   ├── sources.yaml
 │   └── capabilities.yaml        # 由 qw data probe 生成（可按环境覆盖）
-├── src/quant/
+├── src/qw/
 │   ├── __init__.py
 │   ├── __main__.py
 │   ├── core/
@@ -125,7 +125,7 @@ check_untyped_defs = false
 
 ### 3.3 统一 CLI 约定
 
-所有核心流程均通过短命令 **`qw <group> <cmd>`**（`pyproject.toml` 注册 `[project.scripts] qw = "quant.__main__:main"`，同时兼容 `python -m quant`）及等价 Python 函数暴露：
+所有核心流程均通过短命令 **`qw <group> <cmd>`**（`pyproject.toml` 注册 `[project.scripts] qw = "qw.__main__:main"`，同时兼容 `python -m qw`）及等价 Python 函数暴露：
 
 ```bash
 # Phase 1: 数据
@@ -181,7 +181,7 @@ uv run qw live paper-run --date 2026-12-29
 
 - **前置合并与分支策略**：所有代码实施任务卡均在文档重构 PR（#36）合入 `main` 后基于 `main` 开工；严格遵循 **1 任务卡 = 1 独立分支（如 `feat/t1-1-core-skeleton`）= 1 PR → 合入 `main`**，PR 描述中附 `Closes #<issue_no>`，禁止多个 Agent 在同一分支上直接提交。
 - **基础契约任务卡必须先串行合入，再并行扇出**：
-  - Phase 1 必须先完成并合并 **T1.1**（`pyproject.toml` + `src/quant/core/` 模型与错误码 + `src/quant/data/sources/base.py` `DataSource` Protocol 冻结），再并行分发 `T1.2` / `T1.3` / `T1.7`，彻底消除并行分支间的源码契约依赖；
+  - Phase 1 必须先完成并合并 **T1.1**（`pyproject.toml` + `src/qw/core/` 模型与错误码 + `src/qw/data/sources/base.py` `DataSource` Protocol 冻结），再并行分发 `T1.2` / `T1.3` / `T1.7`，彻底消除并行分支间的源码契约依赖；
   - Phase 2–4 在拆出子卡前，先以每阶段首卡（或在 `core/` 中）冻结跨模块共享模型与 Protocol，再并行扇出；存在明确产物依赖的卡改为串行（如 `T1.5` 依赖 `T1.4` 写入 `quality_log.parquet`），严格遵守各阶段任务卡表的 `依赖` 列与 GitHub 原生 `blocked-by` 依赖。
 - **单卡自包含交付**：每张任务卡交付物必须同时包含实现代码、类型注解、离线 Fixture 与 `pytest` 用例；不接受“只写业务代码不写测试”或“测试依赖外网/token”。
 
@@ -195,7 +195,7 @@ uv run qw live paper-run --date 2026-12-29
 | `QUANT_RUNS_DIR` | 覆盖默认运行输出目录 `./runs` | 离线测试使用 `tmp_path` |
 | `QUANT_WEBHOOK_URL` | Phase 4 通知 Webhook 地址（微信/钉钉/飞书，缺省退回 Console） | 离线测试使用 mock / Console |
 
-### 4.4 冻结错误码表（`src/quant/core/errors.py`）
+### 4.4 冻结错误码表（`src/qw/core/errors.py`）
 
 `T1.1` 在 `core/errors.py` 中定义 `QuantError(code, message, details)`，各阶段统一复用以下错误码，避免并行实现命名冲突：
 

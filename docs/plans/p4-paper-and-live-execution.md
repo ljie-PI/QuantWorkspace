@@ -1,6 +1,6 @@
 # Phase 4 实施方案：模拟盘与单券商半自动实盘执行（QMT 内置 / PTrade）
 
-> 对应包：`src/quant/live/`
+> 对应包：`src/qw/live/`
 > 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §7、[`docs/adr/0005-single-broker-target-file-live-execution.md`](../adr/0005-single-broker-target-file-live-execution.md)
 
 ---
@@ -43,7 +43,7 @@
 config/
   live_qmt.yaml                  # QMT 内置目标跟随示例配置（不含账户敏感信息）
   live_ptrade.yaml               # PTrade 目标跟随示例配置
-src/quant/live/
+src/qw/live/
   __init__.py
   state.py                       # SQLite(WAL)：packages、fills、ledger_events、kill_switch、audit_log
   pretrade.py                    # 盘前风控（数据新鲜度、Layer1/2 质检通过、Kill Switch、仓位/单票上限、价格漂移）
@@ -112,7 +112,7 @@ class TargetFilePackage(BaseModel):
 **Canonical JSON 与 `package_id` 短摘要规范（跨进程零歧义，QMT / PTrade / 主系统严格一致）**：
 - **Canonical JSON**（计算 `content_sha256` 前）：UTF-8 无 BOM、`json.dumps(payload_without_sha256, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`；`Decimal` 统一格式化为固定 4 位小数字符串（如 `"10.2500"`）；`AwareDatetime` 统一输出 `+08:00` ISO-8601 字符串；`positions` 数组按 `instrument_id` 字典序升序排列后再序列化计算 `sha256`。
 - **`package_id` 柜台备注短摘要（`remark_tag`）**：`"QW:" + sha256(package_id.encode("utf-8")).hexdigest()[:12]`（固定 15 字符纯 ASCII，兼容常见券商 16–32 字节备注长度上限）；在 SQLite `emitted_packages` 表建 `remark_tag UNIQUE` 约束防哈希碰撞，碰撞立即报错拒发。
-- **Phase 4 开工前契约冻结**：在 Phase 3 完成后、拆出 `T4.1–T4.4` 子卡前，须结合真机实测结果在 `src/quant/core/` 一次性冻结 `ack`、`heartbeat` 与 `account/orders/fills` 快照的完整 Pydantic Schema。
+- **Phase 4 开工前契约冻结**：在 Phase 3 完成后、拆出 `T4.1–T4.4` 子卡前，须结合真机实测结果在 `src/qw/core/` 一次性冻结 `ack`、`heartbeat` 与 `account/orders/fills` 快照的完整 Pydantic Schema。
 
 **原子写入协议**（主系统写目标包与客户端写快照均严格遵守，与 Phase 1 `p1 §2.5` 共用同一 `.fin` JSON Schema）：
 1. 序列化 canonical JSON 写入同目录隐藏文件 `.tmp-<name>.json`；

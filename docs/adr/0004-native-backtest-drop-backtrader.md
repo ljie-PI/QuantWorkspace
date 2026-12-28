@@ -13,7 +13,7 @@ v2.2 设计拟用 Backtrader 作为正式事件回测框架，并保留 `NativeB
 
 ## 决策
 
-1. **直接移除 Backtrader 依赖与 P2 决策门**，从一开始即实现精简的 **原生 A 股日频回测引擎**（`src/quant/backtest/engine.py`，核心逻辑约 400–600 行）。
+1. **直接移除 Backtrader 依赖与 P2 决策门**，从一开始即实现精简的 **原生 A 股日频回测引擎**（`src/qw/backtest/engine.py`，核心逻辑约 400–600 行）。
 2. 回测引擎与实盘执行层**100% 共享** `backtest/rules.py`、`backtest/cost.py`、`backtest/ledger.py` 与 `portfolio/position_diff.py`。
 3. 通过**三道独立校验**保证原生引擎可靠性（优于魔改 Backtrader）：
    - **黄金手工算例**：T+1、停牌锁仓、一字涨跌停（无日内前视）、整手 + 5 元最低佣金、除权分红+送转 5 个精确到 0.01 元的自动化回归用例；
