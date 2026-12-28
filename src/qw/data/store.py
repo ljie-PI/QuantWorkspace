@@ -9,7 +9,7 @@ import re
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -52,6 +52,20 @@ class DatasetSpec:
 
 
 @dataclass(frozen=True)
+class RevisionRecord:
+    """Structured audit row written to ``canonical/revisions_log.parquet``."""
+
+    logged_at: datetime
+    dataset: str
+    instrument_id: str
+    trade_date: date | None
+    field: str
+    old_value: str | None
+    new_value: str | None
+    source: str
+
+
+@dataclass(frozen=True)
 class MergeResult:
     """Summary returned by canonical write/merge operations."""
 
@@ -65,6 +79,20 @@ class MergeResult:
     skipped_existing_rows: int = 0
     revisions_logged: int = 0
     partitions_written: list[Path] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _FileMergeOutcome:
+    """Internal result of merging one canonical Parquet partition file."""
+
+    inserted: int
+    updated: int
+    unchanged: int
+    skipped_existing: int
+    fallback_inserted: int
+    fallback_sources: frozenset[str]
+    revisions: list[RevisionRecord]
+    wrote_file: bool
 
 
 @dataclass(frozen=True)
@@ -357,9 +385,19 @@ def _validate_path_segment(value: str, *, label: str) -> str:
 
 
 def _format_partition_key(partition_key: str | date) -> str:
+    if isinstance(partition_key, datetime):
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"partition_key must be str or datetime.date, not datetime: {partition_key!r}",
+            details={"partition_key": repr(partition_key)},
+        )
     if isinstance(partition_key, date):
         return partition_key.isoformat()
     return _validate_path_segment(partition_key, label="partition_key")
+
+
+def _new_batch_id() -> str:
+    return f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}_{uuid.uuid4().hex[:8]}"
 
 
 def _is_null(value: Any) -> bool:
@@ -440,9 +478,16 @@ def _coerce_optional_timestamp(value: Any) -> datetime | None:
 def _coerce_optional_float(value: Any) -> float | None:
     if _is_null(value):
         return None
-    if isinstance(value, Decimal):
+    try:
+        if isinstance(value, Decimal):
+            return float(value)
         return float(value)
-    return float(value)
+    except (TypeError, ValueError) as exc:
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"invalid float value: {value!r}",
+            details={"value": repr(value), "error": str(exc)},
+        ) from exc
 
 
 def _coerce_optional_int(value: Any) -> int | None:
@@ -450,9 +495,32 @@ def _coerce_optional_int(value: Any) -> int | None:
         return None
     if isinstance(value, bool):
         return int(value)
-    if isinstance(value, Decimal):
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"non-integer float value for integer column: {value!r}",
+                details={"value": repr(value)},
+            )
         return int(value)
-    return int(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value != value.to_integral_value():
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"non-integer Decimal value for integer column: {value!r}",
+                details={"value": repr(value)},
+            )
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"invalid integer value: {value!r}",
+            details={"value": repr(value), "error": str(exc)},
+        ) from exc
 
 
 def _coerce_optional_bool(value: Any) -> bool | None:
@@ -612,6 +680,18 @@ def _extract_revision_date(spec: DatasetSpec, row: dict[str, Any]) -> date | Non
     return None
 
 
+def _row_to_checkpoint(row: tuple[Any, ...]) -> SyncCheckpoint:
+    return SyncCheckpoint(
+        dataset=str(row[0]),
+        checkpoint_key=str(row[1]),
+        status=row[2],
+        source=str(row[3]) if row[3] is not None else None,
+        row_count=int(row[4]),
+        updated_at=row[5],
+        note=str(row[6]) if row[6] is not None else None,
+    )
+
+
 class DataStore:
     """Layered local Parquet + DuckDB store for raw archives and canonical market tables."""
 
@@ -621,7 +701,7 @@ class DataStore:
         *,
         sources_config: SourcesConfig | None = None,
     ) -> None:
-        self.root = Path(root)
+        self.root = Path(root).resolve()
         self.raw_dir = self.root / "raw"
         self.canonical_dir = self.root / "canonical"
         self.duckdb_path = self.root / "qw.duckdb"
@@ -763,15 +843,7 @@ class DataStore:
             ).fetchone()
         if row is None:
             return None
-        return SyncCheckpoint(
-            dataset=str(row[0]),
-            checkpoint_key=str(row[1]),
-            status=row[2],
-            source=str(row[3]) if row[3] is not None else None,
-            row_count=int(row[4]),
-            updated_at=row[5],
-            note=str(row[6]) if row[6] is not None else None,
-        )
+        return _row_to_checkpoint(row)
 
     def is_checkpoint_completed(self, dataset: str, checkpoint_key: str) -> bool:
         """Return True iff ``(dataset, checkpoint_key)`` is recorded as ``completed``."""
@@ -799,18 +871,7 @@ class DataStore:
         )
         with self.duckdb_connection() as con:
             rows = con.execute(sql, params).fetchall()
-        return [
-            SyncCheckpoint(
-                dataset=str(row[0]),
-                checkpoint_key=str(row[1]),
-                status=row[2],
-                source=str(row[3]) if row[3] is not None else None,
-                row_count=int(row[4]),
-                updated_at=row[5],
-                note=str(row[6]) if row[6] is not None else None,
-            )
-            for row in rows
-        ]
+        return [_row_to_checkpoint(row) for row in rows]
 
     def clear_checkpoints(self, dataset: str | None = None) -> None:
         """Delete checkpoints for ``dataset`` (or all datasets if ``dataset is None``)."""
@@ -821,15 +882,39 @@ class DataStore:
                 con.execute("DELETE FROM sync_checkpoints WHERE dataset = ?", [dataset])
 
     # ------------------------------------------------------------------
-    # Raw archive layer: raw/{provider}/{dataset}/{partition_key}.parquet
+    # Raw archive layer: raw/{provider}/{dataset}/{key}/{batch_id}.parquet
     # ------------------------------------------------------------------
 
-    def raw_path(self, provider: str, dataset: str, partition_key: str | date) -> Path:
-        """Return isolated path ``raw/{provider}/{dataset}/{key}.parquet``."""
+    def _raw_key_dir(self, provider: str, dataset: str, partition_key: str | date) -> Path:
         safe_provider = _validate_path_segment(provider, label="provider")
         safe_dataset = _validate_path_segment(dataset, label="dataset")
         safe_key = _format_partition_key(partition_key)
-        return self.raw_dir / safe_provider / safe_dataset / f"{safe_key}.parquet"
+        return self.raw_dir / safe_provider / safe_dataset / safe_key
+
+    def raw_path(
+        self,
+        provider: str,
+        dataset: str,
+        partition_key: str | date,
+        *,
+        batch_id: str | None = None,
+    ) -> Path:
+        """Return isolated batch path ``raw/{provider}/{dataset}/{key}/{batch_id}.parquet``.
+
+        When ``batch_id`` is ``None``, returns the latest archived batch file for that key
+        if one exists, or the key directory otherwise.
+        """
+        key_dir = self._raw_key_dir(provider, dataset, partition_key)
+        if batch_id is not None:
+            safe_batch = _validate_path_segment(batch_id, label="batch_id")
+            return key_dir / f"{safe_batch}.parquet"
+        if key_dir.is_dir():
+            batches = sorted(
+                p for p in key_dir.glob("*.parquet") if not p.name.startswith(".tmp-")
+            )
+            if batches:
+                return batches[-1]
+        return key_dir
 
     def write_raw(
         self,
@@ -837,9 +922,16 @@ class DataStore:
         dataset: str,
         df: pd.DataFrame,
         partition_key: str | date,
+        *,
+        batch_id: str | None = None,
     ) -> Path:
-        """Atomically archive raw provider data without overwriting other providers."""
-        target = self.raw_path(provider, dataset, partition_key)
+        """Atomically archive raw provider data under a batch-unique file without overwriting."""
+        resolved_batch = (
+            _validate_path_segment(batch_id, label="batch_id")
+            if batch_id is not None
+            else _new_batch_id()
+        )
+        target = self._raw_key_dir(provider, dataset, partition_key) / f"{resolved_batch}.parquet"
         table = pa.Table.from_pandas(df, preserve_index=False)
         return _atomic_write_parquet(table, target)
 
@@ -848,25 +940,48 @@ class DataStore:
         provider: str,
         dataset: str,
         partition_key: str | date,
+        *,
+        batch_id: str | None = None,
     ) -> pd.DataFrame:
-        """Read a previously archived raw Parquet file."""
-        target = self.raw_path(provider, dataset, partition_key)
+        """Read a previously archived raw Parquet batch (defaults to latest batch for key)."""
+        target = self.raw_path(provider, dataset, partition_key, batch_id=batch_id)
         if not target.is_file():
             raise QuantError(
                 code=CFG_INVALID,
                 message=f"raw archive not found: {target}",
-                details={"provider": provider, "dataset": dataset, "path": str(target)},
+                details={
+                    "provider": provider,
+                    "dataset": dataset,
+                    "batch_id": batch_id,
+                    "path": str(target),
+                },
             )
         return _arrow_to_df(pq.read_table(target))
 
-    def list_raw(self, provider: str, dataset: str) -> list[Path]:
-        """List archived raw Parquet files for ``(provider, dataset)`` in sorted order."""
+    def list_raw(
+        self,
+        provider: str,
+        dataset: str,
+        *,
+        partition_key: str | date | None = None,
+    ) -> list[Path]:
+        """List archived raw Parquet batch files for ``(provider, dataset)`` in sorted order."""
         safe_provider = _validate_path_segment(provider, label="provider")
         safe_dataset = _validate_path_segment(dataset, label="dataset")
-        directory = self.raw_dir / safe_provider / safe_dataset
-        if not directory.is_dir():
+        if partition_key is not None:
+            key_dir = self._raw_key_dir(safe_provider, safe_dataset, partition_key)
+            if not key_dir.is_dir():
+                return []
+            return sorted(
+                p for p in key_dir.glob("*.parquet") if not p.name.startswith(".tmp-")
+            )
+
+        base_dir = self.raw_dir / safe_provider / safe_dataset
+        if not base_dir.is_dir():
             return []
-        return sorted(p for p in directory.glob("*.parquet") if not p.name.startswith(".tmp-"))
+        return sorted(
+            p for p in base_dir.rglob("*.parquet") if not p.name.startswith(".tmp-")
+        )
 
     # ------------------------------------------------------------------
     # Canonical Parquet layer
@@ -927,16 +1042,31 @@ class DataStore:
                 files.append(part)
         return files
 
+    def _configured_primary(self, spec: DatasetSpec) -> str | None:
+        if self._sources_config is not None and spec.name in self._sources_config.datasets:
+            return self._sources_config.datasets[spec.name].primary
+        return None
+
     def _prepare_canonical_df(
         self,
         spec: DatasetSpec,
         df: pd.DataFrame,
         *,
         source: str | None = None,
-    ) -> pd.DataFrame:
+    ) -> tuple[pd.DataFrame, str | None]:
+        clean_source: str | None = None
+        if source is not None:
+            clean_source = source.strip()
+            if not clean_source:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=f"source argument for dataset {spec.name!r} must not be blank",
+                    details={"dataset": spec.name, "source": source},
+                )
+
         working = df.copy()
-        if spec.has_source and "source" not in working.columns and source is not None:
-            working["source"] = source
+        if spec.has_source and "source" not in working.columns and clean_source is not None:
+            working["source"] = clean_source
 
         missing = [col for col in spec.columns if col not in working.columns]
         if missing:
@@ -947,39 +1077,46 @@ class DataStore:
             )
 
         if spec.has_source and len(working) > 0:
-            if source is not None:
-                null_sources = working["source"].isna()
-                if bool(null_sources.any()):
-                    working.loc[null_sources, "source"] = source
-            invalid_src = [
-                v for v in working["source"].tolist() if _is_null(v) or not str(v).strip()
-            ]
-            if invalid_src:
+            normalized_sources: list[str | None] = []
+            mismatched: set[str] = set()
+            for raw_val in working["source"].tolist():
+                if _is_null(raw_val):
+                    normalized_sources.append(clean_source)
+                    continue
+                stripped = str(raw_val).strip()
+                if not stripped:
+                    normalized_sources.append(None)
+                    continue
+                if clean_source is not None and stripped != clean_source:
+                    mismatched.add(stripped)
+                normalized_sources.append(stripped)
+
+            if mismatched:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=(
+                        f"dataset {spec.name!r} source argument {clean_source!r} disagrees "
+                        f"with df['source'] values {sorted(mismatched)}"
+                    ),
+                    details={
+                        "dataset": spec.name,
+                        "expected_source": clean_source,
+                        "found_sources": sorted(mismatched),
+                    },
+                )
+
+            invalid_count = sum(1 for v in normalized_sources if v is None)
+            if invalid_count > 0:
                 raise QuantError(
                     code=CFG_INVALID,
                     message=f"dataset {spec.name!r} requires non-empty source values",
-                    details={"dataset": spec.name, "invalid_count": len(invalid_src)},
+                    details={"dataset": spec.name, "invalid_count": invalid_count},
                 )
+            working["source"] = normalized_sources
 
         # Round-trip through Arrow schema to enforce exact column order and types.
         table = _df_to_arrow_table(working[spec.columns], spec.schema)
-        return _arrow_to_df(table)
-
-    def _resolve_fallback_flag(
-        self,
-        spec: DatasetSpec,
-        effective_source: str | None,
-        is_fallback: bool | None,
-    ) -> bool:
-        if is_fallback is not None:
-            return is_fallback
-        if (
-            self._sources_config is not None
-            and effective_source is not None
-            and spec.name in self._sources_config.datasets
-        ):
-            return effective_source != self._sources_config.datasets[spec.name].primary
-        return False
+        return _arrow_to_df(table), clean_source
 
     def _should_forbid_cross_source_mix(
         self,
@@ -1066,11 +1203,12 @@ class DataStore:
         target: Path,
         incoming_part: pd.DataFrame,
         *,
-        is_fallback: bool,
+        explicit_is_fallback: bool | None,
+        configured_primary: str | None,
         effective_source: str | None,
         now: datetime,
-    ) -> tuple[int, int, int, int, list[dict[str, Any]], bool]:
-        """Merge ``incoming_part`` into ``target`` enforcing merge iron laws."""
+    ) -> _FileMergeOutcome:
+        """Merge ``incoming_part`` into ``target`` enforcing per-row merge iron laws."""
         existing_rows: list[dict[str, Any]] = []
         if target.is_file():
             existing_df = _arrow_to_df(pq.read_table(target))
@@ -1083,28 +1221,109 @@ class DataStore:
             _row_key(row, spec.key_columns): row for row in existing_rows
         }
 
-        # Deduplicate incoming batch on business key (last wins within same batch).
+        skipped_existing = 0
+        fallback_sources: set[str] = set()
+
+        def _is_primary_row(row_src: str | None) -> bool:
+            if explicit_is_fallback is True:
+                return False
+            if configured_primary is not None and spec.has_source:
+                return row_src == configured_primary
+            return True
+
+        # Deduplicate incoming batch on business key, preferring primary over fallback rows.
         deduped_incoming: dict[tuple[Any, ...], dict[str, Any]] = {}
         for raw_row in incoming_part[spec.columns].to_dict(orient="records"):
             row = {str(k): v for k, v in raw_row.items()}
-            deduped_incoming[_row_key(row, spec.key_columns)] = row
+            key = _row_key(row, spec.key_columns)
+            prev = deduped_incoming.get(key)
+            if prev is None:
+                deduped_incoming[key] = row
+                continue
+
+            if spec.has_source and configured_primary is not None:
+                prev_src = _coerce_optional_str(prev.get("source"))
+                curr_src = _coerce_optional_str(row.get("source"))
+                prev_prim = _is_primary_row(prev_src)
+                curr_prim = _is_primary_row(curr_src)
+                if prev_prim and not curr_prim:
+                    skipped_existing += 1
+                    if curr_src:
+                        fallback_sources.add(curr_src)
+                    continue
+                if not prev_prim and curr_prim:
+                    skipped_existing += 1
+                    if prev_src:
+                        fallback_sources.add(prev_src)
+                    deduped_incoming[key] = row
+                    continue
+            elif spec.has_source and key in merged_by_key:
+                disk_src = _coerce_optional_str(merged_by_key[key].get("source"))
+                prev_src = _coerce_optional_str(prev.get("source"))
+                curr_src = _coerce_optional_str(row.get("source"))
+                if prev_src == disk_src and curr_src != disk_src:
+                    skipped_existing += 1
+                    if curr_src:
+                        fallback_sources.add(curr_src)
+                    continue
+                if curr_src == disk_src and prev_src != disk_src:
+                    skipped_existing += 1
+                    if prev_src:
+                        fallback_sources.add(prev_src)
+                    deduped_incoming[key] = row
+                    continue
+
+            deduped_incoming[key] = row
 
         value_columns = [c for c in spec.columns if c not in spec.key_columns]
         inserted = 0
         updated = 0
         unchanged = 0
-        skipped_existing = 0
-        revisions: list[dict[str, Any]] = []
+        fallback_inserted = 0
+        revisions: list[RevisionRecord] = []
 
         for key, new_row in deduped_incoming.items():
+            new_src = _coerce_optional_str(new_row.get("source")) if spec.has_source else None
             old_row = merged_by_key.get(key)
             if old_row is None:
                 merged_by_key[key] = new_row
                 inserted += 1
+                if not _is_primary_row(new_src):
+                    fallback_inserted += 1
+                    fallback_sources.add(new_src or effective_source or "unknown")
                 continue
 
-            if is_fallback:
+            # Determine per-row whether incoming row is allowed to update existing row.
+            row_is_fallback: bool
+            if explicit_is_fallback is True:
+                row_is_fallback = True
+            elif configured_primary is not None and spec.has_source:
+                row_is_fallback = new_src != configured_primary
+            elif spec.has_source:
+                old_src = _coerce_optional_str(old_row.get("source"))
+                if new_src == old_src:
+                    row_is_fallback = False
+                elif explicit_is_fallback is False:
+                    raise QuantError(
+                        code=CFG_INVALID,
+                        message=(
+                            f"cannot overwrite existing {spec.name!r} row from source {old_src!r} "
+                            f"with source {new_src!r} without sources_config primary precedence"
+                        ),
+                        details={
+                            "dataset": spec.name,
+                            "existing_source": old_src,
+                            "incoming_source": new_src,
+                        },
+                    )
+                else:
+                    row_is_fallback = True
+            else:
+                row_is_fallback = False
+
+            if row_is_fallback:
                 skipped_existing += 1
+                fallback_sources.add(new_src or effective_source or "unknown")
                 continue
 
             changed_fields = [
@@ -1118,23 +1337,19 @@ class DataStore:
 
             rev_inst = _extract_revision_instrument(spec, new_row)
             rev_date = _extract_revision_date(spec, new_row)
-            rev_source = (
-                _coerce_optional_str(new_row.get("source"))
-                or effective_source
-                or "primary"
-            )
+            rev_source = new_src or effective_source or "primary"
             for col in changed_fields:
                 revisions.append(
-                    {
-                        "logged_at": now,
-                        "dataset": spec.name,
-                        "instrument_id": rev_inst,
-                        "trade_date": rev_date,
-                        "field": col,
-                        "old_value": _format_rev_value(old_row[col]),
-                        "new_value": _format_rev_value(new_row[col]),
-                        "source": rev_source,
-                    }
+                    RevisionRecord(
+                        logged_at=now,
+                        dataset=spec.name,
+                        instrument_id=rev_inst,
+                        trade_date=rev_date,
+                        field=col,
+                        old_value=_format_rev_value(old_row[col]),
+                        new_value=_format_rev_value(new_row[col]),
+                        source=rev_source,
+                    )
                 )
             merged_by_key[key] = new_row
             updated += 1
@@ -1146,7 +1361,16 @@ class DataStore:
             _atomic_write_parquet(_df_to_arrow_table(merged_df, spec.schema), target)
             wrote_file = True
 
-        return inserted, updated, unchanged, skipped_existing, revisions, wrote_file
+        return _FileMergeOutcome(
+            inserted=inserted,
+            updated=updated,
+            unchanged=unchanged,
+            skipped_existing=skipped_existing,
+            fallback_inserted=fallback_inserted,
+            fallback_sources=frozenset(fallback_sources),
+            revisions=revisions,
+            wrote_file=wrote_file,
+        )
 
     def write_canonical(
         self,
@@ -1166,32 +1390,34 @@ class DataStore:
                 details={"dataset": spec.name},
             )
 
-        incoming = self._prepare_canonical_df(spec, df, source=source)
-        effective_source = source
+        incoming, clean_source = self._prepare_canonical_df(spec, df, source=source)
+        effective_source = clean_source
         if effective_source is None and spec.has_source and len(incoming) > 0:
-            unique_sources = [s for s in incoming["source"].dropna().unique().tolist()]
+            unique_sources = [str(s) for s in incoming["source"].dropna().unique().tolist()]
             if len(unique_sources) == 1:
-                effective_source = str(unique_sources[0])
+                effective_source = unique_sources[0]
 
-        resolved_fallback = self._resolve_fallback_flag(spec, effective_source, is_fallback)
+        configured_primary = self._configured_primary(spec)
+        default_is_fallback = (
+            is_fallback
+            if is_fallback is not None
+            else (
+                configured_primary is not None
+                and effective_source is not None
+                and effective_source != configured_primary
+            )
+        )
         if len(incoming) == 0:
             return MergeResult(
                 dataset=spec.name,
                 source=effective_source,
-                is_fallback=resolved_fallback,
+                is_fallback=default_is_fallback,
             )
 
         if self._should_forbid_cross_source_mix(spec, forbid_cross_source_mix):
             self._check_cross_source_mix(spec, incoming)
 
-        now = datetime.now(UTC)
-        total_inserted = 0
-        total_updated = 0
-        total_unchanged = 0
-        total_skipped = 0
-        all_revisions: list[dict[str, Any]] = []
-        partitions_written: list[Path] = []
-
+        partition_batches: list[tuple[Path, pd.DataFrame]] = []
         if spec.partitioned_by_year:
             assert spec.date_column is not None
             date_col = spec.date_column
@@ -1207,60 +1433,70 @@ class DataStore:
                 part_df = incoming_with_year.loc[
                     incoming_with_year["_partition_year"] == yr
                 ].drop(columns=["_partition_year"])
-                target = self.canonical_path(spec.name, year=yr)
-                ins, upd, unch, skp, revs, wrote = self._merge_and_write_file(
-                    spec,
-                    target,
-                    part_df,
-                    is_fallback=resolved_fallback,
-                    effective_source=effective_source,
-                    now=now,
-                )
-                total_inserted += ins
-                total_updated += upd
-                total_unchanged += unch
-                total_skipped += skp
-                all_revisions.extend(revs)
-                if wrote:
-                    partitions_written.append(target)
+                partition_batches.append((self.canonical_path(spec.name, year=yr), part_df))
         else:
-            target = self.canonical_path(spec.name)
-            ins, upd, unch, skp, revs, wrote = self._merge_and_write_file(
+            partition_batches.append((self.canonical_path(spec.name), incoming))
+
+        now = datetime.now(UTC)
+        total_inserted = 0
+        total_updated = 0
+        total_unchanged = 0
+        total_skipped = 0
+        total_fallback_inserted = 0
+        all_fallback_sources: set[str] = set()
+        all_revisions: list[RevisionRecord] = []
+        partitions_written: list[Path] = []
+
+        for target, part_df in partition_batches:
+            outcome = self._merge_and_write_file(
                 spec,
                 target,
-                incoming,
-                is_fallback=resolved_fallback,
+                part_df,
+                explicit_is_fallback=is_fallback,
+                configured_primary=configured_primary,
                 effective_source=effective_source,
                 now=now,
             )
-            total_inserted += ins
-            total_updated += upd
-            total_unchanged += unch
-            total_skipped += skp
-            all_revisions.extend(revs)
-            if wrote:
+            total_inserted += outcome.inserted
+            total_updated += outcome.updated
+            total_unchanged += outcome.unchanged
+            total_skipped += outcome.skipped_existing
+            total_fallback_inserted += outcome.fallback_inserted
+            all_fallback_sources.update(outcome.fallback_sources)
+            all_revisions.extend(outcome.revisions)
+            if outcome.wrote_file:
                 partitions_written.append(target)
 
         if all_revisions:
             self.append_revisions_log(all_revisions)
 
-        if resolved_fallback and (total_inserted > 0 or total_skipped > 0):
+        if total_fallback_inserted > 0 or total_skipped > 0:
+            src_label = (
+                ", ".join(sorted(all_fallback_sources))
+                or effective_source
+                or "unknown"
+            )
             logger.warning(
                 "Fallback source %r degraded merge for dataset %r: "
                 "filled %d missing row(s), skipped %d existing row(s)",
-                effective_source or "unknown",
+                src_label,
                 spec.name,
-                total_inserted,
+                total_fallback_inserted,
                 total_skipped,
             )
 
         if partitions_written:
             self.refresh_views([spec.name])
 
+        result_is_fallback = default_is_fallback or (
+            (total_fallback_inserted > 0 or total_skipped > 0)
+            and total_updated == 0
+            and total_inserted == total_fallback_inserted
+        )
         return MergeResult(
             dataset=spec.name,
             source=effective_source,
-            is_fallback=resolved_fallback,
+            is_fallback=result_is_fallback,
             input_rows=len(incoming),
             inserted_rows=total_inserted,
             updated_rows=total_updated,
@@ -1286,7 +1522,7 @@ class DataStore:
 
         tables = [pq.read_table(path) for path in files]
         combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
-        df = combined.to_pandas()
+        df = _arrow_to_df(combined)
 
         if spec.date_column is not None and (start_date is not None or end_date is not None):
             col = df[spec.date_column]
@@ -1307,12 +1543,29 @@ class DataStore:
     # Quality log & revisions log read/write APIs
     # ------------------------------------------------------------------
 
+    def _append_log_df(self, dataset: str, incoming_df: pd.DataFrame) -> Path:
+        spec = self.get_spec(dataset)
+        target = self.canonical_path(dataset)
+        if incoming_df.empty:
+            return target
+
+        prepared, _ = self._prepare_canonical_df(spec, incoming_df)
+        if target.is_file():
+            existing = _arrow_to_df(pq.read_table(target))
+            combined = pd.concat([existing, prepared], ignore_index=True)
+        else:
+            combined = prepared
+
+        combined = _sort_df(combined[spec.columns], spec.sort_columns)
+        _atomic_write_parquet(_df_to_arrow_table(combined, spec.schema), target)
+        self.refresh_views([dataset])
+        return target
+
     def append_quality_log(
         self,
         records: QualityLogRecord | Sequence[QualityLogRecord] | pd.DataFrame,
     ) -> Path:
         """Append one or more ``QualityLogRecord`` rows to ``canonical/quality_log.parquet``."""
-        spec = self.get_spec("quality_log")
         if isinstance(records, QualityLogRecord):
             incoming_df = pd.DataFrame([records.model_dump()])
         elif isinstance(records, pd.DataFrame):
@@ -1322,22 +1575,7 @@ class DataStore:
             if not rec_list:
                 return self.canonical_path("quality_log")
             incoming_df = pd.DataFrame([r.model_dump() for r in rec_list])
-
-        if incoming_df.empty:
-            return self.canonical_path("quality_log")
-
-        prepared = self._prepare_canonical_df(spec, incoming_df)
-        target = self.canonical_path("quality_log")
-        if target.is_file():
-            existing = pq.read_table(target).to_pandas()
-            combined = pd.concat([existing, prepared], ignore_index=True)
-        else:
-            combined = prepared
-
-        combined = _sort_df(combined[spec.columns], spec.sort_columns)
-        _atomic_write_parquet(_df_to_arrow_table(combined, spec.schema), target)
-        self.refresh_views(["quality_log"])
-        return target
+        return self._append_log_df("quality_log", incoming_df)
 
     def read_quality_log(
         self,
@@ -1385,33 +1623,21 @@ class DataStore:
 
     def append_revisions_log(
         self,
-        records: Sequence[dict[str, Any]] | pd.DataFrame,
+        records: Sequence[RevisionRecord | dict[str, Any]] | pd.DataFrame,
     ) -> Path:
         """Append revision audit rows to ``canonical/revisions_log.parquet``."""
-        spec = self.get_spec("revisions_log")
         if isinstance(records, pd.DataFrame):
             incoming_df = records.copy()
         else:
             rec_list = list(records)
             if not rec_list:
                 return self.canonical_path("revisions_log")
-            incoming_df = pd.DataFrame(rec_list)
-
-        if incoming_df.empty:
-            return self.canonical_path("revisions_log")
-
-        prepared = self._prepare_canonical_df(spec, incoming_df)
-        target = self.canonical_path("revisions_log")
-        if target.is_file():
-            existing = pq.read_table(target).to_pandas()
-            combined = pd.concat([existing, prepared], ignore_index=True)
-        else:
-            combined = prepared
-
-        combined = _sort_df(combined[spec.columns], spec.sort_columns)
-        _atomic_write_parquet(_df_to_arrow_table(combined, spec.schema), target)
-        self.refresh_views(["revisions_log"])
-        return target
+            rows = [
+                asdict(item) if isinstance(item, RevisionRecord) else dict(item)
+                for item in rec_list
+            ]
+            incoming_df = pd.DataFrame(rows)
+        return self._append_log_df("revisions_log", incoming_df)
 
     def read_revisions_log(
         self,
@@ -1438,5 +1664,6 @@ __all__ = [
     "DataStore",
     "DatasetSpec",
     "MergeResult",
+    "RevisionRecord",
     "SyncCheckpoint",
 ]

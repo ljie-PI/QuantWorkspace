@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -21,7 +22,7 @@ from qw.core.errors import (
 )
 from qw.core.models import EndpointCapability, QualityLogRecord
 from qw.data.sources.base import DataSource
-from qw.data.store import DataStore
+from qw.data.store import DataStore, RevisionRecord
 from qw.data.sync import DataSyncer, sync, update
 
 
@@ -50,14 +51,14 @@ class TestRawArchiveLayer:
         ts_path = store.write_raw("tushare", "daily", tushare_df, td)
         ak_path = store.write_raw("akshare", "daily", akshare_df, td)
 
-        assert ts_path == tmp_path / "raw" / "tushare" / "daily" / "2026-07-06.parquet"
-        assert ak_path == tmp_path / "raw" / "akshare" / "daily" / "2026-07-06.parquet"
+        assert ts_path.parent == tmp_path.resolve() / "raw" / "tushare" / "daily" / "2026-07-06"
+        assert ak_path.parent == tmp_path.resolve() / "raw" / "akshare" / "daily" / "2026-07-06"
         assert ts_path.is_file()
         assert ak_path.is_file()
 
         # No leftover temporary files after atomic replace.
-        assert list((tmp_path / "raw" / "tushare" / "daily").glob(".tmp-*")) == []
-        assert list((tmp_path / "raw" / "akshare" / "daily").glob(".tmp-*")) == []
+        assert list(ts_path.parent.glob(".tmp-*")) == []
+        assert list(ak_path.parent.glob(".tmp-*")) == []
 
         # Providers never overwrite each other's raw archives.
         read_ts = store.read_raw("tushare", "daily", td)
@@ -70,7 +71,33 @@ class TestRawArchiveLayer:
         assert store.list_raw("tushare", "daily") == [ts_path]
         assert store.list_raw("akshare", "daily") == [ak_path]
 
-    def test_raw_archive_rejects_path_traversal(self, tmp_path: Path) -> None:
+    def test_raw_archive_preserves_multiple_batches_for_same_key(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+
+        df1 = pd.DataFrame({"ts_code": ["600000.SH"], "close": [10.50]})
+        df2 = pd.DataFrame({"ts_code": ["600000.SH"], "close": [10.55]})
+
+        p1 = store.write_raw("tushare", "daily", df1, td, batch_id="batch_01")
+        p2 = store.write_raw("tushare", "daily", df2, td, batch_id="batch_02")
+
+        assert p1 != p2
+        assert p1.is_file()
+        assert p2.is_file()
+        assert store.list_raw("tushare", "daily", partition_key=td) == [p1, p2]
+        # Default read_raw returns the latest batch; explicit batch_id reads the earlier one.
+        assert store.read_raw("tushare", "daily", td)["close"].iloc[0] == pytest.approx(10.55)
+        assert store.read_raw("tushare", "daily", td, batch_id="batch_01")["close"].iloc[
+            0
+        ] == pytest.approx(10.50)
+
+        # Consecutive auto-generated batch IDs also never overwrite each other.
+        p3 = store.write_raw("tushare", "daily", df1, td)
+        p4 = store.write_raw("tushare", "daily", df2, td)
+        assert p3 != p4
+        assert len(store.list_raw("tushare", "daily", partition_key=td)) == 4
+
+    def test_raw_archive_rejects_path_traversal_and_datetime_key(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
         df = pd.DataFrame({"x": [1]})
 
@@ -81,6 +108,10 @@ class TestRawArchiveLayer:
         with pytest.raises(QuantError) as exc_info2:
             store.write_raw("tushare", "daily", df, "../../bad")
         assert exc_info2.value.code == CFG_INVALID
+
+        with pytest.raises(QuantError) as exc_dt:
+            store.write_raw("tushare", "daily", df, datetime(2026, 7, 6, 15, 0, tzinfo=UTC))
+        assert exc_dt.value.code == CFG_INVALID
 
 
 class TestCanonicalParquetAndPartitions:
@@ -193,6 +224,47 @@ class TestCanonicalParquetAndPartitions:
             store.write_canonical("daily", bad_df)
         assert exc_cols.value.code == CFG_INVALID
 
+    def test_numeric_coercion_rejects_invalid_strings_and_fractional_ints(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        store = DataStore(tmp_path)
+        bad_float_df = pd.DataFrame(
+            {
+                "trade_date": [date(2026, 7, 6)],
+                "instrument_id": ["XSHG:600000"],
+                "open": ["not_a_number"],
+                "high": [10.5],
+                "low": [9.5],
+                "close": [10.0],
+                "pre_close": [10.0],
+                "volume_shares": [100_000],
+                "turnover_cny": [1_000_000.0],
+                "source": ["tushare"],
+            }
+        )
+        with pytest.raises(QuantError) as exc_flt:
+            store.write_canonical("daily", bad_float_df)
+        assert exc_flt.value.code == CFG_INVALID
+
+        fractional_int_df = pd.DataFrame(
+            {
+                "trade_date": [date(2026, 7, 6)],
+                "instrument_id": ["XSHG:600000"],
+                "open": [10.0],
+                "high": [10.5],
+                "low": [9.5],
+                "close": [10.0],
+                "pre_close": [10.0],
+                "volume_shares": [100.7],
+                "turnover_cny": [1_000_000.0],
+                "source": ["tushare"],
+            }
+        )
+        with pytest.raises(QuantError) as exc_int:
+            store.write_canonical("daily", fractional_int_df)
+        assert exc_int.value.code == CFG_INVALID
+
 
 class TestDuckDBViewsAndCheckpoints:
     """Seam 3: DuckDB qw.duckdb canonical views and sync_checkpoints persistence."""
@@ -300,6 +372,41 @@ class TestDuckDBViewsAndCheckpoints:
         assert not reopened.is_checkpoint_completed("daily", "2026-07-06")
         assert len(reopened.list_checkpoints()) == 1
 
+    def test_duckdb_views_survive_cwd_change_with_relative_root(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        dir_a = tmp_path / "dir_a"
+        dir_b = tmp_path / "dir_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+
+        monkeypatch.chdir(dir_a)
+        store = DataStore(Path("relative_store"))
+        daily_df = pd.DataFrame(
+            {
+                "trade_date": [date(2026, 7, 6)],
+                "instrument_id": ["XSHG:600000"],
+                "open": [10.0],
+                "high": [10.5],
+                "low": [9.5],
+                "close": [10.2],
+                "pre_close": [10.0],
+                "volume_shares": [100_000],
+                "turnover_cny": [1_020_000.0],
+                "source": ["tushare"],
+            }
+        )
+        store.write_canonical("daily", daily_df)
+
+        # Change cwd to an unrelated directory and query qw.duckdb directly.
+        monkeypatch.chdir(dir_b)
+        reopened = DataStore(dir_a / "relative_store")
+        out = reopened.query("SELECT close FROM daily")
+        assert out["close"].tolist() == pytest.approx([10.2])
+        assert os.getcwd() == str(dir_b)
+
 
 class TestQualityAndRevisionsLogs:
     """Seam 4: quality_log.parquet and revisions_log.parquet read/write APIs."""
@@ -386,16 +493,16 @@ class TestQualityAndRevisionsLogs:
         ts = datetime(2026, 7, 6, 16, 0, tzinfo=UTC)
         path = store.append_revisions_log(
             [
-                {
-                    "logged_at": ts,
-                    "dataset": "daily",
-                    "instrument_id": "XSHG:600000",
-                    "trade_date": date(2026, 7, 6),
-                    "field": "close",
-                    "old_value": "10.5",
-                    "new_value": "10.55",
-                    "source": "tushare",
-                },
+                RevisionRecord(
+                    logged_at=ts,
+                    dataset="daily",
+                    instrument_id="XSHG:600000",
+                    trade_date=date(2026, 7, 6),
+                    field="close",
+                    old_value="10.5",
+                    new_value="10.55",
+                    source="tushare",
+                ),
                 {
                     "logged_at": ts,
                     "dataset": "adj_factor",
@@ -581,6 +688,86 @@ class TestMergeIronLaws:
         with pytest.raises(QuantError) as exc_info:
             store.write_canonical("adj_factor", bad_adj)
         assert exc_info.value.code == CFG_INVALID
+
+    def test_merge_iron_law_enforced_without_sources_config_mixed_df_and_mismatched_source(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        td = date(2026, 7, 6)
+
+        # Case A: sources_config=None -> different source MUST NOT overwrite existing row
+        store_no_cfg = DataStore(tmp_path / "no_cfg")
+        store_no_cfg.write_canonical(
+            "daily",
+            self._make_daily([(td, "XSHG:600000", 10.50, "  tushare  ")]),
+        )
+        # Whitespace stripped on write
+        assert store_no_cfg.read_canonical("daily")["source"].iloc[0] == "tushare"
+
+        with caplog.at_level(logging.WARNING, logger="qw.data.store"):
+            res_diff = store_no_cfg.write_canonical(
+                "daily",
+                self._make_daily(
+                    [
+                        (td, "XSHG:600000", 99.99, "akshare"),
+                        (td, "XSHE:000001", 12.30, "akshare"),
+                    ]
+                ),
+            )
+        assert res_diff.skipped_existing_rows == 1
+        assert res_diff.inserted_rows == 1
+        assert res_diff.updated_rows == 0
+        out_no_cfg = store_no_cfg.read_canonical("daily").set_index("instrument_id")
+        assert out_no_cfg.loc["XSHG:600000", "close"] == pytest.approx(10.50)
+        assert out_no_cfg.loc["XSHG:600000", "source"] == "tushare"
+        assert out_no_cfg.loc["XSHE:000001", "close"] == pytest.approx(12.30)
+        assert out_no_cfg.loc["XSHE:000001", "source"] == "akshare"
+
+        # Explicit is_fallback=False with conflicting source when sources_config is None -> error
+        with pytest.raises(QuantError) as exc_conflict:
+            store_no_cfg.write_canonical(
+                "daily",
+                self._make_daily([(td, "XSHG:600000", 88.88, "akshare")]),
+                is_fallback=False,
+            )
+        assert exc_conflict.value.code == CFG_INVALID
+
+        # Case B: mixed-source DataFrame with sources_config -> primary wins & fallback never
+        # overwrites primary (both against disk AND for in-batch duplicate keys)
+        cfg = load_sources_config()
+        store_cfg = DataStore(tmp_path / "with_cfg", sources_config=cfg)
+        store_cfg.write_canonical(
+            "daily",
+            self._make_daily([(td, "XSHG:600000", 10.50, "tushare")]),
+        )
+        mixed_df = self._make_daily(
+            [
+                (td, "XSHG:600000", 99.99, "akshare"),  # collides with primary on disk -> skip
+                (td, "XSHE:000001", 12.00, "tushare"),  # primary in-batch
+                (td, "XSHE:000001", 77.77, "akshare"),  # fallback duplicate after primary -> skip
+                (td, "XSHE:000002", 8.50, "akshare"),  # missing -> fill
+            ]
+        )
+        res_mixed = store_cfg.write_canonical("daily", mixed_df)
+        assert res_mixed.skipped_existing_rows == 2
+        assert res_mixed.inserted_rows == 2
+        out_mixed = store_cfg.read_canonical("daily").set_index("instrument_id")
+        assert out_mixed.loc["XSHG:600000", "close"] == pytest.approx(10.50)
+        assert out_mixed.loc["XSHG:600000", "source"] == "tushare"
+        assert out_mixed.loc["XSHE:000001", "close"] == pytest.approx(12.00)
+        assert out_mixed.loc["XSHE:000001", "source"] == "tushare"
+        assert out_mixed.loc["XSHE:000002", "close"] == pytest.approx(8.50)
+        assert out_mixed.loc["XSHE:000002", "source"] == "akshare"
+
+        # Case C: mismatched source= kwarg vs df["source"] -> CFG_INVALID
+        with pytest.raises(QuantError) as exc_mismatch:
+            store_cfg.write_canonical(
+                "daily",
+                self._make_daily([(td, "XSHG:600000", 10.50, "akshare")]),
+                source="tushare",
+            )
+        assert exc_mismatch.value.code == CFG_INVALID
 
     def test_revision_on_sourceless_table_logs_cleanly(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
@@ -1024,7 +1211,7 @@ class TestDataSyncAndUpdate:
         assert ts_source.calls == []
 
         # Open day with fill_missing_from_fallback=True merges primary + fallback without overwrite
-        update(
+        fill_report = update(
             store,
             {"tushare": ts_source, "qmt_export": qmt_source},
             cfg,
@@ -1032,19 +1219,170 @@ class TestDataSyncAndUpdate:
             datasets=["daily"],
             fill_missing_from_fallback=True,
         )
+        daily_step = fill_report.steps[0]
+        # Accurate net row_count = 1 (tushare) + 1 (qmt_export inserted) = 2 (NOT 3!)
+        assert daily_step.row_count == 2
+        assert len(daily_step.merge_results) == 2
+        assert daily_step.merge_results[0].source == "tushare"
+        assert daily_step.merge_results[1].source == "qmt_export"
+        assert daily_step.merge_result is not None
+        assert daily_step.merge_result.source == "tushare"
+        cp_d1 = store.get_checkpoint("daily", d1.isoformat())
+        assert cp_d1 is not None and cp_d1.row_count == 2
+
         out1 = store.read_canonical("daily").set_index("instrument_id")
         assert out1.loc["XSHG:600000", "close"] == pytest.approx(10.0)
         assert out1.loc["XSHG:600000", "source"] == "tushare"
         assert out1.loc["XSHE:000001", "close"] == pytest.approx(12.5)
         assert out1.loc["XSHE:000001", "source"] == "qmt_export"
 
-        # Subsequent update on same date re-fetches primary and logs revision
+        # Subsequent update on same date re-fetches primary, preserves prior raw archive, logs rev
         ts_source._daily[d1] = _sample_daily_row(d1, "XSHG:600000", 10.15, "tushare")
         update(store, {"tushare": ts_source}, cfg, d1, datasets=["daily"])
+        assert len(store.list_raw("tushare", "daily", partition_key=d1)) == 2
         out2 = store.read_canonical("daily").set_index("instrument_id")
         assert out2.loc["XSHG:600000", "close"] == pytest.approx(10.15)
         rev = store.read_revisions_log(dataset="daily", instrument_id="XSHG:600000")
         assert "close" in rev["field"].tolist()
+
+    def test_stale_trade_cal_refresh_and_all_closed_calendar_handling(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cfg = load_sources_config()
+        store = DataStore(tmp_path, sources_config=cfg)
+        d1, d2, d3 = date(2026, 7, 6), date(2026, 7, 7), date(2026, 7, 9)
+
+        initial_cal = pd.DataFrame(
+            {
+                "exchange": ["XSHG", "XSHG"],
+                "trade_date": [d1, d2],
+                "is_open": [True, True],
+            }
+        )
+        extended_cal = pd.DataFrame(
+            {
+                "exchange": ["XSHG"],
+                "trade_date": [d3],
+                "is_open": [True],
+            }
+        )
+        ts_source = _FakeDataSource(
+            "tushare",
+            trade_cal=initial_cal,
+            daily_by_date={
+                d1: _sample_daily_row(d1, "XSHG:600000", 10.0, "tushare"),
+                d2: _sample_daily_row(d2, "XSHG:600000", 10.1, "tushare"),
+                d3: _sample_daily_row(d3, "XSHG:600000", 10.3, "tushare"),
+            },
+        )
+
+        # (i) sync(d1, d2) followed by update(d3 > d2) with default refresh_metadata=False
+        # must auto-refresh trade_cal instead of falsely claiming d3 is a holiday!
+        sync(store, {"tushare": ts_source}, cfg, d1, d2, datasets=["trade_cal", "daily"])
+        ts_source._trade_cal = extended_cal
+        upd_report = update(store, {"tushare": ts_source}, cfg, d3, datasets=["daily"])
+        assert upd_report.is_trading_day is True
+        assert store.read_canonical("daily")["trade_date"].tolist() == [d1, d2, d3]
+
+        # If refreshed trade_cal still doesn't cover a future date -> CFG_INVALID
+        d4 = date(2026, 7, 15)
+        with pytest.raises(QuantError) as exc_uncovered:
+            update(store, {"tushare": ts_source}, cfg, d4, datasets=["daily"])
+        assert exc_uncovered.value.code == CFG_INVALID
+
+        # (ii) sync() without refreshing trade_cal when range exceeds stored coverage -> CFG_INVALID
+        with pytest.raises(QuantError) as exc_stale:
+            sync(store, {"tushare": ts_source}, cfg, d1, date(2026, 7, 20), datasets=["daily"])
+        assert exc_stale.value.code == CFG_INVALID
+
+        # (iii) Weekend-only all-closed trade_cal handled cleanly without TradingCalendar crash
+        weekend_store = DataStore(tmp_path / "weekend", sources_config=cfg)
+        sat, sun = date(2026, 7, 4), date(2026, 7, 5)
+        weekend_cal = pd.DataFrame(
+            {
+                "exchange": ["XSHG", "XSHG"],
+                "trade_date": [sat, sun],
+                "is_open": [False, False],
+            }
+        )
+        wk_source = _FakeDataSource("tushare", trade_cal=weekend_cal)
+        wk_sync = sync(
+            weekend_store,
+            {"tushare": wk_source},
+            cfg,
+            sat,
+            sun,
+            datasets=["trade_cal", "daily"],
+        )
+        assert wk_sync.completed_count == 1  # only trade_cal; 0 daily steps, no crash
+        wk_upd = update(weekend_store, {"tushare": wk_source}, cfg, sat, datasets=["daily"])
+        assert wk_upd.is_trading_day is False
+        assert wk_upd.completed_count == 0
+
+    def test_rate_limit_on_missing_policy_dataset_raises_instead_of_skipping(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cfg = load_sources_config()
+        store = DataStore(tmp_path, sources_config=cfg)
+        d1 = date(2026, 7, 6)
+        store.write_canonical("trade_cal", _sample_trade_cal())
+
+        ts_source = _FakeDataSource(
+            "tushare",
+            fail_on={
+                ("stk_limit", d1): QuantError(code=SOURCE_RATE_LIMITED, message="429 throttled")
+            },
+        )
+        # stk_limit has missing_policy=derive_in_backtest, but transient 429 MUST raise & mark
+        # checkpoint failed rather than silently skipping!
+        with pytest.raises(QuantError) as exc_rl:
+            sync(store, {"tushare": ts_source}, cfg, d1, d1, datasets=["stk_limit"])
+        assert exc_rl.value.code == SOURCE_RATE_LIMITED
+        cp = store.get_checkpoint("stk_limit", d1.isoformat())
+        assert cp is not None and cp.status == "failed"
+
+    def test_explicit_index_daily_without_index_ids_raises_cfg_invalid(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cfg = load_sources_config()
+        store = DataStore(tmp_path, sources_config=cfg)
+        d1 = date(2026, 7, 6)
+        store.write_canonical("trade_cal", _sample_trade_cal())
+
+        with pytest.raises(QuantError) as exc_sync:
+            sync(store, {}, cfg, d1, d1, datasets=["index_daily"])
+        assert exc_sync.value.code == CFG_INVALID
+
+        with pytest.raises(QuantError) as exc_upd:
+            update(store, {}, cfg, d1, datasets=["index_daily"])
+        assert exc_upd.value.code == CFG_INVALID
+
+    def test_write_raw_io_error_marks_checkpoint_failed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        cfg = load_sources_config()
+        store = DataStore(tmp_path, sources_config=cfg)
+        d1 = date(2026, 7, 6)
+        store.write_canonical("trade_cal", _sample_trade_cal())
+        ts_source = _FakeDataSource(
+            "tushare",
+            daily_by_date={d1: _sample_daily_row(d1, "XSHG:600000", 10.0, "tushare")},
+        )
+
+        def _boom(*_args: object, **_kwargs: object) -> Path:
+            raise OSError("disk full")
+
+        monkeypatch.setattr(store, "write_raw", _boom)
+        with pytest.raises(OSError, match="disk full"):
+            sync(store, {"tushare": ts_source}, cfg, d1, d1, datasets=["daily"])
+
+        cp = store.get_checkpoint("daily", d1.isoformat())
+        assert cp is not None and cp.status == "failed"
 
     def test_sync_propagates_adj_source_mixed_never_swallowed(self, tmp_path: Path) -> None:
         # Even if someone misconfigures a fallback on adj_factor, DATA_ADJ_SOURCE_MIXED propagates!

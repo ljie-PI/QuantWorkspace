@@ -6,11 +6,11 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
 from typing import Literal
 
 import pandas as pd
 
-from qw.core.calendar import TradingCalendar
 from qw.core.config import DatasetRouteConfig, SourcesConfig
 from qw.core.errors import (
     CFG_INVALID,
@@ -60,6 +60,7 @@ class SyncStepResult:
     source: str | None = None
     row_count: int = 0
     merge_result: MergeResult | None = None
+    merge_results: list[MergeResult] = field(default_factory=list)
     note: str | None = None
 
 
@@ -93,6 +94,33 @@ def _safe_raw_key(value: str) -> str:
     return value.replace(":", "_").replace("..", "_")
 
 
+def _aggregate_merge_results(results: Sequence[MergeResult]) -> MergeResult | None:
+    if not results:
+        return None
+    if len(results) == 1:
+        return results[0]
+    head = results[0]
+    seen_parts: list[Path] = []
+    seen_set: set[Path] = set()
+    for res in results:
+        for part in res.partitions_written:
+            if part not in seen_set:
+                seen_parts.append(part)
+                seen_set.add(part)
+    return MergeResult(
+        dataset=head.dataset,
+        source=head.source,
+        is_fallback=head.is_fallback,
+        input_rows=sum(r.input_rows for r in results),
+        inserted_rows=sum(r.inserted_rows for r in results),
+        updated_rows=sum(r.updated_rows for r in results),
+        unchanged_rows=sum(r.unchanged_rows for r in results),
+        skipped_existing_rows=sum(r.skipped_existing_rows for r in results),
+        revisions_logged=sum(r.revisions_logged for r in results),
+        partitions_written=seen_parts,
+    )
+
+
 class DataSyncer:
     """Orchestrates multi-source dataset routing, raw archiving, merge, and checkpoints."""
 
@@ -121,6 +149,7 @@ class DataSyncer:
         datasets: Sequence[str] | None,
         *,
         default_order: Sequence[str],
+        index_ids: Sequence[str],
     ) -> list[str]:
         if datasets is None:
             return [ds for ds in default_order if ds in self.sources_config.datasets]
@@ -137,13 +166,35 @@ class DataSyncer:
             if ds not in seen:
                 resolved.append(ds)
                 seen.add(ds)
+        if "index_daily" in seen and not index_ids:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    "'index_daily' was explicitly requested in datasets, "
+                    "but index_ids is empty"
+                ),
+                details={"datasets": list(datasets)},
+            )
         return resolved
 
-    def _load_calendar_if_present(self) -> TradingCalendar | None:
+    def _read_trade_cal_status(self) -> dict[date, bool] | None:
+        """Read stored ``canonical/trade_cal.parquet`` as ``{trade_date: is_open}``."""
         cal_path = self.store.canonical_path("trade_cal")
         if not cal_path.is_file():
             return None
-        return TradingCalendar.from_parquet(cal_path)
+        df = self.store.read_canonical("trade_cal")
+        if df.empty:
+            return {}
+        cal_map: dict[date, bool] = {}
+        for td, flag in zip(
+            df["trade_date"].tolist(),
+            df["is_open"].tolist(),
+            strict=True,
+        ):
+            if td is None:
+                continue
+            cal_map[td] = cal_map.get(td, False) or bool(flag)
+        return cal_map
 
     def _run_routed_step(
         self,
@@ -171,9 +222,10 @@ class DataSyncer:
 
         primary_succeeded = False
         succeeded_source: str | None = None
-        last_merge: MergeResult | None = None
-        total_rows = 0
+        merge_results: list[MergeResult] = []
+        net_row_count = 0
         last_error: QuantError | None = None
+        rate_limit_error: QuantError | None = None
         error_notes: list[str] = []
 
         for source_name, is_fallback in candidates:
@@ -208,6 +260,8 @@ class DataSyncer:
                     )
                     raise
                 last_error = exc
+                if exc.code == SOURCE_RATE_LIMITED:
+                    rate_limit_error = exc
                 error_notes.append(f"{source_name}: [{exc.code}] {exc.message}")
                 if not is_fallback:
                     logger.warning(
@@ -240,8 +294,8 @@ class DataSyncer:
                 raise
 
             # Archive raw payload isolated by provider, then merge into canonical layer.
-            self.store.write_raw(adapter.name, dataset, df, raw_key)
             try:
+                self.store.write_raw(adapter.name, dataset, df, raw_key)
                 merge_res = self.store.write_canonical(
                     dataset,
                     df,
@@ -260,15 +314,21 @@ class DataSyncer:
                 )
                 raise
 
-            last_merge = merge_res
-            total_rows += len(df)
+            merge_results.append(merge_res)
+            if succeeded_source is None:
+                succeeded_source = adapter.name
+                net_row_count = (
+                    merge_res.inserted_rows
+                    + merge_res.updated_rows
+                    + merge_res.unchanged_rows
+                )
+            else:
+                # Subsequent fallback fill contributes only net newly-inserted rows.
+                net_row_count += merge_res.inserted_rows
+
             if not is_fallback:
                 primary_succeeded = True
-                succeeded_source = adapter.name
-            elif succeeded_source is None:
-                succeeded_source = adapter.name
-
-            if is_fallback and not fill_missing_from_fallback:
+            elif not fill_missing_from_fallback:
                 # First successful fallback satisfies missing primary; no need to call more.
                 break
 
@@ -278,19 +338,31 @@ class DataSyncer:
                 checkpoint_key,
                 status="completed",
                 source=succeeded_source,
-                row_count=total_rows,
+                row_count=net_row_count,
             )
             return SyncStepResult(
                 dataset=dataset,
                 checkpoint_key=checkpoint_key,
                 status="completed",
                 source=succeeded_source,
-                row_count=total_rows,
-                merge_result=last_merge,
+                row_count=net_row_count,
+                merge_result=_aggregate_merge_results(merge_results),
+                merge_results=merge_results,
             )
 
         # All configured sources failed or were unavailable.
         summary_note = "; ".join(error_notes) or "no configured sources available"
+        if rate_limit_error is not None:
+            self.store.record_checkpoint(
+                dataset,
+                checkpoint_key,
+                status="failed",
+                source=None,
+                row_count=0,
+                note=summary_note,
+            )
+            raise rate_limit_error
+
         if route.missing_policy is not None:
             logger.warning(
                 "All sources unavailable for dataset %r (%s); skipping per missing_policy=%r (%s)",
@@ -359,7 +431,7 @@ class DataSyncer:
     def _run_static_dataset(
         self,
         dataset: str,
-        range_key: str,
+        checkpoint_key: str,
         *,
         resume: bool,
         fill_missing_from_fallback: bool,
@@ -371,12 +443,67 @@ class DataSyncer:
         }
         return self._run_routed_step(
             dataset=dataset,
-            checkpoint_key=range_key,
-            raw_key=_safe_raw_key(range_key),
+            checkpoint_key=checkpoint_key,
+            raw_key=_safe_raw_key(checkpoint_key),
             fetcher=fetchers[dataset],
             resume=resume,
             fill_missing_from_fallback=fill_missing_from_fallback,
         )
+
+    def _sync_non_daily_datasets(
+        self,
+        report: SyncReport,
+        *,
+        target_datasets: Sequence[str],
+        start: date,
+        end: date,
+        checkpoint_key: str,
+        range_raw_key: str | date,
+        index_ids: Sequence[str],
+        resume: bool,
+        fill_missing_from_fallback: bool,
+    ) -> None:
+        """Run static metadata and range datasets (dividend, index_daily) shared by sync/update."""
+        for ds in _STATIC_DATASETS:
+            if ds in target_datasets:
+                report.steps.append(
+                    self._run_static_dataset(
+                        ds,
+                        checkpoint_key,
+                        resume=resume,
+                        fill_missing_from_fallback=fill_missing_from_fallback,
+                    )
+                )
+
+        if "dividend" in target_datasets:
+            report.steps.append(
+                self._run_routed_step(
+                    dataset="dividend",
+                    checkpoint_key=checkpoint_key,
+                    raw_key=range_raw_key,
+                    fetcher=lambda src: src.fetch_dividends(start, end),
+                    resume=resume,
+                    fill_missing_from_fallback=fill_missing_from_fallback,
+                )
+            )
+
+        if "index_daily" in target_datasets:
+            for idx_id in index_ids:
+                idx_key = f"{idx_id}:{checkpoint_key}"
+
+                def _fetch_index(src: DataSource, iid: str = idx_id) -> pd.DataFrame:
+                    return src.fetch_index_daily(iid, start, end)
+
+                report.steps.append(
+                    self._run_routed_step(
+                        dataset="index_daily",
+                        checkpoint_key=idx_key,
+                        raw_key=_safe_raw_key(idx_key),
+                        fetcher=_fetch_index,
+                        resume=resume,
+                        fill_missing_from_fallback=fill_missing_from_fallback,
+                    )
+                )
 
     def sync(
         self,
@@ -396,7 +523,11 @@ class DataSyncer:
                 details={"start": start.isoformat(), "end": end.isoformat()},
             )
 
-        target_datasets = self._resolve_target_datasets(datasets, default_order=_ALL_SYNC_DATASETS)
+        target_datasets = self._resolve_target_datasets(
+            datasets,
+            default_order=_ALL_SYNC_DATASETS,
+            index_ids=index_ids,
+        )
         report = SyncReport(start=start, end=end)
         range_key = f"{start.isoformat()}_{end.isoformat()}"
 
@@ -413,63 +544,52 @@ class DataSyncer:
                 )
             )
 
-        # 2. Static/reference metadata tables.
-        for ds in _STATIC_DATASETS:
-            if ds in target_datasets:
-                report.steps.append(
-                    self._run_static_dataset(
-                        ds,
-                        range_key,
-                        resume=resume,
-                        fill_missing_from_fallback=fill_missing_from_fallback,
-                    )
-                )
-
-        # 3. Date-range tables (dividend, index_daily).
-        if "dividend" in target_datasets:
-            report.steps.append(
-                self._run_routed_step(
-                    dataset="dividend",
-                    checkpoint_key=range_key,
-                    raw_key=range_key,
-                    fetcher=lambda src: src.fetch_dividends(start, end),
-                    resume=resume,
-                    fill_missing_from_fallback=fill_missing_from_fallback,
-                )
-            )
-
-        if "index_daily" in target_datasets:
-            for idx_id in index_ids:
-                idx_key = f"{idx_id}:{range_key}"
-
-                def _fetch_index(src: DataSource, iid: str = idx_id) -> pd.DataFrame:
-                    return src.fetch_index_daily(iid, start, end)
-
-                report.steps.append(
-                    self._run_routed_step(
-                        dataset="index_daily",
-                        checkpoint_key=idx_key,
-                        raw_key=_safe_raw_key(idx_key),
-                        fetcher=_fetch_index,
-                        resume=resume,
-                        fill_missing_from_fallback=fill_missing_from_fallback,
-                    )
-                )
+        # 2 & 3. Static metadata + range datasets.
+        self._sync_non_daily_datasets(
+            report,
+            target_datasets=target_datasets,
+            start=start,
+            end=end,
+            checkpoint_key=range_key,
+            range_raw_key=range_key,
+            index_ids=index_ids,
+            resume=resume,
+            fill_missing_from_fallback=fill_missing_from_fallback,
+        )
 
         # 4. By-trade-date datasets iterated strictly over open trading sessions.
         by_date_targets = [ds for ds in _BY_DATE_DATASETS if ds in target_datasets]
         if by_date_targets:
-            calendar = self._load_calendar_if_present()
-            if calendar is None:
+            cal_map = self._read_trade_cal_status()
+            if not cal_map:
                 raise QuantError(
                     code=CFG_INVALID,
                     message=(
-                        "canonical trade_cal.parquet not found; sync 'trade_cal' before "
+                        "canonical trade_cal.parquet not found or empty; sync 'trade_cal' before "
                         "backfilling by-trade-date datasets"
                     ),
                     details={"start": start.isoformat(), "end": end.isoformat()},
                 )
-            trading_dates = calendar.range(start, end)
+            cal_min = min(cal_map)
+            cal_max = max(cal_map)
+            if start < cal_min or end > cal_max:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=(
+                        f"stored trade_cal.parquet coverage {cal_min.isoformat()}.."
+                        f"{cal_max.isoformat()} does not cover requested sync range "
+                        f"{start.isoformat()}..{end.isoformat()}; refresh 'trade_cal' first"
+                    ),
+                    details={
+                        "start": start.isoformat(),
+                        "end": end.isoformat(),
+                        "calendar_start": cal_min.isoformat(),
+                        "calendar_end": cal_max.isoformat(),
+                    },
+                )
+            trading_dates = sorted(
+                td for td, is_open in cal_map.items() if is_open and start <= td <= end
+            )
             for td in trading_dates:
                 for ds in by_date_targets:
                     report.steps.append(
@@ -497,10 +617,15 @@ class DataSyncer:
         if refresh_metadata:
             default_update = ["trade_cal", *_STATIC_DATASETS, *default_update]
 
-        target_datasets = self._resolve_target_datasets(datasets, default_order=default_update)
+        target_datasets = self._resolve_target_datasets(
+            datasets,
+            default_order=default_update,
+            index_ids=index_ids,
+        )
         report = SyncReport(start=trade_date, end=trade_date)
         day_key = trade_date.isoformat()
 
+        trade_cal_refreshed = False
         if "trade_cal" in target_datasets:
             report.steps.append(
                 self._run_routed_step(
@@ -512,9 +637,34 @@ class DataSyncer:
                     fill_missing_from_fallback=fill_missing_from_fallback,
                 )
             )
+            trade_cal_refreshed = True
 
-        calendar = self._load_calendar_if_present()
-        if calendar is not None and not calendar.is_open(trade_date):
+        cal_map = self._read_trade_cal_status()
+        if cal_map is not None and trade_date not in cal_map:
+            if not trade_cal_refreshed and "trade_cal" in self.sources_config.datasets:
+                report.steps.append(
+                    self._run_routed_step(
+                        dataset="trade_cal",
+                        checkpoint_key=day_key,
+                        raw_key=trade_date,
+                        fetcher=lambda src: src.fetch_trade_cal(trade_date, trade_date),
+                        resume=False,
+                        fill_missing_from_fallback=fill_missing_from_fallback,
+                    )
+                )
+                cal_map = self._read_trade_cal_status()
+
+            if cal_map is None or trade_date not in cal_map:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=(
+                        f"stored trade_cal.parquet does not cover {trade_date.isoformat()} "
+                        "even after refreshing trade_cal"
+                    ),
+                    details={"trade_date": trade_date.isoformat()},
+                )
+
+        if cal_map is not None and not cal_map[trade_date]:
             logger.info(
                 "Skipping incremental update for closed non-trading date %s",
                 trade_date.isoformat(),
@@ -522,46 +672,17 @@ class DataSyncer:
             report.is_trading_day = False
             return report
 
-        for ds in _STATIC_DATASETS:
-            if ds in target_datasets:
-                report.steps.append(
-                    self._run_static_dataset(
-                        ds,
-                        day_key,
-                        resume=False,
-                        fill_missing_from_fallback=fill_missing_from_fallback,
-                    )
-                )
-
-        if "dividend" in target_datasets:
-            report.steps.append(
-                self._run_routed_step(
-                    dataset="dividend",
-                    checkpoint_key=day_key,
-                    raw_key=trade_date,
-                    fetcher=lambda src: src.fetch_dividends(trade_date, trade_date),
-                    resume=False,
-                    fill_missing_from_fallback=fill_missing_from_fallback,
-                )
-            )
-
-        if "index_daily" in target_datasets:
-            for idx_id in index_ids:
-                idx_key = f"{idx_id}:{day_key}"
-
-                def _fetch_index_day(src: DataSource, iid: str = idx_id) -> pd.DataFrame:
-                    return src.fetch_index_daily(iid, trade_date, trade_date)
-
-                report.steps.append(
-                    self._run_routed_step(
-                        dataset="index_daily",
-                        checkpoint_key=idx_key,
-                        raw_key=_safe_raw_key(idx_key),
-                        fetcher=_fetch_index_day,
-                        resume=False,
-                        fill_missing_from_fallback=fill_missing_from_fallback,
-                    )
-                )
+        self._sync_non_daily_datasets(
+            report,
+            target_datasets=target_datasets,
+            start=trade_date,
+            end=trade_date,
+            checkpoint_key=day_key,
+            range_raw_key=trade_date,
+            index_ids=index_ids,
+            resume=False,
+            fill_missing_from_fallback=fill_missing_from_fallback,
+        )
 
         for ds in _BY_DATE_DATASETS:
             if ds in target_datasets:
