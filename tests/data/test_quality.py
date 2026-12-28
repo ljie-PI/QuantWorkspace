@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import math
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -17,10 +16,12 @@ from qw.core.errors import (
     CFG_INVALID,
     DATA_QUALITY_BLOCKER,
     DATA_SPOT_MISMATCH,
+    SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
     QuantError,
 )
 from qw.core.models import EndpointCapability
+from qw.core.run_log import SHANGHAI_TZ
 from qw.data.quality import (
     DataQualityChecker,
     compare_adj_ratios,
@@ -31,8 +32,6 @@ from qw.data.quality import (
 )
 from qw.data.sources.base import DataSource
 from qw.data.store import CANONICAL_SPECS, DataStore
-
-SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 
 class TestAvailabilityRules:
@@ -458,6 +457,230 @@ class TestLayer1HardQualityChecks:
             for c in report.checks
         )
 
+    def test_null_and_blank_instrument_id_blocked_in_pk_check(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        df = _make_clean_daily_rows(td, count=3)
+        df.loc[0, "instrument_id"] = None
+        df.loc[1, "instrument_id"] = "   "
+        daily_part = store.canonical_path("daily", year=2026)
+        daily_part.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.Table.from_pandas(
+                df, schema=CANONICAL_SPECS["daily"].schema, preserve_index=False
+            ),
+            daily_part,
+        )
+
+        adj_df = pd.DataFrame(
+            {
+                "trade_date": [td],
+                "instrument_id": [None],
+                "adj_factor": [1.0],
+                "source": ["tushare"],
+            }
+        )
+        adj_part = store.canonical_path("adj_factor", year=2026)
+        adj_part.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.Table.from_pandas(
+                adj_df, schema=CANONICAL_SPECS["adj_factor"].schema, preserve_index=False
+            ),
+            adj_part,
+        )
+
+        report = run_layer1(
+            store,
+            td,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "blocked"
+        pk_check = next(c for c in report.checks if c.check_id == "layer1_pk_unique")
+        assert pk_check.severity == "blocker"
+        assert pk_check.affected_count == 3
+        sample_df = pd.read_csv(Path(pk_check.sample_uri or ""))
+        assert set(sample_df["reason"]) == {"null_or_blank_primary_key"}
+        assert set(sample_df["dataset"]) == {"daily", "adj_factor"}
+
+    def test_ex_dividend_first_day_no_prior_history_emits_warning_not_blocker(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        ex_td = date(2026, 7, 6)
+        store.write_canonical("daily", _make_clean_daily_rows(ex_td, count=2, base_price=10.0))
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [ex_td, ex_td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600001"],
+                    "adj_factor": [1.2, 1.0],
+                    "source": ["tushare", "tushare"],
+                }
+            ),
+        )
+        store.write_canonical(
+            "dividend",
+            pd.DataFrame(
+                {
+                    "instrument_id": ["XSHG:600000"],
+                    "end_date": [date(2025, 12, 31)],
+                    "ann_date": [date(2026, 4, 1)],
+                    "record_date": [date(2026, 7, 3)],
+                    "ex_date": [ex_td],
+                    "pay_date": [ex_td],
+                    "div_listdate": [None],
+                    "cash_div_per_share": [0.50],
+                    "bonus_ratio": [0.0],
+                    "source": ["tushare"],
+                }
+            ),
+        )
+
+        report = run_layer1(
+            store,
+            ex_td,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        assert report.blocker_count == 0
+        assert report.warning_count == 1
+        warn_check = next(
+            c for c in report.checks if c.check_id == "layer1_ex_dividend_missing_history"
+        )
+        assert warn_check.severity == "warning"
+        assert warn_check.affected_count == 1
+
+    def test_ex_dividend_prev_adj_date_gap_blocked_and_cooccurring_warning_retained(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        td_m2 = date(2026, 7, 2)
+        td_m1 = date(2026, 7, 3)
+        ex_td = date(2026, 7, 6)
+
+        # Stock 0 traded on td_m2, td_m1, ex_td, but adj_factor is MISSING on td_m1 (gap!)
+        # Stock 1 only has bars starting on ex_td (no prior history -> warning)
+        # Stock 2 has normal history and passes
+        d_m2 = _make_clean_daily_rows(td_m2, count=3, base_price=10.0)
+        d_m2 = d_m2.loc[d_m2["instrument_id"] != "XSHG:600001"]
+        d_m1 = _make_clean_daily_rows(td_m1, count=3, base_price=10.0)
+        d_m1 = d_m1.loc[d_m1["instrument_id"] != "XSHG:600001"]
+        d_ex = _make_clean_daily_rows(ex_td, count=3, base_price=10.0)
+        store.write_canonical("daily", pd.concat([d_m2, d_m1, d_ex], ignore_index=True))
+
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [td_m2, ex_td, ex_td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600000", "XSHG:600001"],
+                    "adj_factor": [2.0, 2.1, 1.5],
+                    "source": ["tushare"] * 3,
+                }
+            ),
+        )
+        store.write_canonical(
+            "dividend",
+            pd.DataFrame(
+                {
+                    "instrument_id": ["XSHG:600000", "XSHG:600001"],
+                    "end_date": [date(2025, 12, 31), date(2025, 12, 31)],
+                    "ann_date": [date(2026, 4, 1), date(2026, 4, 1)],
+                    "record_date": [td_m1, td_m1],
+                    "ex_date": [ex_td, ex_td],
+                    "pay_date": [ex_td, ex_td],
+                    "div_listdate": [None, None],
+                    "cash_div_per_share": [0.50, 0.50],
+                    "bonus_ratio": [0.0, 0.0],
+                    "source": ["tushare", "tushare"],
+                }
+            ),
+        )
+
+        report = run_layer1(
+            store,
+            ex_td,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "blocked"
+        assert report.blocker_count == 1
+        assert report.warning_count == 1
+
+        blocker_check = next(
+            c for c in report.checks if c.check_id == "layer1_ex_dividend_consistency"
+        )
+        warn_check = next(
+            c for c in report.checks if c.check_id == "layer1_ex_dividend_missing_history"
+        )
+        assert blocker_check.severity == "blocker"
+        assert blocker_check.affected_count == 1
+        assert warn_check.severity == "warning"
+        assert warn_check.affected_count == 1
+
+        sample_df = pd.read_csv(Path(blocker_check.sample_uri or ""))
+        assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600001"}
+        by_inst = sample_df.set_index("instrument_id")
+        assert by_inst.loc["XSHG:600000", "reason"] == "missing_prev_day_adj_factor"
+        assert by_inst.loc["XSHG:600000", "severity"] == "blocker"
+        assert by_inst.loc["XSHG:600001", "severity"] == "warning"
+
+    def test_trade_cal_anchors_coverage_ignores_stray_closed_day_and_flags_closed_bars(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        open_prior = [
+            date(2026, 6, 29),
+            date(2026, 6, 30),
+            date(2026, 7, 1),
+            date(2026, 7, 2),
+            date(2026, 7, 3),
+        ]
+        closed_day = date(2026, 7, 4)  # Saturday (closed)
+        td_target = date(2026, 7, 6)
+        clock = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
+
+        cal_df = pd.DataFrame(
+            {
+                "exchange": ["XSHG"] * 7,
+                "trade_date": [*open_prior, closed_day, td_target],
+                "is_open": [True, True, True, True, True, False, True],
+            }
+        )
+        store.write_canonical("trade_cal", cal_df)
+
+        # Populate 4 of the 5 prior open days with 20 stocks (skip 2026-07-01 as missing session),
+        # plus a stray 1-stock bar on the closed Saturday!
+        for d in (open_prior[0], open_prior[1], open_prior[3], open_prior[4]):
+            store.write_canonical("daily", _make_clean_daily_rows(d, count=20))
+        store.write_canonical("daily", _make_clean_daily_rows(closed_day, count=1))
+        # Target day has 18 stocks (10% drop vs true open-day mean 20, whereas diluted/stray
+        # mean would have been lower and could hide the drop!)
+        store.write_canonical("daily", _make_clean_daily_rows(td_target, count=18))
+
+        report_open = run_layer1(store, td_target, now_fn=lambda: clock)
+        assert report_open.status == "blocked"
+        cov_check = next(c for c in report_open.checks if c.check_id == "layer1_coverage_drop")
+        assert cov_check.severity == "blocker"
+        cov_df = pd.read_csv(Path(cov_check.sample_uri or ""), keep_default_na=False)
+        assert cov_df["prior_mean"].iloc[0] == pytest.approx(20.0)
+        assert cov_df["instrument_id"].iloc[0] == ""
+
+        # Missing prior open session 2026-07-01 is surfaced as a warning without diluting mean
+        miss_check = next(
+            c for c in report_open.checks if c.check_id == "layer1_prior_open_session_missing"
+        )
+        assert miss_check.severity == "warning"
+        assert miss_check.affected_count == 1
+
+        # Running Layer 1 directly on the closed Saturday with a stray bar flags trade_cal blocker
+        report_closed = run_layer1(store, closed_day, now_fn=lambda: clock)
+        assert report_closed.status == "blocked"
+        cal_check = next(
+            c for c in report_closed.checks if c.check_id == "layer1_trade_cal_open"
+        )
+        assert cal_check.severity == "blocker"
+
 
 class _FakeVerifySource:
     """Offline fake implementing the DataSource protocol for Layer 2 & Layer 3 tests."""
@@ -470,12 +693,14 @@ class _FakeVerifySource:
         spot_error: Exception | None = None,
         daily_by_symbol: dict[str, pd.DataFrame] | None = None,
         adj_by_date: dict[date, pd.DataFrame] | None = None,
+        adj_error: Exception | None = None,
     ) -> None:
         self.name = name
         self._spot_df = spot_df
         self._spot_error = spot_error
         self._daily_by_symbol = daily_by_symbol or {}
         self._adj_by_date = adj_by_date
+        self._adj_error = adj_error
         self.spot_calls: int = 0
         self.symbol_daily_queries: list[str] = []
         self.adj_date_queries: list[date] = []
@@ -526,6 +751,8 @@ class _FakeVerifySource:
 
     def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame:
         self.adj_date_queries.append(trade_date)
+        if self._adj_error is not None:
+            raise self._adj_error
         if self._adj_by_date is None:
             raise self._unsupported("adj_factor")
         df = self._adj_by_date.get(trade_date)
@@ -811,6 +1038,96 @@ class TestLayer2SpotReconciliation:
         assert len(logs) == 1
         assert logs[0].status == "warning"
 
+    def test_qmt_data_quality_blocker_propagates_without_silent_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td = date(2026, 7, 6)
+        canonical_df = _make_clean_daily_rows(td, count=3)
+        store.write_canonical("daily", canonical_df)
+
+        qmt_tampered = _FakeVerifySource(
+            "qmt_export",
+            spot_error=QuantError(code=DATA_QUALITY_BLOCKER, message="sha256 mismatch"),
+        )
+        ak_src = _FakeVerifySource("akshare", spot_df=canonical_df.assign(source="akshare"))
+
+        with pytest.raises(QuantError) as exc_info:
+            run_layer2(
+                store,
+                td,
+                sources={"qmt_export": qmt_tampered, "akshare": ak_src},
+                sources_config=sources_cfg,
+                now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert qmt_tampered.spot_calls == 1
+        assert ak_src.spot_calls == 0
+
+    def test_layer2_missing_turnover_and_trade_date_columns_emit_warnings(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td = date(2026, 7, 6)
+        canonical_df = _make_clean_daily_rows(td, count=3)
+        store.write_canonical("daily", canonical_df)
+
+        # Snapshot intentionally lacks both turnover_cny and trade_date columns
+        partial_spot = canonical_df[["instrument_id", "close"]].copy()
+        report = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=partial_spot)},
+            sources_config=sources_cfg,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        warn_ids = {c.check_id for c in report.checks if c.severity == "warning"}
+        assert "layer2_spot_missing_turnover_col" in warn_ids
+        assert "layer2_spot_missing_trade_date_col" in warn_ids
+
+    def test_layer2_low_overlap_warns_while_qmt_excluding_bse_passes(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td = date(2026, 7, 6)
+        clock = datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ)
+
+        non_bse_df = _make_clean_daily_rows(td, count=10)
+        bse_df = _make_clean_daily_rows(td, count=2)
+        bse_df["instrument_id"] = ["XBSE:430047", "XBSE:830799"]
+        store.write_canonical("daily", pd.concat([non_bse_df, bse_df], ignore_index=True))
+
+        # Case A: QMT snapshot includes all 10 non-BSE stocks and omits 2 BSE stocks -> PASS
+        qmt_no_bse = non_bse_df.assign(source="qmt_export")
+        r_ok = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=qmt_no_bse)},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert r_ok.status == "pass"
+
+        # Case B: Snapshot only covers 4 of 10 non-BSE stocks (40% < 95%) -> warning
+        qmt_partial = non_bse_df.iloc[:4].assign(source="qmt_export")
+        r_low = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=qmt_partial)},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert r_low.status == "warning"
+        overlap_check = next(
+            c for c in r_low.checks if c.check_id == "layer2_spot_low_overlap"
+        )
+        assert overlap_check.severity == "warning"
+        assert overlap_check.affected_count == 6
+
 
 class TestLayer3AnomalyReview:
     """Seam 4: Layer 3 on-demand return jump detection & base-invariant adj ratio review."""
@@ -1009,9 +1326,8 @@ class TestLayer3AnomalyReview:
         assert jump_check.sample_uri is not None
 
         review_csv_path = Path(jump_check.sample_uri)
-        review_json_path = review_csv_path.with_suffix(".json")
         assert review_csv_path.is_file()
-        assert review_json_path.is_file()
+        assert not review_csv_path.with_suffix(".json").exists()
 
         review_df = pd.read_csv(review_csv_path).set_index("instrument_id")
         assert set(review_df.index) == {"XSHG:600001", "XSHG:688999"}
@@ -1023,11 +1339,6 @@ class TestLayer3AnomalyReview:
         assert review_df.loc["XSHG:688999", "close_status"] == "mismatch"
         assert review_df.loc["XSHG:688999", "adj_ratio_status"] == "mismatch"
         assert review_df.loc["XSHG:688999", "review_conclusion"] == "mismatch_detected"
-
-        json_payload = json.loads(review_json_path.read_text(encoding="utf-8"))
-        assert json_payload["trade_date"] == "2026-07-06"
-        assert json_payload["anomaly_count"] == 2
-        assert len(json_payload["items"]) == 2
 
         logs = store.read_quality_log_records(trade_date=td, layer="layer3")
         assert len(logs) == 1
@@ -1105,6 +1416,237 @@ class TestLayer3AnomalyReview:
         assert review_df["instrument_id"].tolist() == ["XSHG:600000"]
         assert review_df["close_status"].iloc[0] == "consistent"
         assert review_df["adj_ratio_status"].iloc[0] == "unsupported_by_fallback"
+        assert review_df["review_conclusion"].iloc[0] == "needs_manual_review"
+
+    def test_layer3_primary_adj_missing_concludes_needs_manual_review(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        df_prev = _make_clean_daily_rows(prev_td, count=1, base_price=20.0)
+        df_curr = _make_clean_daily_rows(td, count=1, base_price=10.0)  # -50% unadjusted split
+        store.write_canonical("daily", df_prev)
+        store.write_canonical("daily", df_curr)
+        # No adj_factor stored -> primary_adj_missing
+
+        fallback_src = _FakeVerifySource(
+            "akshare",
+            daily_by_symbol={
+                "XSHG:600000": pd.concat([df_prev, df_curr], ignore_index=True).assign(
+                    source="akshare"
+                )
+            },
+        )
+        report = run_layer3(
+            store,
+            td,
+            sources={"akshare": fallback_src},
+            now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        jump_check = next(c for c in report.checks if c.check_id == "layer3_return_jump")
+        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
+        assert review_df["close_status"].iloc[0] == "consistent"
+        assert review_df["adj_ratio_status"].iloc[0] == "primary_adj_missing"
+        assert review_df["review_conclusion"].iloc[0] == "needs_manual_review"
+
+    def test_layer3_transient_rate_limit_is_fallback_unavailable_not_unsupported(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        df_prev = _make_clean_daily_rows(prev_td, count=1, base_price=10.0)
+        df_curr = _make_clean_daily_rows(td, count=1, base_price=13.5)
+        store.write_canonical("daily", df_prev)
+        store.write_canonical("daily", df_curr)
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [prev_td, td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600000"],
+                    "adj_factor": [1.0, 1.0],
+                    "source": ["tushare", "tushare"],
+                }
+            ),
+        )
+
+        rate_limited_src = _FakeVerifySource(
+            "akshare",
+            daily_by_symbol={"XSHG:600000": df_curr.assign(source="akshare")},
+            adj_error=QuantError(code=SOURCE_RATE_LIMITED, message="429 rate limited"),
+        )
+        report = run_layer3(
+            store,
+            td,
+            sources={"akshare": rate_limited_src},
+            now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        jump_check = next(c for c in report.checks if c.check_id == "layer3_return_jump")
+        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
+        assert review_df["adj_ratio_status"].iloc[0] == "fallback_unavailable"
+        assert review_df["review_conclusion"].iloc[0] == "needs_manual_review"
+
+    def test_layer3_ipo_spanning_weekend_holiday_and_pre_listing_bar_not_suppressed(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        # Tue Jun 30 -> Wed Jul 1 -> Thu Jul 2 -> Fri Jul 3 -> (Sat/Sun + Mon Jul 6 holiday)
+        # -> Tue Jul 7 (session 5, 7 natural days!) -> Wed Jul 8 (session 6)
+        open_dates = [
+            date(2026, 6, 30),  # session 1
+            date(2026, 7, 1),   # session 2
+            date(2026, 7, 2),   # session 3
+            date(2026, 7, 3),   # session 4
+            date(2026, 7, 7),   # session 5 (natural days since list_date = 7 > 5!)
+            date(2026, 7, 8),   # session 6
+        ]
+        closed_dates = [date(2026, 7, 4), date(2026, 7, 5), date(2026, 7, 6)]
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                {
+                    "exchange": ["XSHG"] * (len(open_dates) + len(closed_dates)),
+                    "trade_date": [*open_dates, *closed_dates],
+                    "is_open": [*([True] * len(open_dates)), *([False] * len(closed_dates))],
+                }
+            ),
+        )
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                {
+                    "instrument_id": ["XSHE:300888", "XSHG:600777"],
+                    "symbol": ["300888", "600777"],
+                    "exchange": ["XSHE", "XSHG"],
+                    "board": ["chinext", "main"],
+                    "list_status": ["L", "L"],
+                    "list_date": [
+                        date(2026, 6, 30),  # Tue IPO spanning weekend+holiday
+                        date(2026, 7, 10),  # Corrupt pre-listing bar (list_date > trade_date)!
+                    ],
+                    "delist_date": [None, None],
+                }
+            ),
+        )
+
+        def _row(d: date, inst: str, close: float) -> dict[str, object]:
+            return {
+                "trade_date": d,
+                "instrument_id": inst,
+                "open": close,
+                "high": round(close * 1.01, 4),
+                "low": round(close * 0.99, 4),
+                "close": close,
+                "pre_close": close,
+                "volume_shares": 100_000,
+                "turnover_cny": round(100_000 * close, 2),
+                "source": "tushare",
+            }
+
+        store.write_canonical(
+            "daily",
+            pd.DataFrame(
+                [
+                    _row(date(2026, 7, 3), "XSHE:300888", 10.0),
+                    _row(date(2026, 7, 3), "XSHG:600777", 10.0),
+                    # Jul 7: 300888 jumps +40% on session 5 (excluded);
+                    # 600777 pre-listing jumps +40% (must NOT be suppressed!)
+                    _row(date(2026, 7, 7), "XSHE:300888", 14.0),
+                    _row(date(2026, 7, 7), "XSHG:600777", 14.0),
+                    # Jul 8: 300888 jumps +35% on session 6 (now included!)
+                    _row(date(2026, 7, 8), "XSHE:300888", 18.9),
+                ]
+            ),
+        )
+
+        fb = _FakeVerifySource("akshare")
+        r_s5 = run_layer3(
+            store,
+            date(2026, 7, 7),
+            sources={"akshare": fb},
+            now_fn=lambda: datetime(2026, 7, 7, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert r_s5.status == "warning"
+        # 300888 (session 5) excluded; 600777 (pre-listing corrupt bar) MUST be surfaced!
+        assert fb.symbol_daily_queries == ["XSHG:600777"]
+
+        fb2 = _FakeVerifySource("akshare")
+        r_s6 = run_layer3(
+            store,
+            date(2026, 7, 8),
+            sources={"akshare": fb2},
+            now_fn=lambda: datetime(2026, 7, 8, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert r_s6.status == "warning"
+        assert fb2.symbol_daily_queries == ["XSHE:300888"]
+
+    def test_layer3_verifies_prev_date_close_and_flags_corrupt_prev_close(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        # Canonical prev_td close is corrupted (7.0 instead of 10.0), causing a +42.8% jump
+        df_prev_bad = _make_clean_daily_rows(prev_td, count=1, base_price=7.0)
+        df_curr = _make_clean_daily_rows(td, count=1, base_price=10.0)
+        store.write_canonical("daily", df_prev_bad)
+        store.write_canonical("daily", df_curr)
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [prev_td, td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600000"],
+                    "adj_factor": [1.0, 1.0],
+                    "source": ["tushare", "tushare"],
+                }
+            ),
+        )
+
+        # Fallback has true prev_td close=10.0 and curr close=10.0 (curr matches, prev mismatches!)
+        df_prev_true = _make_clean_daily_rows(prev_td, count=1, base_price=10.0)
+        fallback_src = _FakeVerifySource(
+            "akshare",
+            daily_by_symbol={
+                "XSHG:600000": pd.concat([df_prev_true, df_curr], ignore_index=True).assign(
+                    source="akshare"
+                )
+            },
+            adj_by_date={
+                prev_td: pd.DataFrame(
+                    {
+                        "trade_date": [prev_td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [10.0],
+                        "source": ["akshare"],
+                    }
+                ),
+                td: pd.DataFrame(
+                    {
+                        "trade_date": [td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [10.0],
+                        "source": ["akshare"],
+                    }
+                ),
+            },
+        )
+        report = run_layer3(
+            store,
+            td,
+            sources={"akshare": fallback_src},
+            now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        jump_check = next(c for c in report.checks if c.check_id == "layer3_return_jump")
+        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
+        assert review_df["close_status"].iloc[0] == "mismatch"
+        assert review_df["prev_close_abs_diff"].iloc[0] == pytest.approx(3.0, abs=1e-6)
+        assert review_df["review_conclusion"].iloc[0] == "mismatch_detected"
 
     def test_check_date_orchestrates_all_layers_and_persists_logs(
         self, tmp_path: Path
