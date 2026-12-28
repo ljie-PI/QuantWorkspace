@@ -5,8 +5,11 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import get_args
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from pydantic import ValidationError
 
@@ -92,6 +95,7 @@ def test_all_frozen_error_codes_from_plan_exist() -> None:
         "LIVE_PACKAGE_UNKNOWN",
     }
     assert errors.FROZEN_ERROR_CODES == expected_codes
+    assert set(get_args(errors.ErrorCode)) == expected_codes
     for code in expected_codes:
         assert getattr(errors, code) == code
 
@@ -188,6 +192,9 @@ def test_derive_board_valid_and_cdr_non_conflict(
         ("XSHG", "300001", None),  # wrong exchange for chinext prefix
         ("XHKG", "000700", None),  # unknown exchange
         ("XSHG", "60000", None),  # invalid symbol length
+        ("XSHG", "\u00b2" * 6, None),  # unicode superscript digits rejected
+        ("XBSE", "\u00b2" * 6, None),  # unicode superscript digits rejected even on XBSE
+        ("XSHG", "\uff16\uff10\uff10\uff10\uff10\uff10", None),  # fullwidth digits rejected
     ],
 )
 def test_derive_board_raises_cfg_invalid_on_conflict_or_unknown(
@@ -372,6 +379,27 @@ def test_config_rejects_missing_policy_in_fallback_and_missing_files(tmp_path: P
         load_yaml_config(malformed, SourcesConfig)
     assert exc_info3.value.code == errors.CFG_INVALID
 
+    unknown_top_key = tmp_path / "unknown_top.yaml"
+    unknown_top_key.write_text(
+        "datasets:\n"
+        "  daily: {primary: tushare, fallback: []}\n"
+        "unknown_section: {foo: bar}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(errors.QuantError) as exc_info4:
+        load_yaml_config(unknown_top_key, SourcesConfig)
+    assert exc_info4.value.code == errors.CFG_INVALID
+
+    unknown_dataset_key = tmp_path / "unknown_dataset_key.yaml"
+    unknown_dataset_key.write_text(
+        "datasets:\n"
+        "  daily: {primary: tushare, falback: [akshare]}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(errors.QuantError) as exc_info5:
+        load_yaml_config(unknown_dataset_key, SourcesConfig)
+    assert exc_info5.value.code == errors.CFG_INVALID
+
 
 def test_runtime_paths_support_env_overrides(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -394,6 +422,11 @@ def test_runtime_paths_support_env_overrides(
     assert overridden.data_dir == data_override
     assert overridden.runs_dir == runs_override
     assert overridden.qmt_export_dir == qmt_override
+
+    alt_qmt = tmp_path / "alt_qmt"
+    monkeypatch.setenv("CUSTOM_QMT_EXPORT_DIR", str(alt_qmt))
+    custom_env_paths = load_runtime_paths(qmt_export_dir_env="CUSTOM_QMT_EXPORT_DIR")
+    assert custom_env_paths.qmt_export_dir == alt_qmt
 
 
 def test_trading_calendar_from_parquet_and_operations() -> None:
@@ -438,6 +471,58 @@ def test_trading_calendar_from_parquet_and_operations() -> None:
     with pytest.raises(errors.QuantError) as exc_closed_zero:
         cal.shift(date(2026, 5, 1), 0)
     assert exc_closed_zero.value.code == errors.CFG_INVALID
+
+    # Input date outside calendar span must raise QuantError(CFG_INVALID) even when n points inward
+    with pytest.raises(errors.QuantError) as exc_before_span:
+        cal.shift(date(2026, 4, 1), 1)
+    assert exc_before_span.value.code == errors.CFG_INVALID
+
+    with pytest.raises(errors.QuantError) as exc_after_span:
+        cal.shift(date(2026, 6, 1), -1)
+    assert exc_after_span.value.code == errors.CFG_INVALID
+
+
+def test_trading_calendar_from_parquet_validates_date_and_is_open_strictly(
+    tmp_path: Path,
+) -> None:
+    # String is_open values ("0", "False", "1", "true") must parse accurately
+    str_flags_path = tmp_path / "str_flags.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "trade_date": ["2026-04-20", "2026-04-21", "2026-04-22", "2026-04-23"],
+                "is_open": ["1", "0", "False", "true"],
+            }
+        ),
+        str_flags_path,
+    )
+    cal = TradingCalendar.from_parquet(str_flags_path)
+    assert cal.range(date(2026, 4, 20), date(2026, 4, 23)) == [
+        date(2026, 4, 20),
+        date(2026, 4, 23),
+    ]
+
+    # Malformed date strings must raise QuantError(CFG_INVALID), not raw ValueError
+    for bad_date in ("20269999", "not-a-date"):
+        bad_date_path = tmp_path / f"bad_{bad_date}.parquet"
+        pq.write_table(
+            pa.table({"trade_date": [bad_date], "is_open": [True]}),
+            bad_date_path,
+        )
+        with pytest.raises(errors.QuantError) as exc_date:
+            TradingCalendar.from_parquet(bad_date_path)
+        assert exc_date.value.code == errors.CFG_INVALID
+
+    # Unrecognized or null is_open values must raise QuantError(CFG_INVALID)
+    for idx, bad_flag in enumerate(("maybe", None, 2)):
+        bad_flag_path = tmp_path / f"bad_flag_{idx}.parquet"
+        pq.write_table(
+            pa.table({"trade_date": ["2026-04-20"], "is_open": [bad_flag]}),
+            bad_flag_path,
+        )
+        with pytest.raises(errors.QuantError) as exc_flag:
+            TradingCalendar.from_parquet(bad_flag_path)
+        assert exc_flag.value.code == errors.CFG_INVALID
 
 
 def test_trading_calendar_in_memory_dedup_sort_and_invalid_inputs(tmp_path: Path) -> None:

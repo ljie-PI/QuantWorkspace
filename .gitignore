@@ -16,8 +16,7 @@ venv/
 ENV/
 env/
 .ENV/
-.env/
-.env.*
+.env*
 !.env.example
 
 # IDE / editor

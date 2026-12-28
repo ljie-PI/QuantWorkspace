@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from datetime import date, datetime
@@ -11,6 +12,8 @@ import pyarrow.parquet as pq
 
 from qw.core.errors import CFG_INVALID, QuantError
 
+_COMPACT_DATE_RE = re.compile(r"^[0-9]{8}$")
+
 
 def _coerce_date(value: object) -> date:
     if isinstance(value, datetime):
@@ -19,12 +22,37 @@ def _coerce_date(value: object) -> date:
         return value
     if isinstance(value, str):
         text = value.strip()
-        if len(text) == 8 and text.isdigit():
-            return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
-        return date.fromisoformat(text)
+        try:
+            if _COMPACT_DATE_RE.match(text):
+                return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+            return date.fromisoformat(text)
+        except ValueError as exc:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"malformed trading date string: {value!r}",
+                details={"value": repr(value), "error": str(exc)},
+            ) from exc
     raise QuantError(
         code=CFG_INVALID,
         message=f"invalid trading date value: {value!r}",
+        details={"value": repr(value)},
+    )
+
+
+def _coerce_is_open(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("1", "true"):
+            return True
+        if normalized in ("0", "false"):
+            return False
+    raise QuantError(
+        code=CFG_INVALID,
+        message=f"invalid is_open flag value: {value!r}",
         details={"value": repr(value)},
     )
 
@@ -83,11 +111,11 @@ class TradingCalendar:
 
         raw_dates = table.column("trade_date").to_pylist()
         raw_flags = table.column("is_open").to_pylist()
-        open_dates = [
-            _coerce_date(raw_d)
-            for raw_d, flag in zip(raw_dates, raw_flags, strict=True)
-            if bool(flag)
-        ]
+        open_dates: list[date] = []
+        for raw_d, flag in zip(raw_dates, raw_flags, strict=True):
+            coerced_date = _coerce_date(raw_d)
+            if _coerce_is_open(flag):
+                open_dates.append(coerced_date)
         return cls(open_dates)
 
     def is_open(self, d: date) -> bool:
@@ -96,6 +124,21 @@ class TradingCalendar:
 
     def shift(self, d: date, n: int) -> date:
         """Shift ``d`` by ``n`` trading sessions; raise ``CFG_INVALID`` on out-of-bounds."""
+        if d < self._dates[0] or d > self._dates[-1]:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    f"date {d.isoformat()} is outside trading calendar span "
+                    f"{self._dates[0].isoformat()}..{self._dates[-1].isoformat()}"
+                ),
+                details={
+                    "date": d.isoformat(),
+                    "n": n,
+                    "calendar_start": self._dates[0].isoformat(),
+                    "calendar_end": self._dates[-1].isoformat(),
+                },
+            )
+
         if d in self._index:
             target = self._index[d] + n
         else:

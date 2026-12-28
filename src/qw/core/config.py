@@ -5,21 +5,28 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import CapabilitiesManifest
 
 MissingPolicy = Literal["derive_in_backtest", "infer_missing_bar"]
-_RESERVED_MISSING_POLICIES: frozenset[str] = frozenset(
-    {"derive_in_backtest", "infer_missing_bar"}
-)
+_RESERVED_MISSING_POLICIES: frozenset[str] = frozenset(get_args(MissingPolicy))
+
+
+def _validate_source_name(value: str, *, field_label: str) -> str:
+    name = value.strip()
+    if not name or name in _RESERVED_MISSING_POLICIES:
+        raise ValueError(f"{field_label} must be a real DataSource name, got {value!r}")
+    return name
 
 
 class DatasetRouteConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     primary: str
     fallback: list[str] = Field(default_factory=list)
     daily_verify: list[str] = Field(default_factory=list)
@@ -29,32 +36,25 @@ class DatasetRouteConfig(BaseModel):
     @field_validator("primary")
     @classmethod
     def _validate_primary(cls, value: str) -> str:
-        name = value.strip()
-        if not name or name in _RESERVED_MISSING_POLICIES:
-            raise ValueError(f"primary must be a real DataSource name, got {value!r}")
-        return name
+        return _validate_source_name(value, field_label="primary")
 
     @field_validator("fallback", "daily_verify")
     @classmethod
     def _validate_source_list(cls, values: list[str]) -> list[str]:
-        cleaned: list[str] = []
-        for item in values:
-            name = item.strip()
-            if not name or name in _RESERVED_MISSING_POLICIES:
-                raise ValueError(
-                    f"source list must contain real DataSource names only, got {item!r}"
-                )
-            cleaned.append(name)
-        return cleaned
+        return [_validate_source_name(item, field_label="source list item") for item in values]
 
 
 class TushareSourceConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     max_calls_per_min: int = Field(default=180, gt=0)
     retry_times: int = Field(default=3, ge=0)
     batch_mode: Literal["by_trade_date"] = "by_trade_date"
 
 
 class QmtExportConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     export_dir_env: str = "QUANT_QMT_EXPORT_DIR"
     volume_unit: Literal["lot", "share"] = "lot"
     max_snapshot_age_sec: int = Field(default=120, gt=0)
@@ -62,6 +62,8 @@ class QmtExportConfig(BaseModel):
 
 
 class QualityThresholdsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     spot_close_abs_tol_cny: float = Field(default=0.01, ge=0.0)
     spot_turnover_rel_tol: float = Field(default=0.001, ge=0.0)
     spot_turnover_abs_tol_cny: float = Field(default=1000.0, ge=0.0)
@@ -70,6 +72,8 @@ class QualityThresholdsConfig(BaseModel):
 
 
 class SourcesConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     datasets: dict[str, DatasetRouteConfig]
     tushare: TushareSourceConfig = Field(default_factory=TushareSourceConfig)
     qmt_export: QmtExportConfig = Field(default_factory=QmtExportConfig)
@@ -131,12 +135,16 @@ def load_capabilities_manifest(
     return load_yaml_config(path, CapabilitiesManifest)
 
 
-def load_runtime_paths(env: Mapping[str, str] | None = None) -> RuntimePathsConfig:
+def load_runtime_paths(
+    env: Mapping[str, str] | None = None,
+    *,
+    qmt_export_dir_env: str = "QUANT_QMT_EXPORT_DIR",
+) -> RuntimePathsConfig:
     """Resolve runtime storage paths with environment variable overrides."""
     source = os.environ if env is None else env
     raw_data_dir = source.get("QUANT_DATA_DIR", "").strip()
     raw_runs_dir = source.get("QUANT_RUNS_DIR", "").strip()
-    raw_qmt_dir = source.get("QUANT_QMT_EXPORT_DIR", "").strip()
+    raw_qmt_dir = source.get(qmt_export_dir_env, "").strip()
 
     return RuntimePathsConfig(
         data_dir=Path(raw_data_dir) if raw_data_dir else Path("data_store"),

@@ -20,6 +20,7 @@ QualityStatus = Literal["pass", "warning", "blocked"]
 _CANONICAL_RE = re.compile(r"^(XSHG|XSHE|XBSE):([0-9]{6})$")
 _SUFFIX_RE = re.compile(r"^([0-9]{6})\.(SH|SZ|BJ|XSHG|XSHE|XBSE)$")
 _PREFIX_RE = re.compile(r"^(SH|SZ|BJ)([0-9]{6})$")
+_ASCII_SYMBOL_RE = re.compile(r"^[0-9]{6}$")
 
 _EXCHANGE_ALIAS_TO_MIC: dict[str, Exchange] = {
     "SH": "XSHG",
@@ -97,7 +98,7 @@ def derive_board(exchange: str, symbol: str, tushare_market: str | None = None) 
     """
     ex = exchange.strip().upper()
     sym = symbol.strip()
-    if ex not in ("XSHG", "XSHE", "XBSE") or len(sym) != 6 or not sym.isdigit():
+    if ex not in ("XSHG", "XSHE", "XBSE") or not _ASCII_SYMBOL_RE.match(sym):
         raise QuantError(
             code=CFG_INVALID,
             message=f"invalid exchange/symbol for board derivation: {exchange!r}, {symbol!r}",
@@ -180,27 +181,22 @@ class QualityCheckItem(BaseModel):
     sample_uri: str | None = None
 
 
-class QualityReport(BaseModel):
+class _QualitySummaryBase(BaseModel):
     trade_date: date
     layer: QualityLayer
     status: QualityStatus
     checked_at: AwareDatetime
     available_at: AwareDatetime
     availability_basis: AvailabilityBasis
+    blocker_count: int
+    warning_count: int
+
+
+class QualityReport(_QualitySummaryBase):
     checks: list[QualityCheckItem]
-    blocker_count: int
-    warning_count: int
 
 
-class QualityLogRecord(BaseModel):
-    trade_date: date
-    layer: QualityLayer
-    status: QualityStatus
-    blocker_count: int
-    warning_count: int
-    checked_at: AwareDatetime
-    available_at: AwareDatetime
-    availability_basis: AvailabilityBasis
+class QualityLogRecord(_QualitySummaryBase):
     report_uri: str | None = None
 
 
