@@ -15,6 +15,7 @@ from qw.core.config import load_capabilities_manifest
 from qw.core.errors import SOURCE_AUTH_FAILED, QuantError
 from qw.core.models import CapabilitiesManifest, EndpointCapability, ProviderCapabilities
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data.sources._common import redact_token
 from qw.data.sources.base import DataSource
 
 
@@ -24,6 +25,32 @@ def _iter_named_sources(
     if isinstance(sources, Mapping):
         return [(str(name), src) for name, src in sources.items()]
     return [(src.name, src) for src in sources]
+
+
+def _build_failed_datasets(
+    existing: ProviderCapabilities | None,
+    *,
+    status: Literal["denied", "unavailable"],
+    now: datetime,
+    note: str,
+) -> dict[str, EndpointCapability]:
+    safe_note = redact_token(note)
+    if existing is not None and existing.datasets:
+        return {
+            ds_name: EndpointCapability(status=status, verified_at=now, note=safe_note)
+            for ds_name in existing.datasets
+        }
+    return {"_probe": EndpointCapability(status=status, verified_at=now, note=safe_note)}
+
+
+def _sanitize_datasets(
+    datasets: Mapping[str, EndpointCapability],
+) -> dict[str, EndpointCapability]:
+    """Defense-in-depth token redaction on all endpoint capability notes."""
+    return {
+        ds_name: cap.model_copy(update={"note": redact_token(cap.note)})
+        for ds_name, cap in datasets.items()
+    }
 
 
 def probe_sources(
@@ -49,54 +76,31 @@ def probe_sources(
     for provider_name, source in _iter_named_sources(sources):
         sdk_ver_raw = getattr(source, "sdk_version", None)
         sdk_version = str(sdk_ver_raw) if sdk_ver_raw is not None else None
+        existing = providers.get(provider_name)
         try:
-            datasets = source.probe()
+            datasets = _sanitize_datasets(source.probe())
         except QuantError as exc:
             err_status: Literal["denied", "unavailable"] = (
                 "denied" if exc.code == SOURCE_AUTH_FAILED else "unavailable"
             )
-            existing = providers.get(provider_name)
-            if existing is not None and existing.datasets:
-                datasets = {
-                    ds_name: EndpointCapability(
-                        status=err_status,
-                        verified_at=now,
-                        note=exc.message,
-                    )
-                    for ds_name in existing.datasets
-                }
-            else:
-                datasets = {
-                    "_probe": EndpointCapability(
-                        status=err_status,
-                        verified_at=now,
-                        note=exc.message,
-                    )
-                }
+            datasets = _build_failed_datasets(
+                existing,
+                status=err_status,
+                now=now,
+                note=exc.message,
+            )
         except Exception as exc:
-            existing = providers.get(provider_name)
-            if existing is not None and existing.datasets:
-                datasets = {
-                    ds_name: EndpointCapability(
-                        status="unavailable",
-                        verified_at=now,
-                        note=str(exc),
-                    )
-                    for ds_name in existing.datasets
-                }
-            else:
-                datasets = {
-                    "_probe": EndpointCapability(
-                        status="unavailable",
-                        verified_at=now,
-                        note=str(exc),
-                    )
-                }
+            datasets = _build_failed_datasets(
+                existing,
+                status="unavailable",
+                now=now,
+                note=str(exc),
+            )
 
         providers[provider_name] = ProviderCapabilities(
             provider=provider_name,
             sdk_version=sdk_version,
-            datasets=dict(datasets),
+            datasets=datasets,
         )
 
     return CapabilitiesManifest(updated_at=now, providers=providers)

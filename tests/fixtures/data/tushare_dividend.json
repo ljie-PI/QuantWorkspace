@@ -1,117 +1,138 @@
 {
-  "pages": [
-    [
-      {
-        "ts_code": "600000.SH",
-        "end_date": "20251231",
-        "ann_date": "20260320",
-        "div_proc": "实施",
-        "stk_div": 0.0,
-        "stk_bo_rate": 0.0,
-        "stk_co_rate": 0.0,
-        "cash_div": 0.45,
-        "cash_div_tax": 0.50,
-        "record_date": "20260610",
-        "ex_date": "20260611",
-        "pay_date": "20260611",
-        "div_listdate": null
-      },
-      {
-        "ts_code": "000001.SZ",
-        "end_date": "20251231",
-        "ann_date": "20260325",
-        "div_proc": "实施",
-        "stk_div": null,
-        "stk_bo_rate": 0.2,
-        "stk_co_rate": 0.3,
-        "cash_div": 0.18,
-        "cash_div_tax": 0.20,
-        "record_date": "20260614",
-        "ex_date": "20260615",
-        "pay_date": "20260615",
-        "div_listdate": "20260616"
-      }
+  "by_ex_date": {
+    "20260611": [
+      [
+        {
+          "ts_code": "600000.SH",
+          "end_date": "20251231",
+          "ann_date": "20260320",
+          "div_proc": "实施",
+          "stk_div": 0.0,
+          "stk_bo_rate": 0.0,
+          "stk_co_rate": 0.0,
+          "cash_div": 0.45,
+          "cash_div_tax": 0.50,
+          "record_date": "20260610",
+          "ex_date": "20260611",
+          "pay_date": "20260611",
+          "div_listdate": null
+        }
+      ]
     ],
-    [
-      {
-        "ts_code": "000001.SZ",
-        "end_date": "20251231",
-        "ann_date": "20260325",
-        "div_proc": "实施",
-        "stk_div": null,
-        "stk_bo_rate": 0.2,
-        "stk_co_rate": 0.3,
-        "cash_div": 0.18,
-        "cash_div_tax": 0.20,
-        "record_date": "20260614",
-        "ex_date": "20260615",
-        "pay_date": "20260615",
-        "div_listdate": "20260616"
-      },
-      {
-        "ts_code": "300750.SZ",
-        "end_date": "20251231",
-        "ann_date": "20260401",
-        "div_proc": "预案",
-        "stk_div": 0.1,
-        "stk_bo_rate": 0.1,
-        "stk_co_rate": 0.0,
-        "cash_div": 0.9,
-        "cash_div_tax": 1.0,
-        "record_date": "20260620",
-        "ex_date": "20260621",
-        "pay_date": "20260621",
-        "div_listdate": null
-      }
-    ],
-    [
-      {
-        "ts_code": "688981.SH",
-        "end_date": "20251231",
-        "ann_date": "20260410",
-        "div_proc": "实施",
-        "stk_div": 0.4,
-        "stk_bo_rate": 0.1,
-        "stk_co_rate": 0.3,
-        "cash_div": 0.27,
-        "cash_div_tax": 0.30,
-        "record_date": "20260701",
-        "ex_date": "20260702",
-        "pay_date": "20260702",
-        "div_listdate": "20260703"
-      },
-      {
-        "ts_code": "002594.SZ",
-        "end_date": "20251231",
-        "ann_date": "20260415",
-        "div_proc": "实施",
-        "stk_div": 0.0,
-        "stk_bo_rate": null,
-        "stk_co_rate": null,
-        "cash_div": 0.10,
-        "cash_div_tax": 0.12,
-        "record_date": null,
-        "ex_date": null,
-        "pay_date": null,
-        "div_listdate": null
-      }
-    ],
-    [
-      {
-        "ts_code": "600000.SH",
-        "end_date": "20260630",
-        "ann_date": "20260820",
-        "div_proc": "实施",
-        "stk_div": 0.0,
-        "stk_bo_rate": 0.0,
-        "stk_co_rate": 0.0,
-        "cash_div": 0.09,
-        "cash_div_tax": 0.10,
-        "record_date": "20260910",
-        "ex_date": "20260911",
-        "pay_date": "20260911",
-        "div_listdate": null
-      }
+    "20260615": [
+      [
+        {
+          "ts_code": "000001.SZ",
+          "end_date": "20251231",
+          "ann_date": "20260325",
+          "div_proc": "实施",
+          "stk_div": null,
+          "stk_bo_rate": 0.2,
+          "stk_co_rate": 0.3,
+          "cash_div": 0.18,
+          "cash_div_tax": 0.20,
+          "record_date": "20260614",
+          "ex_date": "20260615",
+          "pay_date": "20260615",
+          "div_listdate": "20260616"
+        },
+        {
+          "ts_code": "300750.SZ",
+          "end_date": "20251231",
+          "ann_date": "20260401",
+          "div_proc": "预案",
+          "stk_div": 0.1,
+          "stk_bo_rate": 0.1,
+          "stk_co_rate": 0.0,
+          "cash_div": 0.9,
+          "cash_div_tax": 1.0,
+          "record_date": "20260614",
+          "ex_date": "20260615",
+          "pay_date": "20260615",
+          "div_listdate": null
+        }
+      ],
+      [
+        {
+          "ts_code": "000001.SZ",
+          "end_date": "20251231",
+          "ann_date": "20260325",
+          "div_proc": "实施",
+          "stk_div": null,
+          "stk_bo_rate": 0.2,
+          "stk_co_rate": 0.3,
+          "cash_div": 0.18,
+          "cash_div_tax": 0.20,
+          "record_date": "20260614",
+          "ex_date": "20260615",
+          "pay_date": "20260615",
+          "div_listdate": "20260616"
+        },
+        {
+          "ts_code": "688981.SH",
+          "end_date": "20251231",
+          "ann_date": "20260410",
+          "div_proc": "实施",
+          "stk_div": 0.4,
+          "stk_bo_rate": 0.1,
+          "stk_co_rate": 0.3,
+          "cash_div": 0.27,
+          "cash_div_tax": 0.30,
+          "record_date": "20260614",
+          "ex_date": "20260615",
+          "pay_date": "20260615",
+          "div_listdate": "20260616"
+        }
+      ],
+      [
+        {
+          "ts_code": "002594.SZ",
+          "end_date": "20251231",
+          "ann_date": "20260415",
+          "div_proc": "实施",
+          "stk_div": 0.0,
+          "stk_bo_rate": null,
+          "stk_co_rate": null,
+          "cash_div": 0.10,
+          "cash_div_tax": 0.12,
+          "record_date": null,
+          "ex_date": null,
+          "pay_date": null,
+          "div_listdate": null
+        },
+        {
+          "ts_code": "600000.SH",
+          "end_date": "20260630",
+          "ann_date": "20260520",
+          "div_proc": "实施",
+          "stk_div": 0.0,
+          "stk_bo_rate": 0.0,
+          "stk_co_rate": 0.0,
+          "cash_div": 0.09,
+          "cash_div_tax": 0.10,
+          "record_date": "20260614",
+          "ex_date": "20260615",
+          "pay_date": "20260615",
+          "div_listdate": null
+        }
+      ],
+      [
+        {
+          "ts_code": "600000.SH",
+          "end_date": "20251231",
+          "ann_date": "20260320",
+          "div_proc": "实施",
+          "stk_div": 0.0,
+          "stk_bo_rate": 0.0,
+          "stk_co_rate": 0.0,
+          "cash_div": 0.45,
+          "cash_div_tax": 0.50,
+          "record_date": "20260610",
+          "ex_date": "20260611",
+          "pay_date": "20260611",
+          "div_listdate": null
+        }
+      ]
     ]
-  ]
+  }
 }

@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import importlib
 import logging
-import re
 import time
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -21,150 +20,51 @@ from qw.core.errors import (
 )
 from qw.core.models import EndpointCapability, normalize_instrument_id, to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data.sources._common import (
+    DAILY_COLS,
+    DIVIDEND_COLS,
+    INDEX_DAILY_COLS,
+    INDUSTRY_MAP_COLS,
+    TRADE_CAL_COLS,
+    first_present,
+    fmt_date,
+    infer_a_share_instrument_id,
+    parse_optional_date,
+    require_float,
+    to_decimal,
+    to_optional_float,
+    today_shanghai,
+)
 
 logger = logging.getLogger(__name__)
 
-_SH_PREFIX3 = ("600", "601", "603", "605", "688", "689")
-_SZ_PREFIX3 = ("000", "001", "002", "003", "300", "301")
-_BSE_PREFIX2 = ("43", "83", "87", "88", "92")
-_B_SHARE_PREFIX3 = ("900", "200")
-_SIX_DIGIT_RE = re.compile(r"^[0-9]{6}$")
-
-_TRADE_CAL_COLS = ["exchange", "trade_date", "is_open"]
-_DAILY_COLS = [
-    "trade_date",
-    "instrument_id",
-    "open",
-    "high",
-    "low",
-    "close",
-    "pre_close",
-    "volume_shares",
-    "turnover_cny",
-    "source",
-]
-_DIVIDEND_COLS = [
-    "instrument_id",
-    "end_date",
-    "ann_date",
-    "record_date",
-    "ex_date",
-    "pay_date",
-    "div_listdate",
-    "cash_div_per_share",
-    "bonus_ratio",
-    "source",
-]
-_INDEX_DAILY_COLS = ["trade_date", "index_id", "open", "high", "low", "close", "source"]
-_INDUSTRY_MAP_COLS = [
-    "instrument_id",
-    "industry_l1",
-    "effective_from",
-    "effective_to",
-    "pit_quality",
-    "source",
-]
-
 _TEN = Decimal("10")
+_REPORT_QUARTER_ENDS: tuple[tuple[int, int], ...] = (
+    (3, 31),
+    (6, 30),
+    (9, 30),
+    (12, 31),
+)
 
 
-def _today_shanghai() -> date:
-    return datetime.now(SHANGHAI_TZ).date()
+def _dividend_report_periods(
+    start: date,
+    end: date,
+    *,
+    upper_bound: date | None = None,
+) -> list[str]:
+    """Generate quarterly/semi-annual report period dates bounded by ``min(end, upper_bound)``."""
+    effective_end = min(end, upper_bound) if upper_bound is not None else end
+    lower_bound = date(start.year - 1, 3, 31)
+    if effective_end < lower_bound:
+        return []
 
-
-def _fmt_date(d: date) -> str:
-    return d.strftime("%Y%m%d")
-
-
-def _parse_optional_date(val: Any) -> date | None:
-    if val is None or pd.isna(val):
-        return None
-    if isinstance(val, datetime):
-        return val.date()
-    if isinstance(val, date):
-        return val
-    text = str(val).strip()
-    if not text or text.lower() in ("none", "nan", "nat", "-"):
-        return None
-    if len(text) == 8 and text.isdigit():
-        return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
-    return date.fromisoformat(text[:10])
-
-
-def _to_optional_float(val: Any) -> float | None:
-    if val is None or pd.isna(val):
-        return None
-    return float(val)
-
-
-def _require_float(val: Any, *, field: str) -> float:
-    parsed = _to_optional_float(val)
-    if parsed is None:
-        raise QuantError(
-            code=CFG_INVALID,
-            message=f"missing required numeric value for field {field!r}",
-            details={"field": field},
-        )
-    return parsed
-
-
-def _to_decimal(val: Any) -> Decimal | None:
-    if val is None or pd.isna(val):
-        return None
-    text = str(val).strip()
-    if not text or text.lower() in ("none", "nan", "-"):
-        return None
-    return Decimal(text)
-
-
-def _infer_a_share_instrument_id(raw_code: Any) -> str | None:
-    """Convert raw 6-digit or prefixed AKShare A-share code to ``{EXCHANGE}:{CODE}``.
-
-    Returns ``None`` for B-shares (``900xxx``/``200xxx``) or unrecognized symbols.
-    """
-    if raw_code is None or pd.isna(raw_code):
-        return None
-    text = str(raw_code).strip().upper()
-    if not text:
-        return None
-
-    # Already prefixed/suffixed (e.g. SH600000, 600000.SH, XSHG:600000)
-    if not _SIX_DIGIT_RE.match(text):
-        try:
-            canonical = normalize_instrument_id(text)
-        except ValueError:
-            return None
-        _, code = canonical.split(":")
-        if code.startswith(_B_SHARE_PREFIX3):
-            return None
-        return canonical
-
-    if text.startswith(_B_SHARE_PREFIX3):
-        return None
-    if text[:3] in _SH_PREFIX3:
-        return f"XSHG:{text}"
-    if text[:3] in _SZ_PREFIX3:
-        return f"XSHE:{text}"
-    if text[:2] in _BSE_PREFIX2:
-        return f"XBSE:{text}"
-    return None
-
-
-def _first_present(rec: Mapping[Hashable, Any], keys: Sequence[str]) -> Any:
-    for key in keys:
-        if key in rec:
-            val = rec[key]
-            if val is not None and not pd.isna(val):
-                return val
-    return None
-
-
-def _dividend_report_periods(start: date, end: date) -> list[str]:
-    """Generate semi-annual/annual EastMoney report periods covering ``[start, end]``."""
     periods: list[str] = []
-    for year in range(start.year - 1, end.year + 1):
-        periods.append(f"{year}0630")
-        periods.append(f"{year}1231")
+    for year in range(start.year - 1, effective_end.year + 1):
+        for month, day in _REPORT_QUARTER_ENDS:
+            period_d = date(year, month, day)
+            if lower_bound <= period_d <= effective_end:
+                periods.append(fmt_date(period_d))
     return periods
 
 
@@ -182,7 +82,7 @@ class AKShareSource:
         retry_times: int = 2,
         backoff_base_sec: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
-        today_fn: Callable[[], date] = _today_shanghai,
+        today_fn: Callable[[], date] = today_shanghai,
         probe_sample_date: date | None = None,
         sdk_version: str | None = None,
     ) -> None:
@@ -266,6 +166,11 @@ class AKShareSource:
                     )
                     self._sleep_fn(delay)
                     continue
+                reason = (
+                    "network_error"
+                    if isinstance(exc, (TimeoutError, ConnectionError))
+                    else "upstream_error"
+                )
                 raise QuantError(
                     code=SOURCE_RATE_LIMITED,
                     message=f"akshare request failed on {endpoint}: {exc}",
@@ -273,13 +178,14 @@ class AKShareSource:
                         "provider": self.name,
                         "endpoint": endpoint,
                         "attempts": attempts,
+                        "reason": reason,
                     },
                 ) from None
 
         raise QuantError(
             code=SOURCE_RATE_LIMITED,
             message=f"akshare request failed on {endpoint}: {last_exc}",
-            details={"provider": self.name, "endpoint": endpoint},
+            details={"provider": self.name, "endpoint": endpoint, "reason": "upstream_error"},
         )
 
     def _unsupported(self, dataset: str, reason: str) -> QuantError:
@@ -315,14 +221,24 @@ class AKShareSource:
     # --- Supported endpoints ---
 
     def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
+        if start > end:
+            return pd.DataFrame(columns=TRADE_CAL_COLS)
         raw = self._call_api("tool_trade_date_hist_sina")
+        if raw.empty:
+            return pd.DataFrame(columns=TRADE_CAL_COLS)
+
+        col = "trade_date" if "trade_date" in raw.columns else raw.columns[0]
+        all_parsed: set[date] = set()
         open_dates: set[date] = set()
-        if not raw.empty:
-            col = "trade_date" if "trade_date" in raw.columns else raw.columns[0]
-            for val in raw[col].tolist():
-                parsed = _parse_optional_date(val)
-                if parsed is not None and start <= parsed <= end:
+        for val in raw[col].tolist():
+            parsed = parse_optional_date(val)
+            if parsed is not None:
+                all_parsed.add(parsed)
+                if start <= parsed <= end:
                     open_dates.add(parsed)
+
+        if not all_parsed:
+            return pd.DataFrame(columns=TRADE_CAL_COLS)
 
         rows: list[dict[str, Any]] = []
         cursor = start
@@ -336,39 +252,39 @@ class AKShareSource:
             )
             cursor += timedelta(days=1)
 
-        return pd.DataFrame(rows, columns=_TRADE_CAL_COLS)
+        return pd.DataFrame(rows, columns=TRADE_CAL_COLS)
 
     def fetch_market_spot_snapshot(self) -> pd.DataFrame:
         raw = self._call_api("stock_zh_a_spot_em")
         if raw.empty:
-            return pd.DataFrame(columns=_DAILY_COLS)
+            return pd.DataFrame(columns=DAILY_COLS)
 
         snap_date = self._today_fn()
         rows: list[dict[str, Any]] = []
         for rec in raw.to_dict(orient="records"):
-            instrument_id = _infer_a_share_instrument_id(rec.get("代码"))
+            instrument_id = infer_a_share_instrument_id(rec.get("代码"))
             if instrument_id is None:
                 continue
 
-            close_val = _to_optional_float(rec.get("最新价"))
+            close_val = to_optional_float(rec.get("最新价"))
             if close_val is None:
                 continue
 
-            open_val = _to_optional_float(rec.get("今开"))
-            high_val = _to_optional_float(rec.get("最高"))
-            low_val = _to_optional_float(rec.get("最低"))
-            pre_close_val = _to_optional_float(rec.get("昨收"))
-            vol_lots = _to_optional_float(rec.get("成交量")) or 0.0
-            turnover = _to_optional_float(rec.get("成交额")) or 0.0
+            open_val = to_optional_float(rec.get("今开"))
+            high_val = to_optional_float(rec.get("最高"))
+            low_val = to_optional_float(rec.get("最低"))
+            pre_close_val = to_optional_float(rec.get("昨收"))
+            vol_lots = to_optional_float(rec.get("成交量")) or 0.0
+            turnover = to_optional_float(rec.get("成交额")) or 0.0
 
-            rec_date = _parse_optional_date(rec.get("trade_date") or rec.get("日期")) or snap_date
+            rec_date = parse_optional_date(first_present(rec, ("trade_date", "日期"))) or snap_date
             rows.append(
                 {
                     "trade_date": rec_date,
                     "instrument_id": instrument_id,
-                    "open": open_val if open_val is not None else close_val,
-                    "high": high_val if high_val is not None else close_val,
-                    "low": low_val if low_val is not None else close_val,
+                    "open": open_val,
+                    "high": high_val,
+                    "low": low_val,
                     "close": close_val,
                     "pre_close": pre_close_val,
                     "volume_shares": int(round(vol_lots * 100.0)),
@@ -378,9 +294,9 @@ class AKShareSource:
             )
 
         if not rows:
-            return pd.DataFrame(columns=_DAILY_COLS)
+            return pd.DataFrame(columns=DAILY_COLS)
 
-        df = pd.DataFrame(rows, columns=_DAILY_COLS)
+        df = pd.DataFrame(rows, columns=DAILY_COLS)
         df = df.drop_duplicates(subset=["trade_date", "instrument_id"], keep="last")
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
@@ -396,43 +312,45 @@ class AKShareSource:
 
         Strictly passes ``adjust=""`` to prohibit supplier forward/backward adjusted prices.
         """
+        if start > end:
+            return pd.DataFrame(columns=DAILY_COLS)
         canonical = normalize_instrument_id(instrument_id)
         _, code = canonical.split(":")
         raw = self._call_api(
             "stock_zh_a_hist",
             symbol=code,
             period="daily",
-            start_date=_fmt_date(start),
-            end_date=_fmt_date(end),
+            start_date=fmt_date(start),
+            end_date=fmt_date(end),
             adjust="",  # Hard prohibition: NEVER "qfq" or "hfq"
         )
         if raw.empty:
-            return pd.DataFrame(columns=_DAILY_COLS)
+            return pd.DataFrame(columns=DAILY_COLS)
 
         rows: list[dict[str, Any]] = []
         for rec in raw.to_dict(orient="records"):
-            td = _parse_optional_date(rec.get("日期") or rec.get("date"))
+            td = parse_optional_date(first_present(rec, ("日期", "date")))
             if td is None or td < start or td > end:
                 continue
-            vol_lots = _to_optional_float(rec.get("成交量") or rec.get("volume")) or 0.0
-            turnover = _to_optional_float(rec.get("成交额") or rec.get("amount")) or 0.0
+            vol_lots = to_optional_float(first_present(rec, ("成交量", "volume"))) or 0.0
+            turnover = to_optional_float(first_present(rec, ("成交额", "amount"))) or 0.0
             rows.append(
                 {
                     "trade_date": td,
                     "instrument_id": canonical,
-                    "open": _require_float(_first_present(rec, ("开盘", "open")), field="open"),
-                    "high": _require_float(_first_present(rec, ("最高", "high")), field="high"),
-                    "low": _require_float(_first_present(rec, ("最低", "low")), field="low"),
-                    "close": _require_float(_first_present(rec, ("收盘", "close")), field="close"),
-                    "pre_close": _to_optional_float(rec.get("昨收")),
+                    "open": require_float(first_present(rec, ("开盘", "open")), field="open"),
+                    "high": require_float(first_present(rec, ("最高", "high")), field="high"),
+                    "low": require_float(first_present(rec, ("最低", "low")), field="low"),
+                    "close": require_float(first_present(rec, ("收盘", "close")), field="close"),
+                    "pre_close": to_optional_float(first_present(rec, ("昨收", "pre_close"))),
                     "volume_shares": int(round(vol_lots * 100.0)),
                     "turnover_cny": turnover,
                     "source": self.name,
                 }
             )
         if not rows:
-            return pd.DataFrame(columns=_DAILY_COLS)
-        df = pd.DataFrame(rows, columns=_DAILY_COLS)
+            return pd.DataFrame(columns=DAILY_COLS)
+        df = pd.DataFrame(rows, columns=DAILY_COLS)
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
         )
@@ -447,7 +365,8 @@ class AKShareSource:
 
         - When ``symbols`` is provided, fetches targeted unadjusted bars per symbol.
         - When ``symbols`` is omitted and ``trade_date == today``, uses the single-call
-          full-market spot snapshot.
+          full-market spot snapshot and drops rows with incomplete OHLC rather than
+          fabricating ``open = high = low = close``.
         - For historical dates without ``symbols``, raises ``SOURCE_UNSUPPORTED`` to
           prevent crawling all 5,000 stocks via AKShare (ADR-0003).
         """
@@ -455,7 +374,7 @@ class AKShareSource:
             frames = [self.fetch_daily_by_symbol(sym, trade_date, trade_date) for sym in symbols]
             non_empty = [f for f in frames if not f.empty]
             if not non_empty:
-                return pd.DataFrame(columns=_DAILY_COLS)
+                return pd.DataFrame(columns=DAILY_COLS)
             df = pd.concat(non_empty, ignore_index=True)
             return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
                 drop=True
@@ -471,72 +390,74 @@ class AKShareSource:
         spot = self.fetch_market_spot_snapshot()
         if spot.empty:
             return spot
-        return spot.loc[spot["trade_date"] == trade_date].reset_index(drop=True)
+        filtered = spot.loc[spot["trade_date"] == trade_date].dropna(
+            subset=["open", "high", "low", "close"]
+        )
+        return filtered.reset_index(drop=True)
 
     def fetch_dividends(self, start: date, end: date) -> pd.DataFrame:
         """Fetch implemented dividends and convert AKShare per-10-share values via ``÷ 10``."""
         if start > end:
-            return pd.DataFrame(columns=_DIVIDEND_COLS)
+            return pd.DataFrame(columns=DIVIDEND_COLS)
+
         rows: list[dict[str, Any]] = []
-        for period in _dividend_report_periods(start, end):
+        periods = _dividend_report_periods(start, end, upper_bound=self._today_fn())
+        for period in periods:
             raw = self._call_api("stock_fhps_em", date=period)
             if raw.empty:
                 continue
-            period_date = _parse_optional_date(period)
+            period_date = parse_optional_date(period)
 
             for rec in raw.to_dict(orient="records"):
-                # Filter to implemented dividends when progress column is present
-                progress = _first_present(rec, ("方案进度", "进度"))
+                progress = first_present(rec, ("方案进度", "进度"))
                 if progress is not None and "实施" not in str(progress):
                     continue
 
-                ex_d = _parse_optional_date(_first_present(rec, ("除权除息日", "ex_date")))
+                ex_d = parse_optional_date(first_present(rec, ("除权除息日", "ex_date")))
                 if ex_d is None or ex_d < start or ex_d > end:
                     continue
 
-                instrument_id = _infer_a_share_instrument_id(rec.get("代码"))
+                instrument_id = infer_a_share_instrument_id(rec.get("代码"))
                 if instrument_id is None:
                     continue
 
-                cash_per_10 = _to_decimal(
-                    _first_present(rec, ("现金分红-现金分红比例", "派息(每10股)", "派息"))
+                cash_per_10 = to_decimal(
+                    first_present(rec, ("现金分红-现金分红比例", "派息(每10股)", "派息"))
                 )
                 cash_per_share = (cash_per_10 / _TEN) if cash_per_10 is not None else Decimal("0")
 
-                total_bonus_per_10 = _to_decimal(
-                    _first_present(rec, ("送转股份-送转总比例", "送转总比例"))
+                total_bonus_per_10 = to_decimal(
+                    first_present(rec, ("送转股份-送转总比例", "送转总比例"))
                 )
                 if total_bonus_per_10 is not None:
                     bonus_per_share = total_bonus_per_10 / _TEN
                 else:
-                    bo_per_10 = _to_decimal(
-                        _first_present(rec, ("送转股份-送股比例", "送股(每10股)", "送股"))
+                    bo_per_10 = to_decimal(
+                        first_present(rec, ("送转股份-送股比例", "送股(每10股)", "送股"))
                     ) or Decimal("0")
-                    co_per_10 = _to_decimal(
-                        _first_present(rec, ("送转股份-转股比例", "转增(每10股)", "转增"))
+                    co_per_10 = to_decimal(
+                        first_present(rec, ("送转股份-转股比例", "转增(每10股)", "转增"))
                     ) or Decimal("0")
                     bonus_per_share = (bo_per_10 + co_per_10) / _TEN
 
                 end_d = (
-                    _parse_optional_date(_first_present(rec, ("报告期", "分红年度", "end_date")))
+                    parse_optional_date(first_present(rec, ("报告期", "分红年度", "end_date")))
                     or period_date
                 )
                 rows.append(
                     {
                         "instrument_id": instrument_id,
                         "end_date": end_d,
-                        "ann_date": _parse_optional_date(
-                            _first_present(rec, ("预案公告日", "最新公告日期", "ann_date"))
+                        "ann_date": parse_optional_date(
+                            first_present(rec, ("预案公告日", "最新公告日期", "ann_date"))
                         ),
-                        "record_date": _parse_optional_date(
-                            _first_present(rec, ("股权登记日", "record_date"))
+                        "record_date": parse_optional_date(
+                            first_present(rec, ("股权登记日", "record_date"))
                         ),
                         "ex_date": ex_d,
-                        "pay_date": _parse_optional_date(
-                            _first_present(rec, ("派息日", "pay_date"))
-                        ),
-                        "div_listdate": _parse_optional_date(
-                            _first_present(rec, ("红股上市日", "div_listdate"))
+                        "pay_date": parse_optional_date(first_present(rec, ("派息日", "pay_date"))),
+                        "div_listdate": parse_optional_date(
+                            first_present(rec, ("红股上市日", "div_listdate"))
                         ),
                         "cash_div_per_share": float(cash_per_share),
                         "bonus_ratio": float(bonus_per_share),
@@ -545,13 +466,15 @@ class AKShareSource:
                 )
 
         if not rows:
-            return pd.DataFrame(columns=_DIVIDEND_COLS)
+            return pd.DataFrame(columns=DIVIDEND_COLS)
 
-        df = pd.DataFrame(rows, columns=_DIVIDEND_COLS)
+        df = pd.DataFrame(rows, columns=DIVIDEND_COLS)
         df = df.drop_duplicates(subset=["instrument_id", "end_date", "ex_date"], keep="last")
         return df.sort_values(["ex_date", "instrument_id"], kind="mergesort").reset_index(drop=True)
 
     def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
+        if start > end:
+            return pd.DataFrame(columns=INDEX_DAILY_COLS)
         canonical = normalize_instrument_id(index_id)
         _, lower_sym = to_qlib_symbol(canonical)
         client = self._get_client()
@@ -562,33 +485,33 @@ class AKShareSource:
         )
         raw = self._call_api(endpoint, symbol=lower_sym)
         if raw.empty:
-            return pd.DataFrame(columns=_INDEX_DAILY_COLS)
+            return pd.DataFrame(columns=INDEX_DAILY_COLS)
 
         rows: list[dict[str, Any]] = []
         for rec in raw.to_dict(orient="records"):
-            td = _parse_optional_date(rec.get("date") or rec.get("日期"))
+            td = parse_optional_date(first_present(rec, ("date", "日期")))
             if td is None or td < start or td > end:
                 continue
             rows.append(
                 {
                     "trade_date": td,
                     "index_id": canonical,
-                    "open": float(rec["open"]),
-                    "high": float(rec["high"]),
-                    "low": float(rec["low"]),
-                    "close": float(rec["close"]),
+                    "open": require_float(first_present(rec, ("open", "开盘")), field="open"),
+                    "high": require_float(first_present(rec, ("high", "最高")), field="high"),
+                    "low": require_float(first_present(rec, ("low", "最低")), field="low"),
+                    "close": require_float(first_present(rec, ("close", "收盘")), field="close"),
                     "source": self.name,
                 }
             )
         if not rows:
-            return pd.DataFrame(columns=_INDEX_DAILY_COLS)
-        df = pd.DataFrame(rows, columns=_INDEX_DAILY_COLS)
+            return pd.DataFrame(columns=INDEX_DAILY_COLS)
+        df = pd.DataFrame(rows, columns=INDEX_DAILY_COLS)
         return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
 
     def fetch_industry_map(self) -> pd.DataFrame:
         boards = self._call_api("stock_board_industry_name_em")
         if boards.empty:
-            return pd.DataFrame(columns=_INDUSTRY_MAP_COLS)
+            return pd.DataFrame(columns=INDUSTRY_MAP_COLS)
 
         name_col = "板块名称" if "板块名称" in boards.columns else boards.columns[0]
         rows: list[dict[str, Any]] = []
@@ -601,7 +524,7 @@ class AKShareSource:
                 continue
             code_col = "代码" if "代码" in cons.columns else cons.columns[0]
             for raw_code in cons[code_col].tolist():
-                instrument_id = _infer_a_share_instrument_id(raw_code)
+                instrument_id = infer_a_share_instrument_id(raw_code)
                 if instrument_id is None:
                     continue
                 rows.append(
@@ -616,16 +539,27 @@ class AKShareSource:
                 )
 
         if not rows:
-            return pd.DataFrame(columns=_INDUSTRY_MAP_COLS)
+            return pd.DataFrame(columns=INDUSTRY_MAP_COLS)
 
-        df = pd.DataFrame(rows, columns=_INDUSTRY_MAP_COLS)
+        df = pd.DataFrame(rows, columns=INDUSTRY_MAP_COLS)
         df = df.drop_duplicates(subset=["instrument_id"], keep="first")
         return df.sort_values("instrument_id", kind="mergesort").reset_index(drop=True)
 
-    def _probe_one(self, fn: Callable[[], pd.DataFrame]) -> EndpointCapability:
+    def _probe_one(
+        self,
+        fn: Callable[[], pd.DataFrame],
+        *,
+        require_non_empty: bool = False,
+    ) -> EndpointCapability:
         now = datetime.now(SHANGHAI_TZ)
         try:
             df = fn()
+            if require_non_empty and df.empty:
+                return EndpointCapability(
+                    status="unavailable",
+                    verified_at=now,
+                    note="upstream returned empty dataset",
+                )
             return EndpointCapability(
                 status="verified",
                 verified_at=now,
@@ -668,7 +602,7 @@ class AKShareSource:
             first_board = str(boards[name_col].iloc[0]).strip()
             return self._call_api("stock_board_industry_cons_em", symbol=first_board)
 
-        results["trade_cal"] = self._probe_one(_probe_trade_cal)
+        results["trade_cal"] = self._probe_one(_probe_trade_cal, require_non_empty=True)
         results["daily"] = self._probe_one(
             lambda: self.fetch_daily_by_symbol("XSHG:600000", sample_date, sample_date)
         )
