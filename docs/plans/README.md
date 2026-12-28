@@ -52,7 +52,7 @@ P0 → P1 → P2 (M08 冻结目标 → M11 回放验收) → P5 (M20–M21) → 
 | `backtest` | `backtrader`、`empyrical-reloaded`（GPL-3.0 审查见 §2.4） | P0（探针）/ P2 |
 | `qlib` | `pyqlib`、`lightgbm`、`scikit-learn`、`statsmodels`、`mlflow`（可选） | P1 |
 | `optimize` | `cvxpy`、`clarabel`、`osqp`、`ecos`、`scs`、`riskfolio-lib`（仅口径参考） | P3 |
-| `broker` | 券商文件单/原生 SDK 隔离依赖（按实际通道锁定） | P6 |
+| `broker` | 券商通道适配隔离依赖（按实际通道锁定） | P6 |
 
 ### 2.2 仓库目录与包可见性
 
@@ -117,7 +117,7 @@ P0 必须在 CI 中启用以下契约，违反即构建失败：
 
 - **Backtrader（GPL-3.0）**：当前仅内部自用，不触发 copyleft；在 `adapters/backtrader` 外层保留 `BacktestEngine` 端口，确保可切换 `NativeBacktestEngine`。任何对外分发、随产品交付或 SaaS 化前必须走发布许可审查。
 - **凭据**：Tushare token、券商账户与密码只从环境变量或本地未入库 secret 文件读取；日志、Fixture、`RawBatch` 元数据中必须脱敏。`.gitignore` 已排除 `.env*`。
-- **交易权限隔离**：研究/离线环境永远使用 `SimulatedVenue` 或 `PaperTradingVenue`；真实下单权限仅在 P6 显式配置 `Prod` 环境且通过合规验收后开启。miniQMT / xtquant 当前不可用，禁止实现或引入对应适配器。
+- **交易权限隔离**：研究/离线环境永远使用 `SimulatedVenue` 或 `PaperTradingVenue`；真实下单权限仅在 P6 显式配置 `Prod` 环境且通过合规验收后开启。
 
 ## 3. 全局领域与产物契约
 
