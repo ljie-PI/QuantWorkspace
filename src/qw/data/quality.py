@@ -22,6 +22,7 @@ from qw.core.errors import (
     DATA_QUALITY_BLOCKER,
     DATA_SPOT_MISMATCH,
     SOURCE_AUTH_FAILED,
+    SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
     QuantError,
@@ -51,6 +52,7 @@ _FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
         SOURCE_UNSUPPORTED,
         SOURCE_AUTH_FAILED,
         SOURCE_RATE_LIMITED,
+        SOURCE_DATA_NOT_READY,
     }
 )
 
@@ -1180,8 +1182,9 @@ class DataQualityChecker:
     ) -> tuple[str | None, pd.DataFrame, list[str], bool]:
         """Try ``daily_verify`` providers in priority order.
 
-        Only ``SOURCE_UNSUPPORTED`` / ``SOURCE_AUTH_FAILED`` / ``SOURCE_RATE_LIMITED``
-        trigger fallback; integrity errors like ``DATA_QUALITY_BLOCKER`` propagate immediately.
+        Only ``SOURCE_UNSUPPORTED`` / ``SOURCE_AUTH_FAILED`` / ``SOURCE_RATE_LIMITED`` /
+        ``SOURCE_DATA_NOT_READY`` trigger fallback; integrity errors like
+        ``DATA_QUALITY_BLOCKER`` propagate immediately.
         Returns ``(provider_name, normalized_df, notes, had_trade_date_col)``.
         """
         notes: list[str] = []

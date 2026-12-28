@@ -18,7 +18,12 @@ import pandas as pd
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from qw.core.config import QmtExportConfig
-from qw.core.errors import DATA_QUALITY_BLOCKER, SOURCE_UNSUPPORTED, QuantError
+from qw.core.errors import (
+    DATA_QUALITY_BLOCKER,
+    SOURCE_DATA_NOT_READY,
+    SOURCE_UNSUPPORTED,
+    QuantError,
+)
 from qw.core.models import EndpointCapability, normalize_instrument_id
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -365,6 +370,49 @@ class QmtExportDataSource:
             message=f"{self.name} does not support endpoint {endpoint!r}",
             details={"source": self.name, "endpoint": endpoint},
         )
+
+    def _not_ready(
+        self,
+        *,
+        dataset: str,
+        trade_date: date | None = None,
+        expected_files: tuple[str, ...] = (),
+    ) -> NoReturn:
+        details: dict[str, Any] = {
+            "source": self.name,
+            "dataset": dataset,
+            "require_fin_marker": self.config.require_fin_marker,
+        }
+        if trade_date is not None:
+            details["trade_date"] = trade_date.isoformat()
+        if expected_files:
+            details["expected_files"] = list(expected_files)
+
+        if self.export_dir is None:
+            details["reason"] = "export_dir_not_configured"
+            msg = (
+                f"{self.name} dataset {dataset!r} not ready: "
+                f"env {self.config.export_dir_env} is not configured"
+            )
+        elif not self.export_dir.is_dir():
+            details["export_dir"] = str(self.export_dir)
+            details["reason"] = "export_dir_missing"
+            msg = (
+                f"{self.name} dataset {dataset!r} not ready: "
+                f"export directory does not exist ({self.export_dir})"
+            )
+        else:
+            details["export_dir"] = str(self.export_dir)
+            details["reason"] = "missing_or_unfinalized_file"
+            files_desc = " or ".join(expected_files) if expected_files else dataset
+            fin_hint = " (with .fin marker)" if self.config.require_fin_marker else ""
+            date_hint = f" for {trade_date.isoformat()}" if trade_date is not None else ""
+            msg = (
+                f"{self.name} dataset {dataset!r}{date_hint} not ready: "
+                f"expected finalized {files_desc}{fin_hint} in {self.export_dir}"
+            )
+
+        raise QuantError(code=SOURCE_DATA_NOT_READY, message=msg, details=details)
 
     def _validate_volume_and_avg_price(
         self,
@@ -831,11 +879,22 @@ class QmtExportDataSource:
     # -- Supported DataSource endpoints --------------------------------------
 
     def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
+        expected_name = f"qmt_daily_{trade_date.strftime('%Y%m%d')}.csv"
         if self.export_dir is None or not self.export_dir.is_dir():
-            return _empty_df(DAILY_COLUMNS)
-        daily_path = self.export_dir / f"qmt_daily_{trade_date.strftime('%Y%m%d')}.csv"
+            self._not_ready(
+                dataset="daily",
+                trade_date=trade_date,
+                expected_files=(expected_name,),
+            )
+        daily_path = self.export_dir / expected_name
         loaded = self._load_daily_csv(daily_path, expected_date=trade_date)
-        return _empty_df(DAILY_COLUMNS) if loaded is None else loaded
+        if loaded is None:
+            self._not_ready(
+                dataset="daily",
+                trade_date=trade_date,
+                expected_files=(expected_name,),
+            )
+        return loaded
 
     def _read_preopen_or_daily_rows(
         self,
@@ -870,7 +929,12 @@ class QmtExportDataSource:
             required_columns=("qmt_code", "trade_date", "up_limit", "down_limit"),
         )
         if loaded is None:
-            return _empty_df(STK_LIMIT_COLUMNS)
+            date_str = trade_date.strftime("%Y%m%d")
+            self._not_ready(
+                dataset="stk_limit",
+                trade_date=trade_date,
+                expected_files=(f"qmt_preopen_{date_str}.csv", f"qmt_daily_{date_str}.csv"),
+            )
         raw_rows, source_file = loaded
 
         records: list[dict[str, Any]] = []
@@ -903,7 +967,12 @@ class QmtExportDataSource:
             required_columns=("qmt_code", "trade_date", "is_suspended"),
         )
         if loaded is None:
-            return _empty_df(SUSPEND_COLUMNS)
+            date_str = trade_date.strftime("%Y%m%d")
+            self._not_ready(
+                dataset="suspend",
+                trade_date=trade_date,
+                expected_files=(f"qmt_preopen_{date_str}.csv", f"qmt_daily_{date_str}.csv"),
+            )
         raw_rows, source_file = loaded
 
         records: list[dict[str, Any]] = []
@@ -928,9 +997,18 @@ class QmtExportDataSource:
         return pd.DataFrame(records, columns=list(SUSPEND_COLUMNS))
 
     def fetch_market_spot_snapshot(self) -> pd.DataFrame:
-        loaded = self._load_market_spot_with_source(now=self._clock())
+        now = self._clock()
+        loaded = self._load_market_spot_with_source(now=now)
         if loaded is None:
-            return _empty_df(DAILY_COLUMNS)
+            today = now.astimezone(SHANGHAI_TZ).date()
+            self._not_ready(
+                dataset="market_spot",
+                trade_date=today,
+                expected_files=(
+                    f"qmt_daily_{today.strftime('%Y%m%d')}.csv",
+                    "qmt_tick_snapshot.csv",
+                ),
+            )
         return loaded[0]
 
     # -- Unsupported DataSource endpoints (strictly SOURCE_UNSUPPORTED) ------

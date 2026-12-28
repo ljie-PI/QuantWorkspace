@@ -15,6 +15,7 @@ from qw.core.config import DatasetRouteConfig, SourcesConfig
 from qw.core.errors import (
     CFG_INVALID,
     SOURCE_AUTH_FAILED,
+    SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
     QuantError,
@@ -46,6 +47,7 @@ _FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
         SOURCE_UNSUPPORTED,
         SOURCE_AUTH_FAILED,
         SOURCE_RATE_LIMITED,
+        SOURCE_DATA_NOT_READY,
     }
 )
 

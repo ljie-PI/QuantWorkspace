@@ -16,7 +16,12 @@ import pandas as pd
 import pytest
 
 from qw.core.config import QmtExportConfig
-from qw.core.errors import DATA_QUALITY_BLOCKER, SOURCE_UNSUPPORTED, QuantError
+from qw.core.errors import (
+    DATA_QUALITY_BLOCKER,
+    SOURCE_DATA_NOT_READY,
+    SOURCE_UNSUPPORTED,
+    QuantError,
+)
 from qw.core.models import BarRecord
 from qw.data.sources.base import DataSource
 
@@ -761,28 +766,185 @@ def test_adapter_roundtrip_daily_stk_limit_suspend_and_exchange_mapping(tmp_path
 
 
 def test_adapter_ignores_half_written_csv_without_fin(tmp_path: Path) -> None:
-    from qw.data.sources.qmt_export import DAILY_COLUMNS, STK_LIMIT_COLUMNS, QmtExportDataSource
+    from qw.data.sources.qmt_export import QmtExportDataSource
 
-    # Half-written daily CSV without .fin marker
-    (tmp_path / "qmt_daily_20260706.csv").write_text(
-        "qmt_code,trade_date,open,high,low,close,pre_close,volume,amount\n"
-        "600000.SH,20260706,10.0,10.5,9.8,10.2,9.9,1000,1015000.0\n",
-        encoding="utf-8",
+    fixed_now = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
+    d = date(2026, 7, 6)
+
+    # Half-written / corrupt-bytes CSVs without .fin marker must NEVER be read
+    # and must raise SOURCE_DATA_NOT_READY (not silent empty DataFrame or DATA_QUALITY_BLOCKER).
+    (tmp_path / "qmt_daily_20260706.csv").write_bytes(b"\xff\xfeCORRUPT_HALF_WRITTEN_DAILY")
+    (tmp_path / "qmt_preopen_20260706.csv").write_bytes(b"\xff\xfeCORRUPT_HALF_WRITTEN_PREOPEN")
+    (tmp_path / "qmt_tick_snapshot.csv").write_bytes(b"\xff\xfeCORRUPT_HALF_WRITTEN_TICK")
+
+    source = QmtExportDataSource(export_dir=tmp_path, clock=lambda: fixed_now)
+
+    for dataset, call in (
+        ("daily", lambda: source.fetch_daily_by_date(d)),
+        ("stk_limit", lambda: source.fetch_stk_limit_by_date(d)),
+        ("suspend", lambda: source.fetch_suspend_by_date(d)),
+        ("market_spot", lambda: source.fetch_market_spot_snapshot()),
+    ):
+        with pytest.raises(QuantError) as exc_info:
+            call()
+        assert exc_info.value.code == SOURCE_DATA_NOT_READY, f"{dataset} wrong error code"
+        assert exc_info.value.details.get("source") == "qmt_export"
+        assert exc_info.value.details.get("dataset") == dataset
+        if dataset != "market_spot":
+            assert exc_info.value.details.get("trade_date") == d.isoformat()
+
+
+def test_adapter_missing_dir_or_file_raises_source_data_not_ready(tmp_path: Path) -> None:
+    from qw.data.sources.qmt_export import QmtExportDataSource
+
+    fixed_now = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
+    d = date(2026, 7, 6)
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+
+    sources = [
+        ("unconfigured", QmtExportDataSource(env={}, clock=lambda: fixed_now)),
+        (
+            "missing_dir",
+            QmtExportDataSource(export_dir=tmp_path / "does_not_exist", clock=lambda: fixed_now),
+        ),
+        ("missing_file", QmtExportDataSource(export_dir=empty_dir, clock=lambda: fixed_now)),
+    ]
+
+    for label, src in sources:
+        for dataset, call in (
+            ("daily", lambda s=src: s.fetch_daily_by_date(d)),
+            ("stk_limit", lambda s=src: s.fetch_stk_limit_by_date(d)),
+            ("suspend", lambda s=src: s.fetch_suspend_by_date(d)),
+            ("market_spot", lambda s=src: s.fetch_market_spot_snapshot()),
+        ):
+            with pytest.raises(QuantError) as exc_info:
+                call()
+            assert exc_info.value.code == SOURCE_DATA_NOT_READY, (
+                f"{label}/{dataset} wrong error code"
+            )
+            assert exc_info.value.details.get("source") == "qmt_export"
+            assert exc_info.value.details.get("dataset") == dataset
+            if dataset != "market_spot":
+                assert exc_info.value.details.get("trade_date") == d.isoformat()
+
+        # probe() still cleanly reports unavailable without raising
+        caps = src.probe()
+        assert all(cap.status == "unavailable" for cap in caps.values())
+
+
+def test_adapter_finalized_zero_row_csv_returns_empty_dataframe(tmp_path: Path) -> None:
+    from qw.data.sources import qmt_exporter_script as exporter
+    from qw.data.sources.qmt_export import (
+        DAILY_COLUMNS,
+        STK_LIMIT_COLUMNS,
+        SUSPEND_COLUMNS,
+        QmtExportDataSource,
     )
-    (tmp_path / "qmt_preopen_20260706.csv").write_text(
-        "qmt_code,trade_date,pre_close,up_limit,down_limit,instrument_status,is_suspended\n"
-        "600000.SH,20260706,9.9,10.89,8.91,0,false\n",
-        encoding="utf-8",
+
+    d = date(2026, 7, 6)
+    daily_header = (
+        b"qmt_code,trade_date,open,high,low,close,pre_close,volume,amount,"
+        b"up_limit,down_limit,is_suspended\n"
+    )
+    preopen_header = (
+        b"qmt_code,trade_date,pre_close,up_limit,down_limit,instrument_status,is_suspended\n"
+    )
+    exporter.write_atomic_with_fin(
+        str(tmp_path / "qmt_daily_20260706.csv"),
+        daily_header,
+        rows=0,
+    )
+    exporter.write_atomic_with_fin(
+        str(tmp_path / "qmt_preopen_20260706.csv"),
+        preopen_header,
+        rows=0,
     )
 
     source = QmtExportDataSource(export_dir=tmp_path)
-    daily_df = source.fetch_daily_by_date(date(2026, 7, 6))
+
+    daily_df = source.fetch_daily_by_date(d)
     assert daily_df.empty
     assert tuple(daily_df.columns) == DAILY_COLUMNS
 
-    limit_df = source.fetch_stk_limit_by_date(date(2026, 7, 6))
+    limit_df = source.fetch_stk_limit_by_date(d)
     assert limit_df.empty
     assert tuple(limit_df.columns) == STK_LIMIT_COLUMNS
+
+    suspend_df = source.fetch_suspend_by_date(d)
+    assert suspend_df.empty
+    assert tuple(suspend_df.columns) == SUSPEND_COLUMNS
+
+    # Finalized CSV with data rows but 0 limit values / 0 suspended stocks also returns empty DF
+    d2 = date(2026, 7, 7)
+    exporter.write_atomic_with_fin(
+        str(tmp_path / "qmt_preopen_20260707.csv"),
+        (
+            b"qmt_code,trade_date,pre_close,up_limit,down_limit,instrument_status,is_suspended\n"
+            b"600000.SH,20260707,10.2,,,0,false\n"
+        ),
+        rows=1,
+    )
+    limit_df2 = source.fetch_stk_limit_by_date(d2)
+    assert limit_df2.empty
+    assert tuple(limit_df2.columns) == STK_LIMIT_COLUMNS
+
+    suspend_df2 = source.fetch_suspend_by_date(d2)
+    assert suspend_df2.empty
+    assert tuple(suspend_df2.columns) == SUSPEND_COLUMNS
+
+
+def test_adapter_require_fin_marker_false_distinguishes_missing_vs_zero_row(
+    tmp_path: Path,
+) -> None:
+    from qw.data.sources.qmt_export import (
+        DAILY_COLUMNS,
+        STK_LIMIT_COLUMNS,
+        SUSPEND_COLUMNS,
+        QmtExportDataSource,
+    )
+
+    fixed_now = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
+    d = date(2026, 7, 6)
+    source = QmtExportDataSource(
+        config=QmtExportConfig(require_fin_marker=False),
+        export_dir=tmp_path,
+        clock=lambda: fixed_now,
+    )
+
+    # Missing files still raise SOURCE_DATA_NOT_READY even with require_fin_marker=False
+    for call in (
+        lambda: source.fetch_daily_by_date(d),
+        lambda: source.fetch_stk_limit_by_date(d),
+        lambda: source.fetch_suspend_by_date(d),
+        lambda: source.fetch_market_spot_snapshot(),
+    ):
+        with pytest.raises(QuantError) as exc_info:
+            call()
+        assert exc_info.value.code == SOURCE_DATA_NOT_READY
+
+    # Existing 0-row CSVs (without .fin) return empty DataFrames with expected columns
+    (tmp_path / "qmt_daily_20260706.csv").write_text(
+        "qmt_code,trade_date,open,high,low,close,pre_close,volume,amount,"
+        "up_limit,down_limit,is_suspended\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "qmt_preopen_20260706.csv").write_text(
+        "qmt_code,trade_date,pre_close,up_limit,down_limit,instrument_status,is_suspended\n",
+        encoding="utf-8",
+    )
+
+    daily_df = source.fetch_daily_by_date(d)
+    assert daily_df.empty
+    assert tuple(daily_df.columns) == DAILY_COLUMNS
+
+    limit_df = source.fetch_stk_limit_by_date(d)
+    assert limit_df.empty
+    assert tuple(limit_df.columns) == STK_LIMIT_COLUMNS
+
+    suspend_df = source.fetch_suspend_by_date(d)
+    assert suspend_df.empty
+    assert tuple(suspend_df.columns) == SUSPEND_COLUMNS
 
 
 def test_adapter_raises_blocker_on_sha256_schema_and_row_tamper(tmp_path: Path) -> None:

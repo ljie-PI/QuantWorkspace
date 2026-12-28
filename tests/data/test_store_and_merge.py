@@ -16,12 +16,15 @@ from qw.core.errors import (
     CFG_INVALID,
     DATA_ADJ_SOURCE_MIXED,
     SOURCE_AUTH_FAILED,
+    SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
     QuantError,
 )
 from qw.core.models import EndpointCapability, QualityLogRecord
+from qw.data.sources import qmt_exporter_script as qmt_exporter
 from qw.data.sources.base import DataSource
+from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.store import DataStore, RevisionRecord
 from qw.data.sync import DataSyncer, sync, update
 
@@ -1652,3 +1655,230 @@ class TestDataSyncAndUpdate:
         ):
             cnt = int(store.query(f"SELECT COUNT(*) AS cnt FROM {table_name}")["cnt"].iloc[0])
             assert cnt >= 1, f"DuckDB view {table_name} expected >= 1 row"
+
+    def test_qmt_missing_or_unfinalized_daily_raises_not_ready_and_resumes_when_finalized(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        custom_cfg = SourcesConfig(
+            datasets={
+                "trade_cal": DatasetRouteConfig(primary="tushare", fallback=[]),
+                "daily": DatasetRouteConfig(primary="qmt_export", fallback=[]),
+            }
+        )
+        store = DataStore(tmp_path / "store", sources_config=custom_cfg)
+        qmt_dir = tmp_path / "qmt"
+        qmt_dir.mkdir()
+        d1 = date(2026, 7, 6)
+        store.write_canonical("trade_cal", _sample_trade_cal())
+
+        qmt_src = QmtExportDataSource(export_dir=qmt_dir)
+
+        # 1. File missing -> sync() and update() raise SOURCE_DATA_NOT_READY, checkpoint is failed
+        with pytest.raises(QuantError) as exc_missing:
+            sync(store, {"qmt_export": qmt_src}, custom_cfg, d1, d1, datasets=["daily"])
+        assert exc_missing.value.code == SOURCE_DATA_NOT_READY
+        assert not store.is_checkpoint_completed("daily", d1.isoformat())
+        cp_missing = store.get_checkpoint("daily", d1.isoformat())
+        assert cp_missing is not None and cp_missing.status == "failed"
+
+        with pytest.raises(QuantError) as exc_update_missing:
+            update(store, {"qmt_export": qmt_src}, custom_cfg, d1, datasets=["daily"])
+        assert exc_update_missing.value.code == SOURCE_DATA_NOT_READY
+        assert not store.is_checkpoint_completed("daily", d1.isoformat())
+
+        # 2. Half-written CSV without .fin -> still raises SOURCE_DATA_NOT_READY, not completed
+        daily_csv_path = qmt_dir / "qmt_daily_20260706.csv"
+        daily_csv_path.write_text(
+            "qmt_code,trade_date,open,high,low,close,pre_close,volume,amount\n"
+            "600000.SH,20260706,10.0,10.5,9.8,10.2,9.9,1000,1015000.0\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(QuantError) as exc_unfin:
+            sync(
+                store,
+                {"qmt_export": qmt_src},
+                custom_cfg,
+                d1,
+                d1,
+                datasets=["daily"],
+                resume=True,
+            )
+        assert exc_unfin.value.code == SOURCE_DATA_NOT_READY
+        assert not store.is_checkpoint_completed("daily", d1.isoformat())
+        cp_unfin = store.get_checkpoint("daily", d1.isoformat())
+        assert cp_unfin is not None and cp_unfin.status == "failed"
+
+        # 3. Once QMT atomically writes finalized CSV + .fin, resume=True retries and completes
+        qmt_exporter.write_atomic_with_fin(
+            str(daily_csv_path),
+            (
+                b"qmt_code,trade_date,open,high,low,close,pre_close,volume,amount,"
+                b"up_limit,down_limit,is_suspended\n"
+                b"600000.SH,20260706,10.0,10.5,9.8,10.2,9.9,1000,1015000.0,10.89,8.91,false\n"
+            ),
+            rows=1,
+        )
+        report = sync(
+            store,
+            {"qmt_export": qmt_src},
+            custom_cfg,
+            d1,
+            d1,
+            datasets=["daily"],
+            resume=True,
+        )
+        assert report.completed_count == 1
+        assert report.steps[0].status == "completed"
+        assert report.steps[0].row_count == 1
+        assert store.is_checkpoint_completed("daily", d1.isoformat())
+        daily_df = store.read_canonical("daily")
+        assert len(daily_df) == 1
+        assert daily_df.iloc[0]["instrument_id"] == "XSHG:600000"
+        assert daily_df.iloc[0]["close"] == pytest.approx(10.2)
+
+    def test_qmt_missing_file_as_primary_seamlessly_falls_back(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        custom_cfg = SourcesConfig(
+            datasets={
+                "trade_cal": DatasetRouteConfig(primary="tushare", fallback=[]),
+                "daily": DatasetRouteConfig(primary="qmt_export", fallback=["tushare"]),
+            }
+        )
+        store = DataStore(tmp_path / "store", sources_config=custom_cfg)
+        qmt_dir = tmp_path / "qmt_empty"
+        qmt_dir.mkdir()
+        d1 = date(2026, 7, 6)
+        store.write_canonical("trade_cal", _sample_trade_cal())
+
+        qmt_src = QmtExportDataSource(export_dir=qmt_dir)
+        ts_src = _FakeDataSource(
+            "tushare",
+            daily_by_date={d1: _sample_daily_row(d1, "XSHG:600000", 10.5, "tushare")},
+        )
+
+        report = sync(
+            store,
+            {"qmt_export": qmt_src, "tushare": ts_src},
+            custom_cfg,
+            d1,
+            d1,
+            datasets=["daily"],
+        )
+        assert report.completed_count == 1
+        assert report.steps[0].source == "tushare"
+        assert store.is_checkpoint_completed("daily", d1.isoformat())
+        daily_df = store.read_canonical("daily")
+        assert len(daily_df) == 1
+        assert daily_df.iloc[0]["source"] == "tushare"
+
+    def test_qmt_finalized_zero_row_csv_records_completed_checkpoint(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        custom_cfg = SourcesConfig(
+            datasets={
+                "trade_cal": DatasetRouteConfig(primary="tushare", fallback=[]),
+                "daily": DatasetRouteConfig(primary="qmt_export", fallback=[]),
+            }
+        )
+        store = DataStore(tmp_path / "store", sources_config=custom_cfg)
+        qmt_dir = tmp_path / "qmt_zero"
+        qmt_dir.mkdir()
+        d1 = date(2026, 7, 6)
+        store.write_canonical("trade_cal", _sample_trade_cal())
+
+        qmt_exporter.write_atomic_with_fin(
+            str(qmt_dir / "qmt_daily_20260706.csv"),
+            (
+                b"qmt_code,trade_date,open,high,low,close,pre_close,volume,amount,"
+                b"up_limit,down_limit,is_suspended\n"
+            ),
+            rows=0,
+        )
+        qmt_src = QmtExportDataSource(export_dir=qmt_dir)
+
+        report = sync(store, {"qmt_export": qmt_src}, custom_cfg, d1, d1, datasets=["daily"])
+        assert report.completed_count == 1
+        assert report.steps[0].status == "completed"
+        assert report.steps[0].row_count == 0
+        cp = store.get_checkpoint("daily", d1.isoformat())
+        assert cp is not None and cp.status == "completed" and cp.row_count == 0
+
+        # Subsequent resume=True skips the legitimately completed 0-row day
+        resumed = sync(
+            store,
+            {"qmt_export": qmt_src},
+            custom_cfg,
+            d1,
+            d1,
+            datasets=["daily"],
+            resume=True,
+        )
+        assert resumed.resumed_count == 1
+
+    def test_qmt_missing_file_on_missing_policy_datasets_skips_and_retries_on_resume(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cfg = load_sources_config()
+        store = DataStore(tmp_path / "store", sources_config=cfg)
+        qmt_dir = tmp_path / "qmt"
+        qmt_dir.mkdir()
+        d1 = date(2026, 7, 6)
+        store.write_canonical("trade_cal", _sample_trade_cal())
+
+        # Tushare 2000-pt user lacks stk_limit & suspend; QMT export not yet written
+        ts_src = _FakeDataSource(
+            "tushare",
+            fail_on={
+                ("stk_limit", d1): QuantError(code=SOURCE_AUTH_FAILED, message="needs 5000 pts"),
+                ("suspend", d1): QuantError(code=SOURCE_AUTH_FAILED, message="needs 5000 pts"),
+            },
+        )
+        qmt_src = QmtExportDataSource(export_dir=qmt_dir)
+
+        report1 = sync(
+            store,
+            {"tushare": ts_src, "qmt_export": qmt_src},
+            cfg,
+            d1,
+            d1,
+            datasets=["stk_limit", "suspend"],
+            resume=True,
+        )
+        assert report1.skipped_count == 2
+        assert report1.completed_count == 0
+        cp_lim = store.get_checkpoint("stk_limit", d1.isoformat())
+        cp_sus = store.get_checkpoint("suspend", d1.isoformat())
+        assert cp_lim is not None and cp_lim.status == "skipped"
+        assert cp_sus is not None and cp_sus.status == "skipped"
+        assert not store.is_checkpoint_completed("stk_limit", d1.isoformat())
+        assert not store.is_checkpoint_completed("suspend", d1.isoformat())
+
+        # Once QMT exports preopen file + .fin, resume=True retries and completes both!
+        qmt_exporter.write_atomic_with_fin(
+            str(qmt_dir / "qmt_preopen_20260706.csv"),
+            (
+                b"qmt_code,trade_date,pre_close,up_limit,down_limit,instrument_status,is_suspended\n"
+                b"600000.SH,20260706,9.9,10.89,8.91,0,false\n"
+                b"000001.SZ,20260706,20.0,22.0,18.0,1,true\n"
+            ),
+            rows=2,
+        )
+        report2 = sync(
+            store,
+            {"tushare": ts_src, "qmt_export": qmt_src},
+            cfg,
+            d1,
+            d1,
+            datasets=["stk_limit", "suspend"],
+            resume=True,
+        )
+        assert report2.completed_count == 2
+        assert store.is_checkpoint_completed("stk_limit", d1.isoformat())
+        assert store.is_checkpoint_completed("suspend", d1.isoformat())
+        assert len(store.read_canonical("stk_limit")) == 2
+        assert store.read_canonical("suspend")["instrument_id"].tolist() == ["XSHE:000001"]

@@ -31,6 +31,7 @@ from qw.data.quality import (
     run_layer3,
 )
 from qw.data.sources.base import DataSource
+from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.store import CANONICAL_SPECS, DataStore
 
 
@@ -1857,6 +1858,95 @@ class TestLayer3AnomalyReview:
         assert all(r.status == "pass" for r in reports)
         all_logs = store.read_quality_log_records(trade_date=td)
         assert {rec.layer for rec in all_logs} == {"layer1", "layer2", "layer3"}
+
+    def test_layer2_and_layer3_fall_back_to_akshare_when_qmt_raises_data_not_ready(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path / "store")
+        sources_cfg = load_sources_config()
+        qmt_empty_dir = tmp_path / "qmt_empty"
+        qmt_empty_dir.mkdir()
+
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        clock = datetime(2026, 7, 6, 15, 45, 0, tzinfo=SHANGHAI_TZ)
+
+        df_prev = _make_clean_daily_rows(prev_td, count=2, base_price=10.0)
+        df_curr = _make_clean_daily_rows(td, count=2, base_price=10.0)
+        # Inject +35% jump on XSHG:600000 so Layer 3 triggers fallback verification
+        df_curr.loc[0, "close"] = 13.50
+        df_curr.loc[0, "high"] = 13.60
+        df_curr.loc[0, "turnover_cny"] = round(int(df_curr.loc[0, "volume_shares"]) * 13.50, 2)
+        store.write_canonical("daily", df_prev)
+        store.write_canonical("daily", df_curr)
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [prev_td, prev_td, td, td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600000", "XSHG:600001"],
+                    "adj_factor": [1.0, 1.0, 1.0, 1.0],
+                    "source": ["tushare"] * 4,
+                }
+            ),
+        )
+
+        # Real QmtExportDataSource with no export files -> raises SOURCE_DATA_NOT_READY
+        qmt_real = QmtExportDataSource(export_dir=qmt_empty_dir, clock=lambda: clock)
+        ak_src = _FakeVerifySource(
+            "akshare",
+            spot_df=df_curr.assign(source="akshare"),
+            daily_by_symbol={
+                "XSHG:600000": pd.concat(
+                    [df_prev.iloc[[0]], df_curr.iloc[[0]]], ignore_index=True
+                ).assign(source="akshare")
+            },
+            adj_by_date={
+                prev_td: pd.DataFrame(
+                    {
+                        "trade_date": [prev_td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [2.0],
+                        "source": ["akshare"],
+                    }
+                ),
+                td: pd.DataFrame(
+                    {
+                        "trade_date": [td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [2.0],
+                        "source": ["akshare"],
+                    }
+                ),
+            },
+        )
+
+        # Layer 2 must fall back from QMT SOURCE_DATA_NOT_READY to AKShare and pass
+        l2_report = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": qmt_real, "akshare": ak_src},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert l2_report.status == "pass"
+        assert ak_src.spot_calls == 1
+
+        # Layer 3 must fall back from QMT SOURCE_DATA_NOT_READY to AKShare and verify consistent
+        l3_report = run_layer3(
+            store,
+            td,
+            sources={"qmt_export": qmt_real, "akshare": ak_src},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert l3_report.status == "warning"
+        jump_check = next(c for c in l3_report.checks if c.check_id == "layer3_return_jump")
+        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
+        assert review_df["close_status"].iloc[0] == "consistent"
+        assert review_df["adj_ratio_status"].iloc[0] == "consistent"
+        assert review_df["review_conclusion"].iloc[0] == "verified_consistent"
+        assert review_df["verify_source"].iloc[0] == "akshare"
 
 
 

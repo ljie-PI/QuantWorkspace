@@ -70,6 +70,7 @@ def test_all_frozen_error_codes_from_plan_exist() -> None:
         "SOURCE_UNSUPPORTED",
         "SOURCE_AUTH_FAILED",
         "SOURCE_RATE_LIMITED",
+        "SOURCE_DATA_NOT_READY",
         "DATA_ADJ_SOURCE_MIXED",
         "DATA_QUALITY_BLOCKER",
         "DATA_SPOT_MISMATCH",
