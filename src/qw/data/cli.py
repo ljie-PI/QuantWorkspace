@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final, get_args
+
+from pydantic import ValidationError
 
 from qw.core.calendar import TradingCalendar
 from qw.core.config import (
@@ -38,6 +41,7 @@ from qw.data.sync import DataSyncer
 from qw.data.universe import UniversePolicy
 
 SourceFactory = Callable[[SourcesConfig, RuntimePathsConfig], Mapping[str, DataSource]]
+ArtifactRegistrar = Callable[[str], None]
 
 _BLOCKING_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -84,6 +88,12 @@ def _parse_str_list(values: Sequence[str] | None) -> list[str] | None:
 
 
 def _parse_exclude_boards(values: Sequence[str] | None, *, include_all: bool) -> tuple[Board, ...]:
+    if include_all and values is not None:
+        raise QuantError(
+            code=CFG_INVALID,
+            message="--exclude-boards and --include-all-boards cannot be used together",
+            details={"exclude_boards": list(values)},
+        )
     if include_all:
         return ()
     if values is None:
@@ -102,6 +112,34 @@ def _parse_exclude_boards(values: Sequence[str] | None, *, include_all: bool) ->
         if board_val not in boards:
             boards.append(board_val)
     return tuple(boards)
+
+
+def _build_universe_policy(args: argparse.Namespace) -> UniversePolicy:
+    exclude_boards = _parse_exclude_boards(
+        args.exclude_boards,
+        include_all=bool(args.include_all_boards),
+    )
+    min_adv = float(args.min_adv_cny)
+    if not math.isfinite(min_adv):
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"--min-adv-cny must be a finite number, got {args.min_adv_cny!r}",
+            details={"min_adv_cny": str(args.min_adv_cny)},
+        )
+    try:
+        return UniversePolicy(
+            min_listed_sessions=int(args.min_listed_sessions),
+            adv_window=int(args.adv_window),
+            min_adv_cny=min_adv,
+            require_full_adv_window=not bool(args.no_full_adv_window),
+            exclude_boards=exclude_boards,
+        )
+    except ValidationError as exc:
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"invalid universe policy arguments: {exc}",
+            details={"errors": exc.errors()},
+        ) from exc
 
 
 def build_default_sources(
@@ -140,35 +178,6 @@ def _load_config_and_paths(
     return sources_cfg, runtime_paths
 
 
-def _execute_with_run_log(
-    *,
-    command: str,
-    runs_dir: Path,
-    params: dict[str, Any],
-    body: Callable[[RunLogger], None],
-) -> int:
-    try:
-        with RunLogger(command=command, runs_dir=runs_dir, params=params) as rl:
-            try:
-                body(rl)
-            except QuantError as exc:
-                if exc.code in _BLOCKING_ERROR_CODES:
-                    rl.mark_blocked(exc.code)
-                report_uri = exc.details.get("report_uri")
-                if isinstance(report_uri, str) and report_uri:
-                    rl.add_artifact(report_uri)
-                raise
-    except QuantError as exc:
-        safe_msg = _redact_message(exc.message)
-        print(f"[{exc.code}] {safe_msg}", file=sys.stderr)
-        return EXIT_BLOCKED if exc.code in _BLOCKING_ERROR_CODES else EXIT_FAILED
-    except Exception as exc:
-        safe_msg = _redact_message(str(exc))
-        print(f"[{type(exc).__name__}] {safe_msg}", file=sys.stderr)
-        return EXIT_FAILED
-    return EXIT_OK
-
-
 def _resolve_sources(
     sources_cfg: SourcesConfig,
     runtime_paths: RuntimePathsConfig,
@@ -179,6 +188,60 @@ def _resolve_sources(
     if source_factory is not None:
         return source_factory(sources_cfg, runtime_paths)
     return build_default_sources(sources_cfg, runtime_paths, now_fn=now_fn)
+
+
+def _bootstrap_store_and_sources(
+    args: argparse.Namespace,
+    *,
+    source_factory: SourceFactory | None,
+    now_fn: Callable[[], datetime] | None,
+) -> tuple[SourcesConfig, DataStore, Mapping[str, DataSource]]:
+    sources_cfg, runtime_paths = _load_config_and_paths(Path(args.sources_config))
+    data_dir = _resolve_data_dir(args, runtime_paths)
+    sources = _resolve_sources(
+        sources_cfg,
+        runtime_paths,
+        source_factory=source_factory,
+        now_fn=now_fn,
+    )
+    store = DataStore(data_dir, sources_config=sources_cfg)
+    return sources_cfg, store, sources
+
+
+def _execute_with_run_log(
+    *,
+    command: str,
+    runs_dir: Path,
+    params: dict[str, Any],
+    body: Callable[[ArtifactRegistrar], None],
+) -> int:
+    try:
+        with RunLogger(command=command, runs_dir=runs_dir, params=params) as rl:
+            seen_artifacts: set[str] = set()
+
+            def _add_unique_artifact(uri: str) -> None:
+                if uri and uri not in seen_artifacts:
+                    seen_artifacts.add(uri)
+                    rl.add_artifact(uri)
+
+            try:
+                body(_add_unique_artifact)
+            except QuantError as exc:
+                if exc.code in _BLOCKING_ERROR_CODES:
+                    rl.mark_blocked(exc.code)
+                report_uri = exc.details.get("report_uri")
+                if isinstance(report_uri, str) and report_uri:
+                    _add_unique_artifact(report_uri)
+                raise
+    except QuantError as exc:
+        safe_msg = _redact_message(exc.message)
+        print(f"[{exc.code}] {safe_msg}", file=sys.stderr)
+        return EXIT_BLOCKED if exc.code in _BLOCKING_ERROR_CODES else EXIT_FAILED
+    except Exception as exc:
+        safe_msg = _redact_message(str(exc))
+        print(f"[{type(exc).__name__}] {safe_msg}", file=sys.stderr)
+        return EXIT_FAILED
+    return EXIT_OK
 
 
 def _format_quality_summary(report: QualityReport) -> str:
@@ -197,15 +260,14 @@ def _handle_probe(
 ) -> int:
     sources_cfg_path = Path(args.sources_config)
     output_path = Path(args.output)
-    fallback_paths = load_runtime_paths()
-    runs_dir = _resolve_runs_dir(args, fallback_paths)
+    runs_dir = _resolve_runs_dir(args, load_runtime_paths())
     params: dict[str, Any] = {
         "sources_config": str(sources_cfg_path),
         "output": str(output_path),
         "preserve_existing": not bool(args.no_preserve_existing),
     }
 
-    def _run(rl: RunLogger) -> None:
+    def _run(add_artifact: ArtifactRegistrar) -> None:
         sources_cfg, runtime_paths = _load_config_and_paths(sources_cfg_path)
         sources = _resolve_sources(
             sources_cfg,
@@ -218,7 +280,7 @@ def _handle_probe(
             output_path=output_path,
             preserve_existing=not bool(args.no_preserve_existing),
         )
-        rl.add_artifact(str(output_path))
+        add_artifact(str(output_path))
         print(f"qw data probe: wrote {output_path}")
         for prov_name, prov in manifest.providers.items():
             counts = {"verified": 0, "denied": 0, "unavailable": 0, "untested": 0}
@@ -243,9 +305,7 @@ def _handle_sync(
     source_factory: SourceFactory | None,
     now_fn: Callable[[], datetime] | None,
 ) -> int:
-    sources_cfg_path = Path(args.sources_config)
-    fallback_paths = load_runtime_paths()
-    runs_dir = _resolve_runs_dir(args, fallback_paths)
+    runs_dir = _resolve_runs_dir(args, load_runtime_paths())
     datasets = _parse_str_list(args.datasets)
     index_ids = _parse_str_list(args.index_ids) or []
     params: dict[str, Any] = {
@@ -256,21 +316,17 @@ def _handle_sync(
         "index_ids": index_ids,
         "fill_fallback": bool(args.fill_fallback),
         "skip_quality": bool(args.skip_quality),
-        "sources_config": str(sources_cfg_path),
+        "sources_config": str(Path(args.sources_config)),
     }
 
-    def _run(rl: RunLogger) -> None:
+    def _run(add_artifact: ArtifactRegistrar) -> None:
         start_d = _parse_iso_date(args.start, flag="--start")
         end_d = _parse_iso_date(args.end, flag="--end")
-        sources_cfg, runtime_paths = _load_config_and_paths(sources_cfg_path)
-        data_dir = _resolve_data_dir(args, runtime_paths)
-        sources = _resolve_sources(
-            sources_cfg,
-            runtime_paths,
+        sources_cfg, store, sources = _bootstrap_store_and_sources(
+            args,
             source_factory=source_factory,
             now_fn=now_fn,
         )
-        store = DataStore(data_dir, sources_config=sources_cfg)
         syncer = DataSyncer(store, sources, sources_cfg)
         sync_report = syncer.sync(
             start_d,
@@ -280,7 +336,7 @@ def _handle_sync(
             resume=not bool(args.no_resume),
             fill_missing_from_fallback=bool(args.fill_fallback),
         )
-        rl.add_artifact(str(store.root))
+        add_artifact(str(store.root))
 
         should_run_l1 = (not bool(args.skip_quality)) and (
             datasets is None or "daily" in datasets
@@ -302,7 +358,7 @@ def _handle_sync(
                     for chk in l1.checks:
                         if chk.sample_uri:
                             last_report_uri = chk.sample_uri
-                            rl.add_artifact(chk.sample_uri)
+                            add_artifact(chk.sample_uri)
 
         if blocked_dates:
             raise QuantError(
@@ -337,9 +393,7 @@ def _handle_update(
     source_factory: SourceFactory | None,
     now_fn: Callable[[], datetime] | None,
 ) -> int:
-    sources_cfg_path = Path(args.sources_config)
-    fallback_paths = load_runtime_paths()
-    runs_dir = _resolve_runs_dir(args, fallback_paths)
+    runs_dir = _resolve_runs_dir(args, load_runtime_paths())
     datasets = _parse_str_list(args.datasets)
     index_ids = _parse_str_list(args.index_ids) or []
     params: dict[str, Any] = {
@@ -349,20 +403,16 @@ def _handle_update(
         "index_ids": index_ids,
         "fill_fallback": bool(args.fill_fallback),
         "skip_quality": bool(args.skip_quality),
-        "sources_config": str(sources_cfg_path),
+        "sources_config": str(Path(args.sources_config)),
     }
 
-    def _run(rl: RunLogger) -> None:
+    def _run(add_artifact: ArtifactRegistrar) -> None:
         trade_d = _parse_iso_date(args.date, flag="--date")
-        sources_cfg, runtime_paths = _load_config_and_paths(sources_cfg_path)
-        data_dir = _resolve_data_dir(args, runtime_paths)
-        sources = _resolve_sources(
-            sources_cfg,
-            runtime_paths,
+        sources_cfg, store, sources = _bootstrap_store_and_sources(
+            args,
             source_factory=source_factory,
             now_fn=now_fn,
         )
-        store = DataStore(data_dir, sources_config=sources_cfg)
         syncer = DataSyncer(store, sources, sources_cfg)
         upd_report = syncer.update(
             trade_d,
@@ -371,7 +421,7 @@ def _handle_update(
             fill_missing_from_fallback=bool(args.fill_fallback),
             refresh_metadata=bool(args.refresh_metadata),
         )
-        rl.add_artifact(str(store.root))
+        add_artifact(str(store.root))
 
         should_run_l1 = (
             upd_report.is_trading_day
@@ -407,27 +457,21 @@ def _handle_check(
     source_factory: SourceFactory | None,
     now_fn: Callable[[], datetime] | None,
 ) -> int:
-    sources_cfg_path = Path(args.sources_config)
-    fallback_paths = load_runtime_paths()
-    runs_dir = _resolve_runs_dir(args, fallback_paths)
+    runs_dir = _resolve_runs_dir(args, load_runtime_paths())
     layer_opt: str = str(args.layer)
     params: dict[str, Any] = {
         "date": args.date,
         "layer": layer_opt,
-        "sources_config": str(sources_cfg_path),
+        "sources_config": str(Path(args.sources_config)),
     }
 
-    def _run(rl: RunLogger) -> None:
+    def _run(add_artifact: ArtifactRegistrar) -> None:
         trade_d = _parse_iso_date(args.date, flag="--date")
-        sources_cfg, runtime_paths = _load_config_and_paths(sources_cfg_path)
-        data_dir = _resolve_data_dir(args, runtime_paths)
-        sources = _resolve_sources(
-            sources_cfg,
-            runtime_paths,
+        sources_cfg, store, sources = _bootstrap_store_and_sources(
+            args,
             source_factory=source_factory,
             now_fn=now_fn,
         )
-        store = DataStore(data_dir, sources_config=sources_cfg)
         checker = DataQualityChecker(
             store,
             sources=sources,
@@ -457,11 +501,11 @@ def _handle_check(
 
         qlog_path = store.canonical_path("quality_log")
         if qlog_path.is_file():
-            rl.add_artifact(str(qlog_path))
+            add_artifact(str(qlog_path))
         for rep in reports:
             for chk in rep.checks:
                 if chk.sample_uri:
-                    rl.add_artifact(chk.sample_uri)
+                    add_artifact(chk.sample_uri)
 
         print(f"qw data check: {trade_d.isoformat()} (layer={layer_opt})")
         for rep in reports:
@@ -489,24 +533,22 @@ def _handle_export_qlib(
         "end": args.end,
         "min_listed_sessions": args.min_listed_sessions,
         "adv_window": args.adv_window,
-        "min_adv_cny": args.min_adv_cny,
+        "min_adv_cny": (
+            args.min_adv_cny
+            if isinstance(args.min_adv_cny, (int, float)) and math.isfinite(args.min_adv_cny)
+            else str(args.min_adv_cny)
+        ),
         "require_full_adv_window": not bool(args.no_full_adv_window),
+        "exclude_boards": (
+            list(args.exclude_boards) if args.exclude_boards is not None else None
+        ),
+        "include_all_boards": bool(args.include_all_boards),
     }
 
-    def _run(rl: RunLogger) -> None:
+    def _run(add_artifact: ArtifactRegistrar) -> None:
         start_d = _parse_iso_date(args.start, flag="--start") if args.start else None
         end_d = _parse_iso_date(args.end, flag="--end") if args.end else None
-        exclude_boards = _parse_exclude_boards(
-            args.exclude_boards,
-            include_all=bool(args.include_all_boards),
-        )
-        policy = UniversePolicy(
-            min_listed_sessions=int(args.min_listed_sessions),
-            adv_window=int(args.adv_window),
-            min_adv_cny=float(args.min_adv_cny),
-            require_full_adv_window=not bool(args.no_full_adv_window),
-            exclude_boards=exclude_boards,
-        )
+        policy = _build_universe_policy(args)
         data_dir = _resolve_data_dir(args, runtime_paths)
         store = DataStore(data_dir)
         res = export_qlib(
@@ -517,10 +559,10 @@ def _handle_export_qlib(
             universe_policy=policy,
             now_fn=now_fn,
         )
-        rl.add_artifact(str(res.manifest_path))
-        rl.add_artifact(str(res.calendar_path))
-        rl.add_artifact(str(res.all_instruments_path))
-        rl.add_artifact(str(res.tradable_instruments_path))
+        add_artifact(str(res.manifest_path))
+        add_artifact(str(res.calendar_path))
+        add_artifact(str(res.all_instruments_path))
+        add_artifact(str(res.tradable_instruments_path))
         print(
             f"qw data export-qlib: exported {res.manifest.instrument_count_all} instruments "
             f"({res.manifest.instrument_count_tradable} tradable) over "
@@ -533,6 +575,23 @@ def _handle_export_qlib(
         params=params,
         body=_run,
     )
+
+
+def _add_common_storage_args(
+    parser: argparse.ArgumentParser,
+    *,
+    include_sources_config: bool = True,
+    include_data_dir: bool = True,
+) -> None:
+    if include_sources_config:
+        parser.add_argument(
+            "--sources-config",
+            default="config/sources.yaml",
+            help="Path to sources.yaml (default: config/sources.yaml)",
+        )
+    if include_data_dir:
+        parser.add_argument("--data-dir", help="Override canonical data store directory")
+    parser.add_argument("--runs-dir", help="Override runs output directory")
 
 
 def _print_help_handler(parser: argparse.ArgumentParser) -> Callable[[argparse.Namespace], int]:
@@ -562,11 +621,6 @@ def register_data_subcommands(
         help="Probe data source permissions (tushare, qmt_export, akshare) into capabilities.yaml",
     )
     probe_parser.add_argument(
-        "--sources-config",
-        default="config/sources.yaml",
-        help="Path to sources.yaml (default: config/sources.yaml)",
-    )
-    probe_parser.add_argument(
         "--output",
         default="config/capabilities.yaml",
         help="Output capabilities.yaml path (default: config/capabilities.yaml)",
@@ -576,7 +630,7 @@ def register_data_subcommands(
         action="store_true",
         help="Replace existing capabilities.yaml instead of preserving unprobed providers",
     )
-    probe_parser.add_argument("--runs-dir", help="Override runs output directory")
+    _add_common_storage_args(probe_parser, include_sources_config=True, include_data_dir=False)
     probe_parser.set_defaults(
         handler=lambda a: _handle_probe(a, source_factory=source_factory, now_fn=now_fn)
     )
@@ -613,13 +667,7 @@ def register_data_subcommands(
         action="store_true",
         help="Skip automatic post-sync Layer 1 DuckDB quality checks",
     )
-    sync_parser.add_argument(
-        "--sources-config",
-        default="config/sources.yaml",
-        help="Path to sources.yaml (default: config/sources.yaml)",
-    )
-    sync_parser.add_argument("--data-dir", help="Override canonical data store directory")
-    sync_parser.add_argument("--runs-dir", help="Override runs output directory")
+    _add_common_storage_args(sync_parser, include_sources_config=True, include_data_dir=True)
     sync_parser.set_defaults(
         handler=lambda a: _handle_sync(a, source_factory=source_factory, now_fn=now_fn)
     )
@@ -655,13 +703,7 @@ def register_data_subcommands(
         action="store_true",
         help="Skip automatic post-update Layer 1 DuckDB quality check",
     )
-    update_parser.add_argument(
-        "--sources-config",
-        default="config/sources.yaml",
-        help="Path to sources.yaml (default: config/sources.yaml)",
-    )
-    update_parser.add_argument("--data-dir", help="Override canonical data store directory")
-    update_parser.add_argument("--runs-dir", help="Override runs output directory")
+    _add_common_storage_args(update_parser, include_sources_config=True, include_data_dir=True)
     update_parser.set_defaults(
         handler=lambda a: _handle_update(a, source_factory=source_factory, now_fn=now_fn)
     )
@@ -678,13 +720,7 @@ def register_data_subcommands(
         default="all",
         help="Quality layer to execute (default: all)",
     )
-    check_parser.add_argument(
-        "--sources-config",
-        default="config/sources.yaml",
-        help="Path to sources.yaml (default: config/sources.yaml)",
-    )
-    check_parser.add_argument("--data-dir", help="Override canonical data store directory")
-    check_parser.add_argument("--runs-dir", help="Override runs output directory")
+    _add_common_storage_args(check_parser, include_sources_config=True, include_data_dir=True)
     check_parser.set_defaults(
         handler=lambda a: _handle_check(a, source_factory=source_factory, now_fn=now_fn)
     )
@@ -698,8 +734,7 @@ def register_data_subcommands(
     export_parser.add_argument("--output", required=True, help="Output Qlib data directory")
     export_parser.add_argument("--start", help="Start date (YYYY-MM-DD)")
     export_parser.add_argument("--end", help="End date (YYYY-MM-DD)")
-    export_parser.add_argument("--data-dir", help="Override canonical data store directory")
-    export_parser.add_argument("--runs-dir", help="Override runs output directory")
+    _add_common_storage_args(export_parser, include_sources_config=False, include_data_dir=True)
     export_parser.add_argument(
         "--min-listed-sessions",
         type=int,

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,26 @@ from qw.core.errors import (
 from qw.core.models import EndpointCapability, RunMeta
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data.adjust import compute_holding_period_labels
+from qw.data.cli import EXIT_BLOCKED, EXIT_FAILED, EXIT_OK
 from qw.data.qlib_export import QLIB_FIELDS, export_qlib
 from qw.data.sources import qmt_exporter_script as qmt_exporter
 from qw.data.sources.base import DataSource
 from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.store import DataStore
 from qw.data.universe import UniversePolicy, build_universe
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent host environment variables from leaking into offline tests."""
+    for var in (
+        "TUSHARE_TOKEN",
+        "QUANT_QMT_EXPORT_DIR",
+        "QUANT_DATA_DIR",
+        "QUANT_RUNS_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
 
 # ---------------------------------------------------------------------------
 # Pure NumPy Qlib .day.bin reader (ZERO pyqlib dependency!)
@@ -494,8 +509,11 @@ def test_export_qlib_binary_format_casing_and_math_invariants(tmp_path: Path) ->
             assert (out_dir / "features" / lower_dir / f"{field}.day.bin").is_file()
 
     # 5. Pure NumPy readback on SH600000 (ex-dividend on idx 4):
-    #    close / factor == raw_close (< 1e-5) AND vwap * volume == turnover_cny
+    #    open/high/low/close / factor == raw OHLC (< 1e-5) AND vwap * volume == turnover_cny
     sh_dir = out_dir / "features" / "sh600000"
+    idx_open, arr_open = read_qlib_bin(sh_dir / "open.day.bin")
+    idx_high, arr_high = read_qlib_bin(sh_dir / "high.day.bin")
+    idx_low, arr_low = read_qlib_bin(sh_dir / "low.day.bin")
     idx_close, arr_close = read_qlib_bin(sh_dir / "close.day.bin")
     idx_factor, arr_factor = read_qlib_bin(sh_dir / "factor.day.bin")
     idx_vol, arr_vol = read_qlib_bin(sh_dir / "volume.day.bin")
@@ -503,14 +521,30 @@ def test_export_qlib_binary_format_casing_and_math_invariants(tmp_path: Path) ->
     idx_turn, arr_turn = read_qlib_bin(sh_dir / "turn.day.bin")
     idx_cmv, arr_cmv = read_qlib_bin(sh_dir / "circ_mv.day.bin")
 
-    assert (idx_close, idx_factor, idx_vol, idx_vwap, idx_turn, idx_cmv) == (0, 0, 0, 0, 0, 0)
+    assert (
+        idx_open,
+        idx_high,
+        idx_low,
+        idx_close,
+        idx_factor,
+        idx_vol,
+        idx_vwap,
+        idx_turn,
+        idx_cmv,
+    ) == (0, 0, 0, 0, 0, 0, 0, 0, 0)
     assert len(arr_close) == 10
 
     expected_raw_close = [
         10.00 + 0.10 * i if i < 4 else 9.80 + 0.10 * (i - 4) for i in range(10)
     ]
+    reconstructed_open = arr_open / arr_factor
+    reconstructed_high = arr_high / arr_factor
+    reconstructed_low = arr_low / arr_factor
     reconstructed_raw = arr_close / arr_factor
     for i, exp_c in enumerate(expected_raw_close):
+        assert abs(float(reconstructed_open[i]) - round(exp_c - 0.05, 4)) < 1e-5
+        assert abs(float(reconstructed_high[i]) - round(exp_c + 0.15, 4)) < 1e-5
+        assert abs(float(reconstructed_low[i]) - round(exp_c - 0.15, 4)) < 1e-5
         assert abs(float(reconstructed_raw[i]) - exp_c) < 1e-5
         expected_turnover = 5_000_000 * (exp_c + 0.02)
         reconstructed_turnover = float(arr_vwap[i]) * float(arr_vol[i])
@@ -713,8 +747,11 @@ def test_export_qlib_zero_volume_row_sets_vwap_nan_and_validates_date_range(
 
 
 def _load_all_run_metas(runs_dir: Path) -> list[RunMeta]:
-    paths = sorted(runs_dir.glob("*/run_meta.json"))
-    return [RunMeta.model_validate_json(p.read_text(encoding="utf-8")) for p in paths]
+    metas = [
+        RunMeta.model_validate_json(p.read_text(encoding="utf-8"))
+        for p in runs_dir.glob("*/run_meta.json")
+    ]
+    return sorted(metas, key=lambda m: (m.started_at, m.finished_at, m.run_id))
 
 
 class _FakeQmtContextInfo:
@@ -1903,4 +1940,468 @@ def test_phase1_offline_e2e_pipeline(
         "qw data export-qlib",
     ]
     assert all(m.status == "success" for m in metas)
+
+
+# ---------------------------------------------------------------------------
+# Code-Review Round 1 Regression Tests (C1–C5, HV-1, A1–A3)
+# ---------------------------------------------------------------------------
+
+
+def test_export_qlib_default_policy_short_calendar_skips_warmup_without_crash(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C1 (i): Fresh 10-day store with default UniversePolicy (min_listed_sessions=60)
+    must not crash; skips unprovable warmup dates from cn_tradable.txt with warning.
+    """
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    out_dir = tmp_path / "qlib_default"
+
+    with caplog.at_level(logging.WARNING, logger="qw.data.qlib_export"):
+        result = export_qlib(store, out_dir)
+
+    assert result.manifest.calendar_days == 10
+    assert result.manifest.instrument_count_all == 6
+    assert result.manifest.instrument_count_tradable == 0
+    assert result.manifest.tradable_warmup_skipped_days == 10
+    assert read_instruments_txt(out_dir / "instruments" / "cn_tradable.txt") == []
+    assert len(read_instruments_txt(out_dir / "instruments" / "all.txt")) == 6
+    assert any("warmup" in rec.message.lower() for rec in caplog.records)
+
+    manifest_raw = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_raw["tradable_warmup_skipped_days"] == 10
+
+
+def test_export_qlib_default_policy_exports_tradable_once_warmup_completes(
+    tmp_path: Path,
+) -> None:
+    """C1 (ii): Store spanning > 60 open sessions with default UniversePolicy() skips
+    warmup sessions 1..59 and populates cn_tradable.txt starting at session 60.
+    """
+    store = DataStore(tmp_path / "data_store")
+
+    # Build 65 weekday open dates starting 2026-01-05
+    open_dates: list[date] = []
+    cur = date(2026, 1, 5)
+    while len(open_dates) < 65:
+        if cur.weekday() < 5:
+            open_dates.append(cur)
+        cur += timedelta(days=1)
+
+    store.write_canonical(
+        "trade_cal",
+        pd.DataFrame([{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in open_dates]),
+    )
+    store.write_canonical(
+        "stock_basic",
+        pd.DataFrame(
+            [
+                {
+                    "instrument_id": "XSHG:600000",
+                    "symbol": "600000",
+                    "exchange": "XSHG",
+                    "board": "main",
+                    "list_status": "L",
+                    "list_date": date(2020, 1, 2),
+                    "delist_date": None,
+                }
+            ]
+        ),
+    )
+    store.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": d,
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.8,
+                    "close": 10.1,
+                    "pre_close": 10.0,
+                    "volume_shares": 3_000_000,
+                    "turnover_cny": 30_300_000.0,
+                    "source": "tushare",
+                }
+                for d in open_dates
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "adj_factor",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": d,
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": 1.5,
+                    "source": "tushare",
+                }
+                for d in open_dates
+            ]
+        ),
+        source="tushare",
+    )
+
+    out_dir = tmp_path / "qlib_65d"
+    result = export_qlib(store, out_dir)
+    assert result.manifest.tradable_warmup_skipped_days == 59
+    assert result.manifest.instrument_count_tradable == 1
+    tradable_rows = read_instruments_txt(out_dir / "instruments" / "cn_tradable.txt")
+    # 60th open session is open_dates[59] (0-based)
+    assert tradable_rows == [("SH600000", open_dates[59].isoformat(), open_dates[-1].isoformat())]
+
+
+def test_export_qlib_blocks_on_missing_or_non_positive_adj_factor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """C2: Missing or <= 0 adj_factor must raise DATA_QUALITY_BLOCKER and block CLI."""
+    # Case A: Missing adj_factor for one exported bar
+    store_missing = DataStore(tmp_path / "store_missing")
+    store_missing.write_canonical(
+        "trade_cal",
+        pd.DataFrame([{"exchange": "XSHG", "trade_date": date(2026, 7, 6), "is_open": True}]),
+    )
+    store_missing.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": date(2026, 7, 6),
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.8,
+                    "close": 10.1,
+                    "pre_close": 10.0,
+                    "volume_shares": 1000,
+                    "turnover_cny": 10100.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+
+    with pytest.raises(QuantError) as exc_missing:
+        export_qlib(store_missing, tmp_path / "out_missing")
+    assert exc_missing.value.code == DATA_QUALITY_BLOCKER
+    assert exc_missing.value.details["affected_count"] == 1
+    assert not (tmp_path / "out_missing" / "export_manifest.json").exists()
+
+    # Case B: Non-positive (<= 0) adj_factor via direct call and CLI
+    store_nonpos = DataStore(tmp_path / "store_nonpos")
+    store_nonpos.write_canonical(
+        "trade_cal",
+        pd.DataFrame([{"exchange": "XSHG", "trade_date": date(2026, 7, 6), "is_open": True}]),
+    )
+    store_nonpos.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": date(2026, 7, 6),
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.8,
+                    "close": 10.1,
+                    "pre_close": 10.0,
+                    "volume_shares": 1000,
+                    "turnover_cny": 10100.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+    store_nonpos.write_canonical(
+        "adj_factor",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": date(2026, 7, 6),
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": 0.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+
+    with pytest.raises(QuantError) as exc_nonpos:
+        export_qlib(store_nonpos, tmp_path / "out_nonpos")
+    assert exc_nonpos.value.code == DATA_QUALITY_BLOCKER
+
+    runs_dir = tmp_path / "runs_nonpos"
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "store_nonpos"))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+    rc = main(["data", "export-qlib", "--output", str(tmp_path / "out_cli_nonpos")])
+    assert rc == EXIT_BLOCKED
+    assert DATA_QUALITY_BLOCKER in capsys.readouterr().err
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].status == "blocked"
+    assert metas[0].error_code == DATA_QUALITY_BLOCKER
+
+
+def test_export_qlib_prunes_stale_features_on_reexport(tmp_path: Path) -> None:
+    """C3: Re-exporting an earlier date range into an existing output_dir removes stale
+    feature directories and extraneous files so binaries stay aligned with calendars/day.txt.
+    """
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    out_dir = tmp_path / "qlib_reexport"
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+        exclude_boards=("bse",),
+    )
+
+    # First export: full 10-day window (includes SH600519 listed on idx 5)
+    export_qlib(store, out_dir, start=_CAL_DATES[0], end=_CAL_DATES[-1], universe_policy=policy)
+    assert (out_dir / "features" / "sh600519").is_dir()
+
+    # Drop an extraneous file inside a surviving symbol dir to verify cleanup
+    stale_file = out_dir / "features" / "sh600000" / "obsolete.day.bin"
+    stale_file.write_bytes(b"stale")
+
+    # Second export: earlier cutoff at idx 4 (excludes SH600519!)
+    export_qlib(store, out_dir, start=_CAL_DATES[0], end=_CAL_DATES[4], universe_policy=policy)
+    assert not (out_dir / "features" / "sh600519").exists()
+    assert not stale_file.exists()
+
+    cal_lines = (out_dir / "calendars" / "day.txt").read_text(encoding="utf-8").splitlines()
+    assert len(cal_lines) == 5
+    start_idx, close_arr = read_qlib_bin(out_dir / "features" / "sh600000" / "close.day.bin")
+    assert start_idx == 0
+    assert len(close_arr) == 5
+
+
+def test_export_qlib_rejects_naive_now_fn(tmp_path: Path) -> None:
+    """C5/JC-8: Naive datetime returned by now_fn raises CFG_INVALID."""
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+    )
+    with pytest.raises(QuantError) as exc_info:
+        export_qlib(
+            store,
+            tmp_path / "qlib_naive",
+            universe_policy=policy,
+            now_fn=lambda: datetime(2026, 7, 17, 15, 30, 0),  # naive!
+        )
+    assert exc_info.value.code == CFG_INVALID
+    assert "timezone-aware" in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--min-listed-sessions", "-1"],
+        ["--adv-window", "0"],
+        ["--min-adv-cny", "-10"],
+        ["--min-adv-cny", "nan"],
+        ["--min-adv-cny", "inf"],
+        ["--exclude-boards", "bogus"],
+        ["--exclude-boards", "star", "--include-all-boards"],
+        ["--start", "not-a-date"],
+        ["--end", "2026-99-99"],
+    ],
+)
+def test_cli_export_qlib_invalid_args_record_cfg_invalid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    extra_args: list[str],
+) -> None:
+    """HV-1/C4/A3: Invalid policy, board, or date args must fail with CFG_INVALID."""
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    store = DataStore(data_dir)
+    _seed_qlib_export_store(store)
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+
+    rc = main(["data", "export-qlib", "--output", str(tmp_path / "qlib_out"), *extra_args])
+    assert rc == EXIT_FAILED
+    err_text = capsys.readouterr().err
+    assert CFG_INVALID in err_text
+    assert "trade_cal" not in err_text
+
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].status == "failed"
+    assert metas[0].error_code == CFG_INVALID
+
+
+def test_cli_export_qlib_records_board_params_in_run_meta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A2: run_meta.json params include exclude_boards and include_all_boards."""
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    store = DataStore(data_dir)
+    _seed_qlib_export_store(store)
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+
+    rc = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(tmp_path / "qlib_out"),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+            "--exclude-boards",
+            "bse",
+            "star",
+        ]
+    )
+    assert rc == EXIT_OK
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].params["exclude_boards"] == ["bse", "star"]
+    assert metas[0].params["include_all_boards"] is False
+
+
+def test_cli_sync_blocks_on_layer1_without_duplicate_artifacts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A1/JC-7: qw data sync blocks with exit code 2 and deduplicated artifact paths."""
+    cal_dates, tables = _build_e2e_dataset()
+    bad_daily = tables["daily"].copy()
+    # Corrupt OHLC on day 0 and day 1 so Layer 1 blocks both dates
+    for bad_d in (cal_dates[0], cal_dates[1]):
+        mask = (bad_daily["trade_date"] == bad_d) & (bad_daily["instrument_id"] == "XSHG:600000")
+        bad_daily.loc[mask, "high"] = 2.0
+        bad_daily.loc[mask, "low"] = 25.0
+
+    corrupt_tables = {**tables, "daily": bad_daily}
+    primary = _SyntheticPrimarySource(**corrupt_tables)
+    ak = _SyntheticAkshareSource(bad_daily.head(1))
+    now_dt = datetime(2026, 7, 15, 15, 35, tzinfo=SHANGHAI_TZ)
+
+    def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
+        return {
+            "tushare": primary,
+            "qmt_export": QmtExportDataSource(config=cfg.qmt_export, export_dir=None),
+            "akshare": ak,
+        }
+
+    runs_dir = tmp_path / "runs"
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data_store"))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+
+    rc = main(
+        [
+            "data",
+            "sync",
+            "--start",
+            cal_dates[0].isoformat(),
+            "--end",
+            cal_dates[1].isoformat(),
+        ],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert rc == EXIT_BLOCKED
+    assert DATA_QUALITY_BLOCKER in capsys.readouterr().err
+
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].status == "blocked"
+    assert metas[0].error_code == DATA_QUALITY_BLOCKER
+    assert len(metas[0].artifacts) == len(set(metas[0].artifacts))
+
+
+def test_cli_update_blocks_on_layer1_and_skips_closed_day(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A1: qw data update blocks on Layer 1 blocker and skips closed non-trading days."""
+    cal_dates, tables = _build_e2e_dataset()
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    now_dt = datetime(2026, 7, 15, 15, 35, tzinfo=SHANGHAI_TZ)
+
+    store = DataStore(data_dir)
+    store.write_canonical("trade_cal", tables["trade_cal"])
+
+    # Corrupt day 0 daily in synthetic source so update triggers Layer 1 blocker
+    bad_daily = tables["daily"].copy()
+    mask = (bad_daily["trade_date"] == cal_dates[0]) & (bad_daily["instrument_id"] == "XSHG:600000")
+    bad_daily.loc[mask, "high"] = 1.0
+    bad_daily.loc[mask, "low"] = 30.0
+    primary = _SyntheticPrimarySource(**{**tables, "daily": bad_daily})
+    ak = _SyntheticAkshareSource(bad_daily.head(1))
+
+    def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
+        return {
+            "tushare": primary,
+            "qmt_export": QmtExportDataSource(config=cfg.qmt_export, export_dir=None),
+            "akshare": ak,
+        }
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+
+    # 1. Closed Saturday (2026-07-11) skips Layer 1 and succeeds
+    rc_closed = main(
+        ["data", "update", "--date", "2026-07-11"],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert rc_closed == EXIT_OK
+
+    # 2. Corrupt open trading day blocks on Layer 1
+    rc_bad = main(
+        ["data", "update", "--date", cal_dates[0].isoformat()],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert rc_bad == EXIT_BLOCKED
+    assert DATA_QUALITY_BLOCKER in capsys.readouterr().err
+
+    # 3. Invalid --date argument records CFG_INVALID
+    rc_invalid = main(
+        ["data", "update", "--date", "bad-date"],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert rc_invalid == EXIT_FAILED
+    assert CFG_INVALID in capsys.readouterr().err
+
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 3
+    assert metas[0].status == "success"
+    assert metas[1].status == "blocked"
+    assert metas[1].error_code == DATA_QUALITY_BLOCKER
+    assert metas[2].status == "failed"
+    assert metas[2].error_code == CFG_INVALID
+
 

@@ -13,7 +13,13 @@ from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import QualityLogRecord, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
-from qw.data._pit_helpers import coerce_optional_date, is_null, is_suspend_type, validate_date
+from qw.data._pit_helpers import (
+    coerce_optional_date,
+    is_null,
+    is_suspend_type,
+    to_finite_float,
+    validate_date,
+)
 from qw.data.store import DataStore
 
 LabelStatus = Literal["ok", "delisted_early", "stale_suspended", "unavailable"]
@@ -63,25 +69,10 @@ ADJUSTED_BAR_COLUMNS: Final[list[str]] = [
 
 
 def _to_valid_positive_float(value: Any) -> float | None:
-    if is_null(value):
-        return None
-    try:
-        fval = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(fval) or fval <= 0.0:
+    fval = to_finite_float(value)
+    if fval is None or fval <= 0.0:
         return None
     return fval
-
-
-def _to_finite_float(value: Any) -> float | None:
-    if is_null(value):
-        return None
-    try:
-        fval = float(value)
-    except (TypeError, ValueError):
-        return None
-    return fval if math.isfinite(fval) else None
 
 
 def _to_optional_int(value: Any) -> int | None:
@@ -191,13 +182,13 @@ def compute_pit_adjusted_bars(
         inst_id = str(rec["instrument_id"])
         adj = adj_lookup.get((td, inst_id))
 
-        raw_open = _to_finite_float(rec.get("open"))
-        raw_high = _to_finite_float(rec.get("high"))
-        raw_low = _to_finite_float(rec.get("low"))
-        raw_close = _to_finite_float(rec.get("close"))
-        raw_pre_close = _to_finite_float(rec.get("pre_close"))
+        raw_open = to_finite_float(rec.get("open"))
+        raw_high = to_finite_float(rec.get("high"))
+        raw_low = to_finite_float(rec.get("low"))
+        raw_close = to_finite_float(rec.get("close"))
+        raw_pre_close = to_finite_float(rec.get("pre_close"))
         vol_shares = _to_optional_int(rec.get("volume_shares"))
-        turnover_val = _to_finite_float(rec.get("turnover_cny"))
+        turnover_val = to_finite_float(rec.get("turnover_cny"))
         src_val = "" if is_null(rec.get("source")) else str(rec["source"])
 
         def _mul(raw_val: float | None, factor: float | None) -> float:
