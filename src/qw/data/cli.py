@@ -612,6 +612,8 @@ def _handle_export_qlib(
             list(args.exclude_boards) if args.exclude_boards is not None else None
         ),
         "include_all_boards": bool(args.include_all_boards),
+        "require_qa_passed": not bool(args.allow_unverified),
+        "allow_unverified": bool(args.allow_unverified),
     }
 
     def _run(add_artifact: ArtifactRegistrar) -> None:
@@ -627,14 +629,17 @@ def _handle_export_qlib(
             end=end_d,
             universe_policy=policy,
             now_fn=now_fn,
+            require_qa_passed=not bool(args.allow_unverified),
         )
         add_artifact(str(res.manifest_path))
         add_artifact(str(res.calendar_path))
         add_artifact(str(res.all_instruments_path))
         add_artifact(str(res.tradable_instruments_path))
+        add_artifact(str(res.benchmarks_instruments_path))
         print(
             f"qw data export-qlib: exported {res.manifest.instrument_count_all} instruments "
-            f"({res.manifest.instrument_count_tradable} tradable) over "
+            f"({res.manifest.instrument_count_tradable} tradable, "
+            f"{len(res.manifest.benchmarks)} benchmarks) over "
             f"{res.manifest.calendar_days} trading days to {res.output_dir}"
         )
 
@@ -845,6 +850,14 @@ def register_data_subcommands(
         "--include-all-boards",
         action="store_true",
         help="Do not exclude any boards from cn_tradable.txt",
+    )
+    export_parser.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help=(
+            "Allow exporting open sessions that lack a Layer 1 quality_log record "
+            "(explicitly blocked dates are still rejected)"
+        ),
     )
     export_parser.set_defaults(handler=lambda a: _handle_export_qlib(a, now_fn=now_fn))
 

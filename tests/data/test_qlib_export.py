@@ -24,7 +24,7 @@ from qw.core.errors import (
     SOURCE_UNSUPPORTED,
     QuantError,
 )
-from qw.core.models import EndpointCapability, RunMeta
+from qw.core.models import EndpointCapability, QualityLogRecord, QualityStatus, RunMeta
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data.adjust import compute_holding_period_labels
 from qw.data.cli import EXIT_BLOCKED, EXIT_FAILED, EXIT_OK
@@ -94,7 +94,32 @@ _CAL_DATES: list[date] = [
 ]
 
 
-def _seed_qlib_export_store(store: DataStore) -> None:
+def _seed_layer1_qa(
+    store: DataStore,
+    dates: list[date],
+    *,
+    status: QualityStatus = "pass",
+    checked_at: datetime | None = None,
+) -> None:
+    """Append synthetic Layer 1 quality_log records for the given dates."""
+    base_dt = checked_at or datetime(2026, 7, 20, 16, 0, tzinfo=SHANGHAI_TZ)
+    records = [
+        QualityLogRecord(
+            trade_date=td,
+            layer="layer1",
+            status=status,
+            checked_at=base_dt,
+            available_at=base_dt,
+            availability_basis="observed",
+            blocker_count=1 if status == "blocked" else 0,
+            warning_count=1 if status == "warning" else 0,
+        )
+        for td in dates
+    ]
+    store.append_quality_log(records)
+
+
+def _seed_qlib_export_store(store: DataStore, *, seed_qa: bool = True) -> None:
     """Seed 6 synthetic A-share stocks covering SH/SZ/BJ, ex-div, delisted, ST, suspended."""
     # Trade calendar (include weekend closed days to verify only open days are exported)
     cal_rows = [
@@ -422,6 +447,8 @@ def _seed_qlib_export_store(store: DataStore) -> None:
         ),
         source="tushare",
     )
+    if seed_qa:
+        _seed_layer1_qa(store, _CAL_DATES, status="pass")
 
 
 # ---------------------------------------------------------------------------
@@ -594,9 +621,44 @@ def test_export_qlib_binary_format_casing_and_math_invariants(tmp_path: Path) ->
 
 
 def test_export_qlib_pit_invariance_against_future_mutations(tmp_path: Path) -> None:
-    """Mutating daily / adj_factor / daily_basic at trade_date > end must not alter output."""
+    """Mutating daily / adj_factor / daily_basic / stk_limit / suspend / index_daily /
+    quality_log at trade_date > end must not alter output by a single byte."""
     store = DataStore(tmp_path / "data_store")
     _seed_qlib_export_store(store)
+    store.write_canonical(
+        "stk_limit",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": td,
+                    "instrument_id": "XSHG:600000",
+                    "up_limit": 11.0 + 0.1 * idx,
+                    "down_limit": 9.0 + 0.1 * idx,
+                    "source": "tushare",
+                }
+                for idx, td in enumerate(_CAL_DATES)
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "index_daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": td,
+                    "index_id": "XSHG:000300",
+                    "open": 3500.0 + 10.0 * idx,
+                    "high": 3520.0 + 10.0 * idx,
+                    "low": 3490.0 + 10.0 * idx,
+                    "close": 3510.0 + 10.0 * idx,
+                    "source": "tushare",
+                }
+                for idx, td in enumerate(_CAL_DATES)
+            ]
+        ),
+        source="tushare",
+    )
 
     cutoff = _CAL_DATES[4]  # 2026-07-10
     policy = UniversePolicy(
@@ -610,7 +672,7 @@ def test_export_qlib_pit_invariance_against_future_mutations(tmp_path: Path) -> 
     out_before = tmp_path / "qlib_before"
     export_qlib(store, out_before, start=_CAL_DATES[0], end=cutoff, universe_policy=policy)
 
-    # Mutate future data (idx 5..9 > cutoff) aggressively
+    # Mutate future data (idx 5..9 > cutoff) aggressively across ALL tables
     future_daily = pd.DataFrame(
         [
             {
@@ -637,17 +699,61 @@ def test_export_qlib_pit_invariance_against_future_mutations(tmp_path: Path) -> 
             }
         ]
     )
+    future_limit = pd.DataFrame(
+        [
+            {
+                "trade_date": _CAL_DATES[5],
+                "instrument_id": "XSHG:600000",
+                "up_limit": 888.0,
+                "down_limit": 777.0,
+                "source": "tushare",
+            }
+        ]
+    )
+    future_suspend = pd.DataFrame(
+        [
+            {
+                "trade_date": _CAL_DATES[5],
+                "instrument_id": "XSHG:600000",
+                "suspend_type": "S",
+                "source": "tushare",
+            }
+        ]
+    )
+    future_index = pd.DataFrame(
+        [
+            {
+                "trade_date": _CAL_DATES[5],
+                "index_id": "XSHG:000300",
+                "open": 9999.0,
+                "high": 9999.0,
+                "low": 9999.0,
+                "close": 9999.0,
+                "source": "tushare",
+            }
+        ]
+    )
     store.write_canonical("daily", future_daily, source="tushare")
     store.write_canonical("adj_factor", future_adj, source="tushare")
+    store.write_canonical("stk_limit", future_limit, source="tushare")
+    store.write_canonical("suspend", future_suspend, source="tushare")
+    store.write_canonical("index_daily", future_index, source="tushare")
+    _seed_layer1_qa(
+        store,
+        [_CAL_DATES[5]],
+        status="blocked",
+        checked_at=datetime(2026, 7, 21, 16, 0, tzinfo=SHANGHAI_TZ),
+    )
 
     out_after = tmp_path / "qlib_after"
     export_qlib(store, out_after, start=_CAL_DATES[0], end=cutoff, universe_policy=policy)
 
-    # Byte-for-byte identical calendars, instruments, and all feature .day.bin files!
+    # Byte-for-byte identical calendars, instruments, benchmarks, and all feature .day.bin files!
     for rel in (
         Path("calendars/day.txt"),
         Path("instruments/all.txt"),
         Path("instruments/cn_tradable.txt"),
+        Path("instruments/benchmarks.txt"),
     ):
         assert (out_before / rel).read_bytes() == (out_after / rel).read_bytes()
 
@@ -726,6 +832,7 @@ def test_export_qlib_zero_volume_row_sets_vwap_nan_and_validates_date_range(
         ),
         source="tushare",
     )
+    _seed_layer1_qa(store, [date(2026, 7, 6), date(2026, 7, 7)], status="pass")
 
     with pytest.raises(QuantError) as exc_info:
         export_qlib(store, tmp_path / "bad_out", start=date(2026, 7, 8), end=date(2026, 7, 6))
@@ -733,10 +840,11 @@ def test_export_qlib_zero_volume_row_sets_vwap_nan_and_validates_date_range(
 
     out_dir = tmp_path / "ok_out"
     export_qlib(store, out_dir, calendar=cal)
+    for fld in QLIB_FIELDS:
+        _, arr = read_qlib_bin(out_dir / "features" / "sh600000" / f"{fld}.day.bin")
+        assert math.isnan(float(arr[0])), f"zero-volume day must be NaN for {fld}"
     _, vwap_arr = read_qlib_bin(out_dir / "features" / "sh600000" / "vwap.day.bin")
     _, vol_arr = read_qlib_bin(out_dir / "features" / "sh600000" / "volume.day.bin")
-    assert math.isnan(float(vwap_arr[0]))
-    assert float(vol_arr[0]) == 0.0
     assert abs(float(vwap_arr[1]) - 20.2) < 1e-5
     assert abs(float(vol_arr[1]) - 500.0) < 1e-5
 
@@ -2046,6 +2154,7 @@ def test_export_qlib_default_policy_exports_tradable_once_warmup_completes(
         source="tushare",
     )
 
+    _seed_layer1_qa(store, open_dates, status="pass")
     out_dir = tmp_path / "qlib_65d"
     result = export_qlib(store, out_dir)
     assert result.manifest.tradable_warmup_skipped_days == 59
@@ -2087,6 +2196,7 @@ def test_export_qlib_blocks_on_missing_or_non_positive_adj_factor(
         ),
         source="tushare",
     )
+    _seed_layer1_qa(store_missing, [date(2026, 7, 6)], status="pass")
 
     with pytest.raises(QuantError) as exc_missing:
         export_qlib(store_missing, tmp_path / "out_missing")
@@ -2134,6 +2244,7 @@ def test_export_qlib_blocks_on_missing_or_non_positive_adj_factor(
         ),
         source="tushare",
     )
+    _seed_layer1_qa(store_nonpos, [date(2026, 7, 6)], status="pass")
 
     with pytest.raises(QuantError) as exc_nonpos:
         export_qlib(store_nonpos, tmp_path / "out_nonpos")
@@ -2403,5 +2514,1024 @@ def test_cli_update_blocks_on_layer1_and_skips_closed_day(
     assert metas[1].error_code == DATA_QUALITY_BLOCKER
     assert metas[2].status == "failed"
     assert metas[2].error_code == CFG_INVALID
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.5 / T1.5.1 (Issue #62) — Slice 1: Layer 1 Quality Gate & CLI Flag
+# ---------------------------------------------------------------------------
+
+
+def test_export_qlib_layer1_gate_blocks_missing_and_allows_warning_or_repassed(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Default require_qa_passed=True checks ALL open sessions (including missing-bars days)."""
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store, seed_qa=False)
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+    )
+
+    # 1. Missing Layer 1 QA logs for all open dates -> DATA_QUALITY_BLOCKER, no files written
+    out_missing = tmp_path / "out_missing"
+    with pytest.raises(QuantError) as exc_missing:
+        export_qlib(
+            store,
+            out_missing,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[3],
+            universe_policy=policy,
+        )
+    assert exc_missing.value.code == DATA_QUALITY_BLOCKER
+    assert exc_missing.value.details["missing_count"] == 4
+    assert not out_missing.exists()
+
+    # 2. Seed pass for idx 0..2 + warning for idx 3, plus an EXTRA open session (idx 10)
+    #    that has NO daily bars at all -> must catch the missing-bars open session!
+    extra_open_day = date(2026, 7, 20)
+    store.write_canonical(
+        "trade_cal",
+        pd.DataFrame([{"exchange": "XSHG", "trade_date": extra_open_day, "is_open": True}]),
+    )
+    _seed_layer1_qa(store, _CAL_DATES[:3], status="pass")
+    _seed_layer1_qa(store, [_CAL_DATES[3]], status="warning")
+    _seed_layer1_qa(store, _CAL_DATES[4:], status="pass")
+
+    with pytest.raises(QuantError) as exc_gap:
+        export_qlib(
+            store,
+            tmp_path / "out_gap",
+            start=_CAL_DATES[0],
+            end=extra_open_day,
+            universe_policy=policy,
+        )
+    assert exc_gap.value.code == DATA_QUALITY_BLOCKER
+    assert extra_open_day.isoformat() in exc_gap.value.details["sample_missing_dates"]
+
+    # 3. Export strictly over _CAL_DATES[0..3] (pass + warning) succeeds!
+    out_ok = tmp_path / "out_ok"
+    res = export_qlib(
+        store,
+        out_ok,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[3],
+        universe_policy=policy,
+    )
+    assert res.manifest.calendar_days == 4
+
+    # 4. require_qa_passed=False allows missing Layer 1 QA on extra_open_day with a warning
+    with caplog.at_level(logging.WARNING, logger="qw.data.qlib_export"):
+        res_unverified = export_qlib(
+            store,
+            tmp_path / "out_unverified",
+            start=_CAL_DATES[0],
+            end=extra_open_day,
+            universe_policy=policy,
+            require_qa_passed=False,
+        )
+    assert res_unverified.manifest.calendar_days == 11
+    assert any("unverified" in rec.message.lower() for rec in caplog.records)
+
+    # 5. Earlier 'blocked' superseded by newer 'pass' (latest_only=True) succeeds
+    store_repass = DataStore(tmp_path / "store_repass")
+    _seed_qlib_export_store(store_repass, seed_qa=False)
+    _seed_layer1_qa(
+        store_repass,
+        _CAL_DATES[:2],
+        status="blocked",
+        checked_at=datetime(2026, 7, 10, 16, 0, tzinfo=SHANGHAI_TZ),
+    )
+    _seed_layer1_qa(
+        store_repass,
+        _CAL_DATES[:2],
+        status="pass",
+        checked_at=datetime(2026, 7, 10, 17, 0, tzinfo=SHANGHAI_TZ),
+    )
+    res_repass = export_qlib(
+        store_repass,
+        tmp_path / "out_repass",
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[1],
+        universe_policy=policy,
+    )
+    assert res_repass.manifest.calendar_days == 2
+
+
+def test_export_qlib_layer1_blocked_date_always_rejected_even_with_allow_unverified(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Explicit 'blocked' status unconditionally raises DATA_QUALITY_BLOCKER and exits 2."""
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    out_dir = tmp_path / "qlib_out"
+
+    store = DataStore(data_dir)
+    _seed_qlib_export_store(store, seed_qa=False)
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+    )
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+
+    # 1. CLI default (no QA records) -> EXIT_BLOCKED
+    rc_default = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(out_dir),
+            "--start",
+            _CAL_DATES[0].isoformat(),
+            "--end",
+            _CAL_DATES[2].isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+        ]
+    )
+    assert rc_default == EXIT_BLOCKED
+    assert DATA_QUALITY_BLOCKER in capsys.readouterr().err
+    assert not out_dir.exists()
+
+    # 2. CLI with --allow-unverified -> EXIT_OK and records params in run_meta.json
+    rc_allow = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(out_dir),
+            "--start",
+            _CAL_DATES[0].isoformat(),
+            "--end",
+            _CAL_DATES[2].isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+            "--allow-unverified",
+        ]
+    )
+    assert rc_allow == EXIT_OK
+    sentinel_manifest = (out_dir / "export_manifest.json").read_bytes()
+
+    # 3. Mark idx 1 as 'blocked' -> BOTH require_qa_passed=False AND CLI --allow-unverified fail
+    #    and leave existing output_dir untouched!
+    _seed_layer1_qa(store, [_CAL_DATES[1]], status="blocked")
+
+    with pytest.raises(QuantError) as exc_blocked:
+        export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[2],
+            universe_policy=policy,
+            require_qa_passed=False,
+        )
+    assert exc_blocked.value.code == DATA_QUALITY_BLOCKER
+    assert _CAL_DATES[1].isoformat() in exc_blocked.value.details["sample_blocked_dates"]
+
+    rc_blocked = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(out_dir),
+            "--start",
+            _CAL_DATES[0].isoformat(),
+            "--end",
+            _CAL_DATES[2].isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+            "--allow-unverified",
+        ]
+    )
+    assert rc_blocked == EXIT_BLOCKED
+    assert DATA_QUALITY_BLOCKER in capsys.readouterr().err
+    assert (out_dir / "export_manifest.json").read_bytes() == sentinel_manifest
+
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 3
+    assert metas[0].status == "blocked"
+    assert metas[0].params["require_qa_passed"] is True
+    assert metas[0].params["allow_unverified"] is False
+    assert metas[1].status == "success"
+    assert metas[1].params["require_qa_passed"] is False
+    assert metas[1].params["allow_unverified"] is True
+    assert metas[2].status == "blocked"
+    assert metas[2].error_code == DATA_QUALITY_BLOCKER
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.5 / T1.5.1 (Issue #62) — Slice 2: Suspension Masking & 15 Daily Fields
+# ---------------------------------------------------------------------------
+
+
+def test_export_qlib_suspension_masking_table_and_zero_volume(tmp_path: Path) -> None:
+    """Suspend-table hits and volume_shares <= 0 rows produce NaN across all 15 bins without
+    triggering DATA_QUALITY_BLOCKER, while resumption ('R') rows export normally."""
+    dates = _CAL_DATES[:4]
+    store = DataStore(tmp_path / "data_store")
+    store.write_canonical(
+        "trade_cal",
+        pd.DataFrame([{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in dates]),
+    )
+    store.write_canonical(
+        "stock_basic",
+        pd.DataFrame(
+            [
+                {
+                    "instrument_id": "XSHG:600000",
+                    "symbol": "600000",
+                    "exchange": "XSHG",
+                    "board": "main",
+                    "list_status": "L",
+                    "list_date": date(2020, 1, 2),
+                    "delist_date": None,
+                },
+                {
+                    "instrument_id": "XSHE:000001",
+                    "symbol": "000001",
+                    "exchange": "XSHE",
+                    "board": "main",
+                    "list_status": "L",
+                    "list_date": date(2020, 1, 2),
+                    "delist_date": None,
+                },
+            ]
+        ),
+    )
+    store.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                # d0: active
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.8,
+                    "close": 10.1,
+                    "pre_close": 10.0,
+                    "volume_shares": 1000,
+                    "turnover_cny": 10100.0,
+                    "source": "tushare",
+                },
+                # d1: suspend_type='S' with bogus raw_open=0 and missing adj_factor -> masked!
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHG:600000",
+                    "open": 0.0,
+                    "high": 0.0,
+                    "low": 0.0,
+                    "close": 0.0,
+                    "pre_close": 10.1,
+                    "volume_shares": 500,
+                    "turnover_cny": 0.0,
+                    "source": "tushare",
+                },
+                # d2: volume_shares == 0 and adj_factor == 0.0 -> masked without blocker!
+                {
+                    "trade_date": dates[2],
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.1,
+                    "high": 10.1,
+                    "low": 10.1,
+                    "close": 10.1,
+                    "pre_close": 10.1,
+                    "volume_shares": 0,
+                    "turnover_cny": 0.0,
+                    "source": "tushare",
+                },
+                # d3: resumption ('R') with positive volume -> exported normally!
+                {
+                    "trade_date": dates[3],
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.2,
+                    "high": 10.5,
+                    "low": 10.1,
+                    "close": 10.4,
+                    "pre_close": 10.1,
+                    "volume_shares": 2000,
+                    "turnover_cny": 20600.0,
+                    "source": "tushare",
+                },
+                # XSHE:000001: suspended for its entire span (all zero-volume, no adj_factor)
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHE:000001",
+                    "open": 8.0,
+                    "high": 8.0,
+                    "low": 8.0,
+                    "close": 8.0,
+                    "pre_close": 8.0,
+                    "volume_shares": 0,
+                    "turnover_cny": 0.0,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHE:000001",
+                    "open": 8.0,
+                    "high": 8.0,
+                    "low": 8.0,
+                    "close": 8.0,
+                    "pre_close": 8.0,
+                    "volume_shares": 0,
+                    "turnover_cny": 0.0,
+                    "source": "tushare",
+                },
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "adj_factor",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": 2.0,
+                    "source": "tushare",
+                },
+                # Deliberately omit d1 and put 0.0 on d2 (both suspended)
+                {
+                    "trade_date": dates[2],
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": 0.0,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[3],
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": 2.0,
+                    "source": "tushare",
+                },
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "suspend",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHG:600000",
+                    "suspend_type": "S",
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[3],
+                    "instrument_id": "XSHG:600000",
+                    "suspend_type": "R",
+                    "source": "tushare",
+                },
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "stk_limit",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": d,
+                    "instrument_id": "XSHG:600000",
+                    "up_limit": 11.0,
+                    "down_limit": 9.0,
+                    "source": "tushare",
+                }
+                for d in dates
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "daily_basic",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": d,
+                    "instrument_id": "XSHG:600000",
+                    "turnover_rate": 0.02,
+                    "circ_mv_cny": 1.0e10,
+                    "total_mv_cny": 1.5e10,
+                    "pe_ttm": 12.0,
+                    "pb": 1.5,
+                    "source": "tushare",
+                }
+                for d in dates
+            ]
+        ),
+        source="tushare",
+    )
+    _seed_layer1_qa(store, dates, status="pass")
+
+    out_dir = tmp_path / "qlib_suspend"
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000.0,
+        require_full_adv_window=False,
+    )
+    export_qlib(store, out_dir, universe_policy=policy)
+
+    assert len(QLIB_FIELDS) == 15
+    sh_dir = out_dir / "features" / "sh600000"
+    for fld in QLIB_FIELDS:
+        s_idx, arr = read_qlib_bin(sh_dir / f"{fld}.day.bin")
+        assert s_idx == 0
+        assert len(arr) == 4
+        assert not math.isnan(float(arr[0])), f"d0 active bar should be finite for {fld}"
+        assert math.isnan(float(arr[1])), f"d1 suspend_type=S must be NaN for {fld}"
+        assert math.isnan(float(arr[2])), f"d2 volume==0 must be NaN for {fld}"
+        assert not math.isnan(float(arr[3])), f"d3 resumption ('R') should be finite for {fld}"
+
+    # All-suspended stock SZ000001 exports cleanly as all-NaN, in all.txt, out of cn_tradable.txt
+    sz_dir = out_dir / "features" / "sz000001"
+    for fld in QLIB_FIELDS:
+        s_idx, arr = read_qlib_bin(sz_dir / f"{fld}.day.bin")
+        assert s_idx == 0
+        assert len(arr) == 2
+        assert np.all(np.isnan(arr)), f"all-suspended stock must be all-NaN for {fld}"
+
+    all_rows = {
+        sym: (s, e)
+        for sym, s, e in read_instruments_txt(out_dir / "instruments" / "all.txt")
+    }
+    assert all_rows["SZ000001"] == (dates[0].isoformat(), dates[1].isoformat())
+    tradable_syms = {
+        sym for sym, _, _ in read_instruments_txt(out_dir / "instruments" / "cn_tradable.txt")
+    }
+    assert "SZ000001" not in tradable_syms
+
+
+def test_export_qlib_change_ex_div_fallback_and_first_valid_bar(tmp_path: Path) -> None:
+    """Verify change across ex-div pre_close, missing pre_close tr_close fallback (skipping
+    suspended bars and looking back strictly < resolved_start), and first valid bar == NaN."""
+    dates = _CAL_DATES[:4]
+    store = DataStore(tmp_path / "data_store")
+    store.write_canonical(
+        "trade_cal",
+        pd.DataFrame([{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in dates]),
+    )
+    adj_pre = 2.0
+    adj_post = 2.0 * (10.0 / 9.5)  # cash div 0.50 on 10.00 close -> ex-div ref 9.50
+    store.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                # Stock A: d0 first valid (no pre_close -> NaN), d1 ex-div (pre_close=9.50)
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHG:600000",
+                    "open": 9.9,
+                    "high": 10.1,
+                    "low": 9.8,
+                    "close": 10.0,
+                    "pre_close": None,
+                    "volume_shares": 1000,
+                    "turnover_cny": 10000.0,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHG:600000",
+                    "open": 9.6,
+                    "high": 10.0,
+                    "low": 9.5,
+                    "close": 9.975,
+                    "pre_close": 9.50,
+                    "volume_shares": 1000,
+                    "turnover_cny": 9975.0,
+                    "source": "tushare",
+                },
+                # Stock B: d0 first valid (no pre_close), d1 suspended, d2 ex-div no pre_close,
+                #          d3 pre_close=0.0 (fallback to d2 tr_close)
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHE:000001",
+                    "open": 9.9,
+                    "high": 10.1,
+                    "low": 9.8,
+                    "close": 10.0,
+                    "pre_close": None,
+                    "volume_shares": 1000,
+                    "turnover_cny": 10000.0,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHE:000001",
+                    "open": 10.0,
+                    "high": 10.0,
+                    "low": 10.0,
+                    "close": 10.0,
+                    "pre_close": 10.0,
+                    "volume_shares": 0,
+                    "turnover_cny": 0.0,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[2],
+                    "instrument_id": "XSHE:000001",
+                    "open": 9.6,
+                    "high": 10.0,
+                    "low": 9.5,
+                    "close": 9.975,
+                    "pre_close": None,
+                    "volume_shares": 1000,
+                    "turnover_cny": 9975.0,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[3],
+                    "instrument_id": "XSHE:000001",
+                    "open": 10.0,
+                    "high": 11.0,
+                    "low": 10.0,
+                    "close": 10.9725,
+                    "pre_close": 0.0,
+                    "volume_shares": 1000,
+                    "turnover_cny": 10972.5,
+                    "source": "tushare",
+                },
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "adj_factor",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": adj_pre,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": adj_post,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHE:000001",
+                    "adj_factor": adj_pre,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[2],
+                    "instrument_id": "XSHE:000001",
+                    "adj_factor": adj_post,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[3],
+                    "instrument_id": "XSHE:000001",
+                    "adj_factor": adj_post,
+                    "source": "tushare",
+                },
+            ]
+        ),
+        source="tushare",
+    )
+    _seed_layer1_qa(store, dates, status="pass")
+
+    out_full = tmp_path / "qlib_full"
+    export_qlib(store, out_full, start=dates[0], end=dates[3])
+
+    _, sh_chg = read_qlib_bin(out_full / "features" / "sh600000" / "change.day.bin")
+    assert math.isnan(float(sh_chg[0]))
+    assert abs(float(sh_chg[1]) - 0.05) < 1e-6
+
+    _, sz_chg = read_qlib_bin(out_full / "features" / "sz000001" / "change.day.bin")
+    assert math.isnan(float(sz_chg[0]))
+    assert math.isnan(float(sz_chg[1]))
+    assert abs(float(sz_chg[2]) - 0.05) < 1e-6
+    assert abs(float(sz_chg[3]) - 0.10) < 1e-6
+
+    # Sub-range export [d2, d3]: d2 has missing pre_close, seamlessly looks back to d0 (< start)
+    out_sub = tmp_path / "qlib_sub"
+    export_qlib(store, out_sub, start=dates[2], end=dates[3])
+    s_sub, sz_chg_sub = read_qlib_bin(out_sub / "features" / "sz000001" / "change.day.bin")
+    assert s_sub == 0
+    assert len(sz_chg_sub) == 2
+    assert abs(float(sz_chg_sub[0]) - 0.05) < 1e-6
+    assert abs(float(sz_chg_sub[1]) - 0.10) < 1e-6
+
+
+def test_export_qlib_stk_limit_and_valuation_fields_and_manifest(tmp_path: Path) -> None:
+    """Verify up_limit/down_limit scaling (limit / factor == raw_limit) and unadjusted
+    total_mv/pe_ttm/pb (NEVER scaled by adj_factor) with NaN on missing dates."""
+    dates = _CAL_DATES[:3]
+    store = DataStore(tmp_path / "data_store")
+    store.write_canonical(
+        "trade_cal",
+        pd.DataFrame([{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in dates]),
+    )
+    adj_val = 2.5
+    store.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": dates[i],
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.0 + i,
+                    "high": 10.5 + i,
+                    "low": 9.5 + i,
+                    "close": 10.2 + i,
+                    "pre_close": 10.0 + i,
+                    "volume_shares": 1_000_000,
+                    "turnover_cny": (10.2 + i) * 1_000_000,
+                    "source": "tushare",
+                }
+                for i in range(3)
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "adj_factor",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": dates[i],
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": adj_val,
+                    "source": "tushare",
+                }
+                for i in range(3)
+            ]
+        ),
+        source="tushare",
+    )
+    # stk_limit present on d0, d1; missing on d2
+    store.write_canonical(
+        "stk_limit",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHG:600000",
+                    "up_limit": 11.0,
+                    "down_limit": 9.0,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHG:600000",
+                    "up_limit": 12.1,
+                    "down_limit": 9.9,
+                    "source": "tushare",
+                },
+            ]
+        ),
+        source="tushare",
+    )
+    # daily_basic present on d0 (negative PE!) & d2; missing on d1
+    store.write_canonical(
+        "daily_basic",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHG:600000",
+                    "turnover_rate": 0.025,
+                    "circ_mv_cny": 2.0e10,
+                    "total_mv_cny": 3.5e10,
+                    "pe_ttm": -12.5,
+                    "pb": 1.85,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[2],
+                    "instrument_id": "XSHG:600000",
+                    "turnover_rate": 0.030,
+                    "circ_mv_cny": 2.1e10,
+                    "total_mv_cny": 3.6e10,
+                    "pe_ttm": 18.2,
+                    "pb": 1.90,
+                    "source": "tushare",
+                },
+            ]
+        ),
+        source="tushare",
+    )
+    _seed_layer1_qa(store, dates, status="pass")
+
+    out_dir = tmp_path / "qlib_fields"
+    export_qlib(store, out_dir)
+
+    sh_dir = out_dir / "features" / "sh600000"
+    _, factor_arr = read_qlib_bin(sh_dir / "factor.day.bin")
+    _, up_arr = read_qlib_bin(sh_dir / "up_limit.day.bin")
+    _, down_arr = read_qlib_bin(sh_dir / "down_limit.day.bin")
+    _, tmv_arr = read_qlib_bin(sh_dir / "total_mv.day.bin")
+    _, pe_arr = read_qlib_bin(sh_dir / "pe_ttm.day.bin")
+    _, pb_arr = read_qlib_bin(sh_dir / "pb.day.bin")
+
+    # up_limit / factor == raw_up_limit and down_limit / factor == raw_down_limit
+    assert abs(float(up_arr[0] / factor_arr[0]) - 11.0) < 1e-5
+    assert abs(float(down_arr[0] / factor_arr[0]) - 9.0) < 1e-5
+    assert abs(float(up_arr[1] / factor_arr[1]) - 12.1) < 1e-5
+    assert abs(float(down_arr[1] / factor_arr[1]) - 9.9) < 1e-5
+    assert math.isnan(float(up_arr[2]))
+    assert math.isnan(float(down_arr[2]))
+
+    # total_mv, pe_ttm, pb strictly unadjusted (never multiplied/divided by adj_factor=2.5)
+    assert abs(float(tmv_arr[0]) - 3.5e10) / 3.5e10 < 1e-5
+    assert abs(float(pe_arr[0]) - (-12.5)) < 1e-5
+    assert abs(float(pb_arr[0]) - 1.85) < 1e-5
+    assert math.isnan(float(tmv_arr[1]))
+    assert math.isnan(float(pe_arr[1]))
+    assert math.isnan(float(pb_arr[1]))
+    assert abs(float(tmv_arr[2]) - 3.6e10) / 3.6e10 < 1e-5
+    assert abs(float(pe_arr[2]) - 18.2) < 1e-5
+    assert abs(float(pb_arr[2]) - 1.90) < 1e-5
+
+    manifest_raw = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest_raw["fields"]) == 15
+    assert set(manifest_raw["fields"]) == {
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "factor",
+        "vwap",
+        "turn",
+        "circ_mv",
+        "change",
+        "up_limit",
+        "down_limit",
+        "total_mv",
+        "pe_ttm",
+        "pb",
+    }
+    for fld_meta in manifest_raw["fields"].values():
+        assert "unit" in fld_meta
+        assert "adjustment" in fld_meta
+        assert "formula" in fld_meta
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.5 / T1.5.1 (Issue #62) — Slice 3: Benchmark Index Export & Pruning
+# ---------------------------------------------------------------------------
+
+
+def test_export_qlib_benchmarks_export_exclusion_and_pruning(tmp_path: Path) -> None:
+    """Export index_daily as 6-field lowercase dirs + instruments/benchmarks.txt, exclude from
+    all.txt & cn_tradable.txt, preserve valid benchmarks on re-export while pruning stale dirs."""
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+
+    idx_rows: list[dict[str, Any]] = []
+    # XSHG:000300 active across idx 0..9 EXCEPT gap at idx 3
+    for idx, td in enumerate(_CAL_DATES):
+        if idx == 3:
+            continue
+        base = 3500.0 + 25.0 * idx
+        idx_rows.append(
+            {
+                "trade_date": td,
+                "index_id": "XSHG:000300",
+                "open": base - 5.0,
+                "high": base + 15.0,
+                "low": base - 15.0,
+                "close": base,
+                "source": "tushare",
+            }
+        )
+    # XSHE:399001 active only on idx 5..9 (non-zero start_idx == 5; pruned on 0..4 re-export)
+    for idx in range(5, 10):
+        base = 10000.0 + 50.0 * (idx - 5)
+        idx_rows.append(
+            {
+                "trade_date": _CAL_DATES[idx],
+                "index_id": "XSHE:399001",
+                "open": base - 10.0,
+                "high": base + 20.0,
+                "low": base - 20.0,
+                "close": base,
+                "source": "tushare",
+            }
+        )
+    store.write_canonical("index_daily", pd.DataFrame(idx_rows), source="tushare")
+
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+        exclude_boards=("bse",),
+    )
+    out_dir = tmp_path / "qlib_bench"
+    res = export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[-1],
+        universe_policy=policy,
+    )
+
+    # 6 stocks * 15 fields + 2 benchmarks * 6 fields = 102 feature files
+    assert res.feature_files_written == 6 * 15 + 2 * 6
+
+    # Benchmark directories exist in lowercase with exact 6 .day.bin files
+    expected_bench_bins = {
+        "open.day.bin",
+        "high.day.bin",
+        "low.day.bin",
+        "close.day.bin",
+        "factor.day.bin",
+        "change.day.bin",
+    }
+    for bdir in ("sh000300", "sz399001"):
+        p = out_dir / "features" / bdir
+        assert p.is_dir()
+        assert {item.name for item in p.iterdir()} == expected_bench_bins
+
+    # Pure NumPy readback on SH000300 (with gap at idx 3)
+    s300, c300 = read_qlib_bin(out_dir / "features" / "sh000300" / "close.day.bin")
+    _, f300 = read_qlib_bin(out_dir / "features" / "sh000300" / "factor.day.bin")
+    _, chg300 = read_qlib_bin(out_dir / "features" / "sh000300" / "change.day.bin")
+    assert s300 == 0
+    assert len(c300) == 10
+    assert abs(float(c300[0]) - 3500.0) < 1e-4
+    assert float(f300[0]) == 1.0
+    assert math.isnan(float(chg300[0]))
+    assert abs(float(chg300[1]) - (3525.0 / 3500.0 - 1.0)) < 1e-6
+    # Gap at idx 3 is NaN across all fields; idx 4 change uses idx 2 (previous valid close!)
+    assert math.isnan(float(c300[3]))
+    assert math.isnan(float(f300[3]))
+    assert math.isnan(float(chg300[3]))
+    assert float(f300[4]) == 1.0
+    assert abs(float(chg300[4]) - (3600.0 / 3550.0 - 1.0)) < 1e-6
+
+    # Pure NumPy readback on SZ399001 (start_idx == 5)
+    s399, c399 = read_qlib_bin(out_dir / "features" / "sz399001" / "close.day.bin")
+    _, f399 = read_qlib_bin(out_dir / "features" / "sz399001" / "factor.day.bin")
+    _, chg399 = read_qlib_bin(out_dir / "features" / "sz399001" / "change.day.bin")
+    assert s399 == 5
+    assert len(c399) == 5
+    assert float(f399[0]) == 1.0
+    assert math.isnan(float(chg399[0]))
+    assert abs(float(chg399[1]) - (10050.0 / 10000.0 - 1.0)) < 1e-6
+
+    # Benchmarks listed in instruments/benchmarks.txt & manifest, EXCLUDED from all & cn_tradable
+    bench_rows = read_instruments_txt(out_dir / "instruments" / "benchmarks.txt")
+    assert bench_rows == [
+        ("SH000300", _CAL_DATES[0].isoformat(), _CAL_DATES[-1].isoformat()),
+        ("SZ399001", _CAL_DATES[5].isoformat(), _CAL_DATES[-1].isoformat()),
+    ]
+    all_syms = {sym for sym, _, _ in read_instruments_txt(out_dir / "instruments" / "all.txt")}
+    tradable_syms = {
+        sym for sym, _, _ in read_instruments_txt(out_dir / "instruments" / "cn_tradable.txt")
+    }
+    assert "SH000300" not in all_syms
+    assert "SZ399001" not in all_syms
+    assert "SH000300" not in tradable_syms
+    assert "SZ399001" not in tradable_syms
+
+    manifest_raw = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_raw["benchmarks"] == ["SH000300", "SZ399001"]
+    assert set(manifest_raw["benchmark_fields"]) == {
+        "open",
+        "high",
+        "low",
+        "close",
+        "factor",
+        "change",
+    }
+
+    # Drop stale benchmark dir + extraneous file inside surviving benchmark dir, then re-export 0..4
+    stale_bench_dir = out_dir / "features" / "sh000905"
+    stale_bench_dir.mkdir(parents=True)
+    (stale_bench_dir / "close.day.bin").write_bytes(b"stale")
+    extra_file = out_dir / "features" / "sh000300" / "volume.day.bin"
+    extra_file.write_bytes(b"extraneous")
+
+    res2 = export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[4],
+        universe_policy=policy,
+    )
+    assert (out_dir / "features" / "sh000300").is_dir()
+    assert not extra_file.exists()
+    assert not (out_dir / "features" / "sz399001").exists()
+    assert not stale_bench_dir.exists()
+    assert not (out_dir / "features" / "sh600519").exists()
+    assert res2.manifest.benchmarks == ["SH000300"]
+    assert read_instruments_txt(out_dir / "instruments" / "benchmarks.txt") == [
+        ("SH000300", _CAL_DATES[0].isoformat(), _CAL_DATES[4].isoformat())
+    ]
+
+    # Re-exporting from a store with NO index_daily clears benchmarks.txt and prunes sh000300
+    store_no_idx = DataStore(tmp_path / "data_store_no_idx")
+    _seed_qlib_export_store(store_no_idx)
+    res3 = export_qlib(
+        store_no_idx,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[4],
+        universe_policy=policy,
+    )
+    assert not (out_dir / "features" / "sh000300").exists()
+    assert read_instruments_txt(out_dir / "instruments" / "benchmarks.txt") == []
+    assert res3.manifest.benchmarks == []
+
+
+def test_export_qlib_benchmark_invalid_ohlc_blocks_without_mutating_output(tmp_path: Path) -> None:
+    """Any non-finite or <= 0 index OHLC raises DATA_QUALITY_BLOCKER before touching output_dir."""
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+    )
+    out_dir = tmp_path / "qlib_out"
+    export_qlib(store, out_dir, start=_CAL_DATES[0], end=_CAL_DATES[1], universe_policy=policy)
+    sentinel_manifest = (out_dir / "export_manifest.json").read_bytes()
+
+    # Case 1: non-positive low == 0.0
+    store.write_canonical(
+        "index_daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": _CAL_DATES[0],
+                    "index_id": "XSHG:000300",
+                    "open": 3500.0,
+                    "high": 3520.0,
+                    "low": 0.0,
+                    "close": 3510.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+    with pytest.raises(QuantError) as exc_nonpos:
+        export_qlib(store, out_dir, start=_CAL_DATES[0], end=_CAL_DATES[1], universe_policy=policy)
+    assert exc_nonpos.value.code == DATA_QUALITY_BLOCKER
+    assert exc_nonpos.value.details["affected_count"] == 1
+    assert (out_dir / "export_manifest.json").read_bytes() == sentinel_manifest
+
+    # Case 2: non-finite close == NaN
+    store.write_canonical(
+        "index_daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": _CAL_DATES[0],
+                    "index_id": "XSHG:000300",
+                    "open": 3500.0,
+                    "high": 3520.0,
+                    "low": 3490.0,
+                    "close": float("nan"),
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+    with pytest.raises(QuantError) as exc_nan:
+        export_qlib(store, out_dir, start=_CAL_DATES[0], end=_CAL_DATES[1], universe_policy=policy)
+    assert exc_nan.value.code == DATA_QUALITY_BLOCKER
+    assert (out_dir / "export_manifest.json").read_bytes() == sentinel_manifest
+
+
+
 
 
