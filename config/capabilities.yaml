@@ -1,0 +1,32 @@
+updated_at: null
+providers:
+  tushare:
+    sdk_version: null
+    datasets:
+      trade_cal: {status: untested}
+      stock_basic: {status: untested}
+      namechange: {status: untested}
+      daily: {status: untested}
+      adj_factor: {status: untested}
+      daily_basic: {status: untested}
+      stk_limit: {status: untested}
+      suspend: {status: untested}
+      dividend: {status: untested}
+      index_daily: {status: untested}
+      industry_map: {status: untested}
+  qmt_export:
+    sdk_version: null
+    datasets:
+      daily: {status: untested}
+      stk_limit: {status: untested}
+      suspend: {status: untested}
+      market_spot: {status: untested}
+  akshare:
+    sdk_version: null
+    datasets:
+      trade_cal: {status: untested}
+      daily: {status: untested}
+      dividend: {status: untested}
+      index_daily: {status: untested}
+      industry_map: {status: untested}
+      market_spot: {status: untested}

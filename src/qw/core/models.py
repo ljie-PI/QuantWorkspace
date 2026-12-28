@@ -1,0 +1,273 @@
+"""Frozen core domain models and instrument/board helpers (p1 §2.0)."""
+
+from __future__ import annotations
+
+import re
+from datetime import date
+from decimal import Decimal
+from typing import Annotated, Any, Literal
+
+from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, model_validator
+
+from qw.core.errors import CFG_INVALID, QuantError
+
+Exchange = Literal["XSHG", "XSHE", "XBSE"]
+Board = Literal["main", "chinext", "star", "bse"]
+AvailabilityBasis = Literal["observed", "estimated"]
+QualityLayer = Literal["layer1", "layer2", "layer3"]
+QualityStatus = Literal["pass", "warning", "blocked"]
+
+_CANONICAL_RE = re.compile(r"^(XSHG|XSHE|XBSE):([0-9]{6})$")
+_SUFFIX_RE = re.compile(r"^([0-9]{6})\.(SH|SZ|BJ|XSHG|XSHE|XBSE)$")
+_PREFIX_RE = re.compile(r"^(SH|SZ|BJ)([0-9]{6})$")
+
+_EXCHANGE_ALIAS_TO_MIC: dict[str, Exchange] = {
+    "SH": "XSHG",
+    "XSHG": "XSHG",
+    "SZ": "XSHE",
+    "XSHE": "XSHE",
+    "BJ": "XBSE",
+    "XBSE": "XBSE",
+}
+
+_MIC_TO_QLIB_PREFIX: dict[str, str] = {
+    "XSHG": "SH",
+    "XSHE": "SZ",
+    "XBSE": "BJ",
+}
+
+_TUSHARE_MARKET_TO_BOARD: dict[str, Board] = {
+    "主板": "main",
+    "中小板": "main",
+    "创业板": "chinext",
+    "科创板": "star",
+    "北交所": "bse",
+}
+
+_BSE_PREFIX2 = ("43", "83", "87", "88", "92")
+_STAR_PREFIX3 = ("688", "689")
+_CHINEXT_PREFIX3 = ("300", "301")
+_SH_MAIN_PREFIX3 = ("600", "601", "603", "605")
+_SZ_MAIN_PREFIX3 = ("000", "001", "002", "003")
+
+
+def normalize_instrument_id(raw: str) -> str:
+    """Normalize vendor/local security codes to canonical ``{EXCHANGE}:{CODE}`` format."""
+    if not isinstance(raw, str):
+        raise ValueError(f"instrument_id must be str, got {type(raw).__name__}")
+    text = raw.strip().upper()
+    if not text:
+        raise ValueError("instrument_id must not be empty")
+
+    match = _CANONICAL_RE.match(text)
+    if match:
+        return f"{match.group(1)}:{match.group(2)}"
+
+    match = _SUFFIX_RE.match(text)
+    if match:
+        code, suffix = match.group(1), match.group(2)
+        return f"{_EXCHANGE_ALIAS_TO_MIC[suffix]}:{code}"
+
+    match = _PREFIX_RE.match(text)
+    if match:
+        prefix, code = match.group(1), match.group(2)
+        return f"{_EXCHANGE_ALIAS_TO_MIC[prefix]}:{code}"
+
+    raise ValueError(f"invalid instrument_id: {raw!r}")
+
+
+InstrumentId = Annotated[str, AfterValidator(normalize_instrument_id)]
+
+
+def to_qlib_symbol(instrument_id: str) -> tuple[str, str]:
+    """Convert an instrument ID to ``(UPPER_INSTRUMENT_NAME, lower_dir_name)`` for Qlib."""
+    canonical = normalize_instrument_id(instrument_id)
+    exchange, code = canonical.split(":")
+    prefix = _MIC_TO_QLIB_PREFIX[exchange]
+    upper = f"{prefix}{code}"
+    return upper, upper.lower()
+
+
+def derive_board(exchange: str, symbol: str, tushare_market: str | None = None) -> Board:
+    """Derive A-share board from ``(exchange, symbol)`` and validate known ``tushare_market``.
+
+    Unlisted ``tushare_market`` labels (e.g. ``"CDR"`` or ``None``/empty) are not treated as
+    conflicts and fall through to prefix derivation. Conflicts with known labels or unrecognized
+    prefixes raise ``QuantError(code="CFG_INVALID")``.
+    """
+    ex = exchange.strip().upper()
+    sym = symbol.strip()
+    if ex not in ("XSHG", "XSHE", "XBSE") or len(sym) != 6 or not sym.isdigit():
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"invalid exchange/symbol for board derivation: {exchange!r}, {symbol!r}",
+            details={"exchange": exchange, "symbol": symbol, "tushare_market": tushare_market},
+        )
+
+    derived: Board | None = None
+    if ex == "XBSE" or sym[:2] in _BSE_PREFIX2:
+        derived = "bse"
+    elif ex == "XSHG" and sym[:3] in _STAR_PREFIX3:
+        derived = "star"
+    elif ex == "XSHE" and sym[:3] in _CHINEXT_PREFIX3:
+        derived = "chinext"
+    elif (ex == "XSHG" and sym[:3] in _SH_MAIN_PREFIX3) or (
+        ex == "XSHE" and sym[:3] in _SZ_MAIN_PREFIX3
+    ):
+        derived = "main"
+
+    if derived is None:
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"unrecognized board prefix for {ex}:{sym}",
+            details={"exchange": ex, "symbol": sym, "tushare_market": tushare_market},
+        )
+
+    market_key = tushare_market.strip() if tushare_market is not None else ""
+    if market_key in _TUSHARE_MARKET_TO_BOARD:
+        expected = _TUSHARE_MARKET_TO_BOARD[market_key]
+        if expected != derived:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    f"tushare_market {market_key!r} ({expected}) conflicts with "
+                    f"derived board {derived!r} for {ex}:{sym}"
+                ),
+                details={
+                    "exchange": ex,
+                    "symbol": sym,
+                    "tushare_market": market_key,
+                    "expected_board": expected,
+                    "derived_board": derived,
+                },
+            )
+
+    return derived
+
+
+class BarRecord(BaseModel):
+    trade_date: date
+    instrument_id: InstrumentId
+    open: float
+    high: float
+    low: float
+    close: float
+    pre_close: float | None = None
+    volume_shares: int
+    turnover_cny: float
+    source: str
+
+
+class DividendEvent(BaseModel):
+    instrument_id: InstrumentId
+    end_date: date | None = None
+    ann_date: date | None = None
+    record_date: date | None = None
+    ex_date: date
+    pay_date: date | None = None
+    div_listdate: date | None = None
+    cash_div_per_share: Decimal
+    bonus_ratio: Decimal
+    source: str
+
+
+class QualityCheckItem(BaseModel):
+    check_id: str
+    layer: QualityLayer
+    severity: Literal["blocker", "warning", "pass"]
+    message: str
+    affected_count: int = 0
+    sample_uri: str | None = None
+
+
+class QualityReport(BaseModel):
+    trade_date: date
+    layer: QualityLayer
+    status: QualityStatus
+    checked_at: AwareDatetime
+    available_at: AwareDatetime
+    availability_basis: AvailabilityBasis
+    checks: list[QualityCheckItem]
+    blocker_count: int
+    warning_count: int
+
+
+class QualityLogRecord(BaseModel):
+    trade_date: date
+    layer: QualityLayer
+    status: QualityStatus
+    blocker_count: int
+    warning_count: int
+    checked_at: AwareDatetime
+    available_at: AwareDatetime
+    availability_basis: AvailabilityBasis
+    report_uri: str | None = None
+
+
+class EndpointCapability(BaseModel):
+    status: Literal["verified", "denied", "unavailable", "untested"] = "untested"
+    rate_limit_per_min: int | None = None
+    verified_at: AwareDatetime | None = None
+    note: str = ""
+
+
+class ProviderCapabilities(BaseModel):
+    provider: str
+    sdk_version: str | None = None
+    datasets: dict[str, EndpointCapability] = Field(default_factory=dict)
+
+
+class CapabilitiesManifest(BaseModel):
+    updated_at: AwareDatetime | None = None
+    providers: dict[str, ProviderCapabilities] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _populate_provider_names(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        raw_providers = data.get("providers")
+        if not isinstance(raw_providers, dict):
+            return data
+        normalized_providers: dict[str, Any] = {}
+        for key, value in raw_providers.items():
+            if isinstance(value, dict) and "provider" not in value:
+                normalized_providers[key] = {"provider": key, **value}
+            else:
+                normalized_providers[key] = value
+        return {**data, "providers": normalized_providers}
+
+
+class RunMeta(BaseModel):
+    run_id: str
+    command: str
+    started_at: AwareDatetime
+    finished_at: AwareDatetime
+    wall_time_ms: int
+    peak_rss_mb: float | None = None
+    status: Literal["success", "failed", "blocked"]
+    params: dict[str, Any] = Field(default_factory=dict)
+    error_code: str | None = None
+    artifacts: list[str] = Field(default_factory=list)
+
+
+__all__ = [
+    "AvailabilityBasis",
+    "BarRecord",
+    "Board",
+    "CapabilitiesManifest",
+    "DividendEvent",
+    "EndpointCapability",
+    "Exchange",
+    "InstrumentId",
+    "ProviderCapabilities",
+    "QualityCheckItem",
+    "QualityLayer",
+    "QualityLogRecord",
+    "QualityReport",
+    "QualityStatus",
+    "RunMeta",
+    "derive_board",
+    "normalize_instrument_id",
+    "to_qlib_symbol",
+]

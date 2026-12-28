@@ -1,0 +1,30 @@
+datasets:
+  trade_cal:     {primary: tushare, fallback: [akshare]}
+  stock_basic:   {primary: tushare, fallback: []}         # 退市股依赖 Tushare L/D/P
+  namechange:    {primary: tushare, fallback: []}         # 历史 ST 区间依赖 Tushare
+  daily:         {primary: tushare, fallback: [qmt_export, akshare], daily_verify: [qmt_export, akshare]}
+  adj_factor:    {primary: tushare, fallback: [], forbid_cross_source_mix: true}
+  daily_basic:   {primary: tushare, fallback: []}
+  stk_limit:     {primary: tushare, fallback: [qmt_export], missing_policy: derive_in_backtest}
+  suspend:       {primary: tushare, fallback: [qmt_export], missing_policy: infer_missing_bar}
+  dividend:      {primary: tushare, fallback: [akshare]}
+  index_daily:   {primary: tushare, fallback: [akshare]}
+  industry_map:  {primary: tushare, fallback: [akshare]}  # 2000 积分若申万历史无权限则自动切 AKShare 并打标
+
+tushare:
+  max_calls_per_min: 180          # 保守限流，遇频控自动指数退避
+  retry_times: 3
+  batch_mode: by_trade_date       # 强制按交易日批量拉取
+
+qmt_export:
+  export_dir_env: QUANT_QMT_EXPORT_DIR
+  volume_unit: lot                # lot(手, ×100) | share(股, ×1)；首次 probe + Layer 1 均价检查自动核验
+  max_snapshot_age_sec: 120       # 盘中实时快照过期阈值
+  require_fin_marker: true        # 必须存在同名 .fin 且 sha256 一致才读取
+
+quality:
+  spot_close_abs_tol_cny: 0.01
+  spot_turnover_rel_tol: 0.001
+  spot_turnover_abs_tol_cny: 1000.0
+  coverage_drop_threshold: 0.05
+  adj_ratio_rel_tol: 0.005
