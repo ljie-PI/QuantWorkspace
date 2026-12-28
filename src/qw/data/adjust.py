@@ -13,6 +13,7 @@ from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import QualityLogRecord, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._pit_helpers import coerce_optional_date, is_null, is_suspend_type, validate_date
 from qw.data.store import DataStore
 
 LabelStatus = Literal["ok", "delisted_early", "stale_suspended", "unavailable"]
@@ -27,8 +28,6 @@ UNAVAILABLE_EXIT_ADJ_MISSING: Final[str] = "exit_adj_factor_missing"
 UNAVAILABLE_DELISTED_BEFORE_ENTRY: Final[str] = "delisted_before_entry"
 UNAVAILABLE_DELISTED_NO_TERMINAL: Final[str] = "delisted_no_terminal_price"
 UNAVAILABLE_LONG_SUSPEND_NO_TERMINAL: Final[str] = "long_suspend_no_terminal_price"
-
-_RESUMPTION_TYPES: Final[frozenset[str]] = frozenset({"R", "RESUME", "RESUMED", "复牌"})
 
 LABEL_COLUMNS: Final[list[str]] = [
     "decision_date",
@@ -63,17 +62,8 @@ ADJUSTED_BAR_COLUMNS: Final[list[str]] = [
 ]
 
 
-def _validate_date(value: date, *, label: str) -> None:
-    if not isinstance(value, date) or isinstance(value, datetime):
-        raise QuantError(
-            code=CFG_INVALID,
-            message=f"{label} must be datetime.date, got {value!r}",
-            details={label: repr(value)},
-        )
-
-
 def _to_valid_positive_float(value: Any) -> float | None:
-    if value is None:
+    if is_null(value):
         return None
     try:
         fval = float(value)
@@ -85,13 +75,29 @@ def _to_valid_positive_float(value: Any) -> float | None:
 
 
 def _to_finite_float(value: Any) -> float | None:
-    if value is None:
+    if is_null(value):
         return None
     try:
         fval = float(value)
     except (TypeError, ValueError):
         return None
     return fval if math.isfinite(fval) else None
+
+
+def _to_optional_int(value: Any) -> int | None:
+    if is_null(value):
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval) or not fval.is_integer():
+        return None
+    return int(fval)
 
 
 def _normalize_instrument_filter(instrument_ids: Sequence[str] | None) -> list[str] | None:
@@ -126,7 +132,7 @@ def _empty_adjusted_bars_df() -> pd.DataFrame:
             "tr_low": pd.Series([], dtype="float64"),
             "tr_close": pd.Series([], dtype="float64"),
             "tr_pre_close": pd.Series([], dtype="float64"),
-            "volume_shares": pd.Series([], dtype="int64"),
+            "volume_shares": pd.Series([], dtype="Int64"),
             "turnover_cny": pd.Series([], dtype="float64"),
             "source": pd.Series([], dtype="object"),
         },
@@ -147,9 +153,9 @@ def compute_pit_adjusted_bars(
     Any modification to ``daily`` or ``adj_factor`` rows with ``trade_date > decision_date``
     cannot affect the returned DataFrame.
     """
-    _validate_date(decision_date, label="decision_date")
+    validate_date(decision_date, label="decision_date")
     if start_date is not None:
-        _validate_date(start_date, label="start_date")
+        validate_date(start_date, label="start_date")
         if start_date > decision_date:
             return _empty_adjusted_bars_df()
 
@@ -190,6 +196,9 @@ def compute_pit_adjusted_bars(
         raw_low = _to_finite_float(rec.get("low"))
         raw_close = _to_finite_float(rec.get("close"))
         raw_pre_close = _to_finite_float(rec.get("pre_close"))
+        vol_shares = _to_optional_int(rec.get("volume_shares"))
+        turnover_val = _to_finite_float(rec.get("turnover_cny"))
+        src_val = "" if is_null(rec.get("source")) else str(rec["source"])
 
         def _mul(raw_val: float | None, factor: float | None) -> float:
             if raw_val is None or factor is None:
@@ -211,52 +220,18 @@ def compute_pit_adjusted_bars(
                 "tr_low": _mul(raw_low, adj),
                 "tr_close": _mul(raw_close, adj),
                 "tr_pre_close": _mul(raw_pre_close, adj),
-                "volume_shares": int(rec["volume_shares"]),
-                "turnover_cny": float(rec["turnover_cny"]),
-                "source": str(rec["source"]),
+                "volume_shares": vol_shares,
+                "turnover_cny": turnover_val if turnover_val is not None else float("nan"),
+                "source": src_val,
             }
         )
 
     df = pd.DataFrame(rows, columns=ADJUSTED_BAR_COLUMNS)
+    df["volume_shares"] = pd.Series([r["volume_shares"] for r in rows], dtype="Int64")
     df = df.sort_values(
         ["trade_date", "instrument_id"], ascending=True, kind="mergesort"
     ).reset_index(drop=True)
     return df
-
-
-def _is_null(value: Any) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, float) and math.isnan(value):
-        return True
-    try:
-        flag = pd.isna(value)
-        if isinstance(flag, bool):
-            return flag
-    except (TypeError, ValueError):
-        pass
-    return False
-
-
-def _coerce_optional_date(value: Any) -> date | None:
-    if _is_null(value):
-        return None
-    if isinstance(value, pd.Timestamp):
-        return value.date()
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
-        return value
-    return date.fromisoformat(str(value).strip()[:10])
-
-
-def _is_suspend_type(suspend_type: Any) -> bool:
-    if _is_null(suspend_type):
-        return True
-    text = str(suspend_type).strip().upper()
-    if not text:
-        return True
-    return text not in _RESUMPTION_TYPES
 
 
 def _empty_labels_df() -> pd.DataFrame:
@@ -293,7 +268,12 @@ def _resolve_target_instruments(
     decision_date: date,
     instrument_ids: Sequence[str] | None,
 ) -> tuple[list[str], dict[str, date | None]]:
-    """Return ``(sorted_instrument_ids, delist_date_by_inst)``."""
+    """Return ``(sorted_instrument_ids, delist_date_by_inst)``.
+
+    When ``stock_basic`` is populated, strictly returns ``in_research`` instruments on
+    ``decision_date`` (even if empty); only falls back to ``daily`` on ``decision_date``
+    when ``stock_basic`` itself is empty.
+    """
     stock_basic = store.read_canonical("stock_basic")
     delist_by_inst: dict[str, date | None] = {}
     in_research_ids: list[str] = []
@@ -301,8 +281,8 @@ def _resolve_target_instruments(
     if not stock_basic.empty:
         for rec in stock_basic.to_dict(orient="records"):
             inst_id = str(rec["instrument_id"])
-            list_d = _coerce_optional_date(rec.get("list_date"))
-            delist_d = _coerce_optional_date(rec.get("delist_date"))
+            list_d = coerce_optional_date(rec.get("list_date"))
+            delist_d = coerce_optional_date(rec.get("delist_date"))
             delist_by_inst[inst_id] = delist_d
             if list_d is not None and list_d <= decision_date and (
                 delist_d is None or delist_d > decision_date
@@ -313,7 +293,7 @@ def _resolve_target_instruments(
     if explicit is not None:
         return explicit, delist_by_inst
 
-    if in_research_ids:
+    if not stock_basic.empty:
         return sorted(set(in_research_ids)), delist_by_inst
 
     daily_dec = store.read_canonical("daily", start_date=decision_date, end_date=decision_date)
@@ -349,6 +329,13 @@ def _make_label_row(
     }
 
 
+def _bar_has_positive_volume(bar: dict[str, Any] | None) -> bool:
+    if bar is None:
+        return False
+    vol = _to_optional_int(bar.get("volume_shares"))
+    return vol is not None and vol > 0
+
+
 def compute_holding_period_labels(
     store: DataStore,
     decision_date: date,
@@ -366,7 +353,7 @@ def compute_holding_period_labels(
       Layer 1 record in ``canonical/quality_log.parquet`` for ``exit_date``.
     - Missing/untradable/blocked rows are NEVER filled with 0.0 and NEVER silently dropped.
     """
-    _validate_date(decision_date, label="decision_date")
+    validate_date(decision_date, label="decision_date")
     if (
         not isinstance(holding_sessions, int)
         or isinstance(holding_sessions, bool)
@@ -407,25 +394,26 @@ def compute_holding_period_labels(
     if not target_ids:
         return _empty_labels_df()
 
+    def _unavailable(inst_id: str, reason: str) -> dict[str, Any]:
+        return _make_label_row(
+            decision_date=decision_date,
+            instrument_id=inst_id,
+            entry_date=entry_date,
+            exit_date=exit_date,
+            terminal_date=None,
+            gross_return=float("nan"),
+            status="unavailable",
+            unavailable_reason=reason,
+            label_available_time=None,
+            availability_basis=None,
+        )
+
     # Verify latest Layer 1 QA record for exit_date
     exit_qa = _latest_layer1_qa(store, exit_date)
     if exit_qa is None or exit_qa.status not in ("pass", "warning"):
-        rows = [
-            _make_label_row(
-                decision_date=decision_date,
-                instrument_id=inst_id,
-                entry_date=entry_date,
-                exit_date=exit_date,
-                terminal_date=None,
-                gross_return=float("nan"),
-                status="unavailable",
-                unavailable_reason=UNAVAILABLE_EXIT_QA,
-                label_available_time=None,
-                availability_basis=None,
-            )
-            for inst_id in target_ids
-        ]
-        return _build_labels_df(rows)
+        return _build_labels_df(
+            [_unavailable(inst_id, UNAVAILABLE_EXIT_QA) for inst_id in target_ids]
+        )
 
     label_avail_time = exit_qa.available_at.astimezone(SHANGHAI_TZ)
     avail_basis = exit_qa.availability_basis
@@ -433,22 +421,9 @@ def compute_holding_period_labels(
     # If entry_date itself has an explicit Layer 1 blocked record, refuse to use it.
     entry_qa = _latest_layer1_qa(store, entry_date)
     if entry_qa is not None and entry_qa.status == "blocked":
-        rows = [
-            _make_label_row(
-                decision_date=decision_date,
-                instrument_id=inst_id,
-                entry_date=entry_date,
-                exit_date=exit_date,
-                terminal_date=None,
-                gross_return=float("nan"),
-                status="unavailable",
-                unavailable_reason=UNAVAILABLE_ENTRY_QA_BLOCKED,
-                label_available_time=None,
-                availability_basis=None,
-            )
-            for inst_id in target_ids
-        ]
-        return _build_labels_df(rows)
+        return _build_labels_df(
+            [_unavailable(inst_id, UNAVAILABLE_ENTRY_QA_BLOCKED) for inst_id in target_ids]
+        )
 
     # Strictly read bars/adj_factor/suspend in [entry_date, exit_date] (never > exit_date!)
     bars_df = compute_pit_adjusted_bars(
@@ -472,7 +447,7 @@ def compute_holding_period_labels(
     suspended_keys: set[tuple[str, date]] = set()
     if not suspend_df.empty:
         for rec in suspend_df.to_dict(orient="records"):
-            if _is_suspend_type(rec.get("suspend_type")):
+            if is_suspend_type(rec.get("suspend_type")):
                 suspended_keys.add((str(rec["instrument_id"]), rec["trade_date"]))
 
     holding_calendar_dates = cal.range(entry_date, exit_date)
@@ -490,17 +465,18 @@ def compute_holding_period_labels(
     def _is_actively_traded(inst_id: str, td: date) -> bool:
         if (inst_id, td) in suspended_keys:
             return False
-        bar = bar_lookup.get((inst_id, td))
-        if bar is None:
-            return False
-        return int(bar["volume_shares"]) > 0
+        return _bar_has_positive_volume(bar_lookup.get((inst_id, td)))
 
     def _find_last_traded_terminal_close(
         inst_id: str,
         cutoff_date: date,
+        *,
+        strict_before_cutoff: bool,
     ) -> tuple[date, float | None] | None:
         for td in reversed(holding_calendar_dates):
-            if td > cutoff_date:
+            if strict_before_cutoff and td >= cutoff_date:
+                continue
+            if not strict_before_cutoff and td > cutoff_date:
                 continue
             if not _is_actively_traded(inst_id, td):
                 continue
@@ -509,169 +485,83 @@ def compute_holding_period_labels(
             return td, tr_close
         return None
 
-    rows = []
+    def _resolve_terminal_label(
+        inst_id: str,
+        *,
+        status: Literal["delisted_early", "stale_suspended"],
+        no_terminal_reason: str,
+        entry_tr_open: float,
+        cutoff_date: date,
+        strict_before_cutoff: bool,
+    ) -> dict[str, Any]:
+        terminal = _find_last_traded_terminal_close(
+            inst_id, cutoff_date, strict_before_cutoff=strict_before_cutoff
+        )
+        if terminal is None:
+            return _unavailable(inst_id, no_terminal_reason)
+        term_date, term_tr_close = terminal
+        if term_tr_close is None:
+            return _unavailable(inst_id, no_terminal_reason)
+        if _is_qa_blocked(term_date):
+            return _unavailable(inst_id, UNAVAILABLE_TERMINAL_QA_BLOCKED)
+        return _make_label_row(
+            decision_date=decision_date,
+            instrument_id=inst_id,
+            entry_date=entry_date,
+            exit_date=exit_date,
+            terminal_date=term_date,
+            gross_return=term_tr_close / entry_tr_open - 1.0,
+            status=status,
+            unavailable_reason=None,
+            label_available_time=label_avail_time,
+            availability_basis=avail_basis,
+        )
+
+    rows: list[dict[str, Any]] = []
     for inst_id in target_ids:
         delist_d = delist_by_inst.get(inst_id)
         if delist_d is not None and delist_d <= entry_date:
-            rows.append(
-                _make_label_row(
-                    decision_date=decision_date,
-                    instrument_id=inst_id,
-                    entry_date=entry_date,
-                    exit_date=exit_date,
-                    terminal_date=None,
-                    gross_return=float("nan"),
-                    status="unavailable",
-                    unavailable_reason=UNAVAILABLE_DELISTED_BEFORE_ENTRY,
-                    label_available_time=None,
-                    availability_basis=None,
-                )
-            )
+            rows.append(_unavailable(inst_id, UNAVAILABLE_DELISTED_BEFORE_ENTRY))
             continue
 
         entry_bar = bar_lookup.get((inst_id, entry_date))
-        entry_suspended = (inst_id, entry_date) in suspended_keys
-        entry_vol = int(entry_bar["volume_shares"]) if entry_bar is not None else 0
         entry_raw_open = (
             _to_valid_positive_float(entry_bar["raw_open"]) if entry_bar is not None else None
         )
-        if entry_suspended or entry_bar is None or entry_vol <= 0 or entry_raw_open is None:
-            rows.append(
-                _make_label_row(
-                    decision_date=decision_date,
-                    instrument_id=inst_id,
-                    entry_date=entry_date,
-                    exit_date=exit_date,
-                    terminal_date=None,
-                    gross_return=float("nan"),
-                    status="unavailable",
-                    unavailable_reason=UNAVAILABLE_ENTRY_NOT_TRADABLE,
-                    label_available_time=None,
-                    availability_basis=None,
-                )
-            )
+        if not _is_actively_traded(inst_id, entry_date) or entry_raw_open is None:
+            rows.append(_unavailable(inst_id, UNAVAILABLE_ENTRY_NOT_TRADABLE))
             continue
 
+        assert entry_bar is not None
         entry_tr_open = _to_valid_positive_float(entry_bar["tr_open"])
         if entry_tr_open is None:
-            rows.append(
-                _make_label_row(
-                    decision_date=decision_date,
-                    instrument_id=inst_id,
-                    entry_date=entry_date,
-                    exit_date=exit_date,
-                    terminal_date=None,
-                    gross_return=float("nan"),
-                    status="unavailable",
-                    unavailable_reason=UNAVAILABLE_ENTRY_ADJ_MISSING,
-                    label_available_time=None,
-                    availability_basis=None,
-                )
-            )
+            rows.append(_unavailable(inst_id, UNAVAILABLE_ENTRY_ADJ_MISSING))
             continue
 
-        # Case A: Early delisting during holding period (delist_date <= exit_date)
+        # Case A: Early delisting during holding period (half-open [list_date, delist_date))
         if delist_d is not None and delist_d <= exit_date:
-            terminal = _find_last_traded_terminal_close(inst_id, min(delist_d, exit_date))
-            if terminal is None:
-                rows.append(
-                    _make_label_row(
-                        decision_date=decision_date,
-                        instrument_id=inst_id,
-                        entry_date=entry_date,
-                        exit_date=exit_date,
-                        terminal_date=None,
-                        gross_return=float("nan"),
-                        status="unavailable",
-                        unavailable_reason=UNAVAILABLE_DELISTED_NO_TERMINAL,
-                        label_available_time=None,
-                        availability_basis=None,
-                    )
-                )
-                continue
-
-            term_date, term_tr_close = terminal
-            if term_tr_close is None:
-                rows.append(
-                    _make_label_row(
-                        decision_date=decision_date,
-                        instrument_id=inst_id,
-                        entry_date=entry_date,
-                        exit_date=exit_date,
-                        terminal_date=None,
-                        gross_return=float("nan"),
-                        status="unavailable",
-                        unavailable_reason=UNAVAILABLE_DELISTED_NO_TERMINAL,
-                        label_available_time=None,
-                        availability_basis=None,
-                    )
-                )
-                continue
-            if _is_qa_blocked(term_date):
-                rows.append(
-                    _make_label_row(
-                        decision_date=decision_date,
-                        instrument_id=inst_id,
-                        entry_date=entry_date,
-                        exit_date=exit_date,
-                        terminal_date=None,
-                        gross_return=float("nan"),
-                        status="unavailable",
-                        unavailable_reason=UNAVAILABLE_TERMINAL_QA_BLOCKED,
-                        label_available_time=None,
-                        availability_basis=None,
-                    )
-                )
-                continue
-
             rows.append(
-                _make_label_row(
-                    decision_date=decision_date,
-                    instrument_id=inst_id,
-                    entry_date=entry_date,
-                    exit_date=exit_date,
-                    terminal_date=term_date,
-                    gross_return=term_tr_close / entry_tr_open - 1.0,
+                _resolve_terminal_label(
+                    inst_id,
                     status="delisted_early",
-                    unavailable_reason=None,
-                    label_available_time=label_avail_time,
-                    availability_basis=avail_basis,
+                    no_terminal_reason=UNAVAILABLE_DELISTED_NO_TERMINAL,
+                    entry_tr_open=entry_tr_open,
+                    cutoff_date=delist_d,
+                    strict_before_cutoff=True,
                 )
             )
             continue
 
         # Case B: Normal exit on exit_date
         exit_bar = bar_lookup.get((inst_id, exit_date))
-        exit_suspended = (inst_id, exit_date) in suspended_keys
-        exit_vol = int(exit_bar["volume_shares"]) if exit_bar is not None else 0
         exit_raw_open = (
             _to_valid_positive_float(exit_bar["raw_open"]) if exit_bar is not None else None
         )
-        exit_tr_open = (
-            _to_valid_positive_float(exit_bar["tr_open"]) if exit_bar is not None else None
-        )
-
-        if (
-            not exit_suspended
-            and exit_bar is not None
-            and exit_vol > 0
-            and exit_raw_open is not None
-        ):
+        if _is_actively_traded(inst_id, exit_date) and exit_raw_open is not None:
+            assert exit_bar is not None
+            exit_tr_open = _to_valid_positive_float(exit_bar["tr_open"])
             if exit_tr_open is None:
-                rows.append(
-                    _make_label_row(
-                        decision_date=decision_date,
-                        instrument_id=inst_id,
-                        entry_date=entry_date,
-                        exit_date=exit_date,
-                        terminal_date=None,
-                        gross_return=float("nan"),
-                        status="unavailable",
-                        unavailable_reason=UNAVAILABLE_EXIT_ADJ_MISSING,
-                        label_available_time=None,
-                        availability_basis=None,
-                    )
-                )
+                rows.append(_unavailable(inst_id, UNAVAILABLE_EXIT_ADJ_MISSING))
                 continue
             rows.append(
                 _make_label_row(
@@ -697,89 +587,20 @@ def compute_holding_period_labels(
             consecutive_non_traded += 1
 
         if consecutive_non_traded >= long_suspend_sessions:
-            terminal = _find_last_traded_terminal_close(inst_id, exit_date)
-            if terminal is None:
-                rows.append(
-                    _make_label_row(
-                        decision_date=decision_date,
-                        instrument_id=inst_id,
-                        entry_date=entry_date,
-                        exit_date=exit_date,
-                        terminal_date=None,
-                        gross_return=float("nan"),
-                        status="unavailable",
-                        unavailable_reason=UNAVAILABLE_LONG_SUSPEND_NO_TERMINAL,
-                        label_available_time=None,
-                        availability_basis=None,
-                    )
-                )
-                continue
-
-            term_date, term_tr_close = terminal
-            if term_tr_close is None:
-                rows.append(
-                    _make_label_row(
-                        decision_date=decision_date,
-                        instrument_id=inst_id,
-                        entry_date=entry_date,
-                        exit_date=exit_date,
-                        terminal_date=None,
-                        gross_return=float("nan"),
-                        status="unavailable",
-                        unavailable_reason=UNAVAILABLE_LONG_SUSPEND_NO_TERMINAL,
-                        label_available_time=None,
-                        availability_basis=None,
-                    )
-                )
-                continue
-            if _is_qa_blocked(term_date):
-                rows.append(
-                    _make_label_row(
-                        decision_date=decision_date,
-                        instrument_id=inst_id,
-                        entry_date=entry_date,
-                        exit_date=exit_date,
-                        terminal_date=None,
-                        gross_return=float("nan"),
-                        status="unavailable",
-                        unavailable_reason=UNAVAILABLE_TERMINAL_QA_BLOCKED,
-                        label_available_time=None,
-                        availability_basis=None,
-                    )
-                )
-                continue
-
             rows.append(
-                _make_label_row(
-                    decision_date=decision_date,
-                    instrument_id=inst_id,
-                    entry_date=entry_date,
-                    exit_date=exit_date,
-                    terminal_date=term_date,
-                    gross_return=term_tr_close / entry_tr_open - 1.0,
+                _resolve_terminal_label(
+                    inst_id,
                     status="stale_suspended",
-                    unavailable_reason=None,
-                    label_available_time=label_avail_time,
-                    availability_basis=avail_basis,
+                    no_terminal_reason=UNAVAILABLE_LONG_SUSPEND_NO_TERMINAL,
+                    entry_tr_open=entry_tr_open,
+                    cutoff_date=exit_date,
+                    strict_before_cutoff=False,
                 )
             )
             continue
 
         # Short suspension or missing exit bar without reliable terminal valuation
-        rows.append(
-            _make_label_row(
-                decision_date=decision_date,
-                instrument_id=inst_id,
-                entry_date=entry_date,
-                exit_date=exit_date,
-                terminal_date=None,
-                gross_return=float("nan"),
-                status="unavailable",
-                unavailable_reason=UNAVAILABLE_EXIT_NOT_TRADABLE,
-                label_available_time=None,
-                availability_basis=None,
-            )
-        )
+        rows.append(_unavailable(inst_id, UNAVAILABLE_EXIT_NOT_TRADABLE))
 
     return _build_labels_df(rows)
 

@@ -23,18 +23,6 @@ from qw.data.universe import (
 )
 
 
-def _make_open_dates(start: date, count: int, holidays: set[date] | None = None) -> list[date]:
-    """Generate ``count`` weekday trading dates starting on/after ``start``, skipping holidays."""
-    skip = holidays or set()
-    dates: list[date] = []
-    cursor = start
-    while len(dates) < count:
-        if cursor.weekday() < 5 and cursor not in skip:
-            dates.append(cursor)
-        cursor = date.fromordinal(cursor.toordinal() + 1)
-    return dates
-
-
 def _seed_trade_cal(
     store: DataStore,
     start: date,
@@ -270,6 +258,87 @@ class TestUniverseSTAndSuspension:
         # 000200 remains excluded (ongoing end_date=None)
         assert bool(u_end.loc["XSHE:000200", "in_tradable"]) is False
 
+    def test_st_ignores_null_start_date_and_latest_start_supersedes_unclosed_st(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path / "data_store")
+        open_dates = _seed_trade_cal(store, date(2024, 1, 2), date(2024, 2, 20))
+        d_early = open_dates[2]
+        d_rename = open_dates[10]
+        d_after = open_dates[15]
+
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": "XSHG:600101",
+                        "symbol": "600101",
+                        "exchange": "XSHG",
+                        "board": "main",
+                        "list_status": "L",
+                        "list_date": open_dates[0],
+                        "delist_date": None,
+                    },
+                    {
+                        "instrument_id": "XSHG:600102",
+                        "symbol": "600102",
+                        "exchange": "XSHG",
+                        "board": "main",
+                        "list_status": "L",
+                        "list_date": open_dates[0],
+                        "delist_date": None,
+                    },
+                ]
+            ),
+        )
+        store.write_canonical("daily", _make_daily_rows(open_dates, "XSHG:600101"))
+        store.write_canonical("daily", _make_daily_rows(open_dates, "XSHG:600102"))
+
+        # 600101: malformed row with start_date=None & is_st=True must NOT leak ST retroactively.
+        # 600102: unclosed earlier ST row (end_date=None) followed by later non-ST rename
+        #         (start_date=d_rename, end_date=None) -> unstamped on/after d_rename!
+        store.write_canonical(
+            "namechange",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": "XSHG:600101",
+                        "name": "*ST异常",
+                        "start_date": None,
+                        "end_date": None,
+                        "is_st": True,
+                    },
+                    {
+                        "instrument_id": "XSHG:600102",
+                        "name": "*ST旧名",
+                        "start_date": open_dates[0],
+                        "end_date": None,
+                        "is_st": True,
+                    },
+                    {
+                        "instrument_id": "XSHG:600102",
+                        "name": "摘帽新名",
+                        "start_date": d_rename,
+                        "end_date": None,
+                        "is_st": False,
+                    },
+                ]
+            ),
+        )
+
+        policy = UniversePolicy(min_listed_sessions=1, min_adv_cny=0.0)
+
+        u_early = build_universe(store, d_early, policy=policy).set_index("instrument_id")
+        assert bool(u_early.loc["XSHG:600101", "in_tradable"]) is True
+        assert bool(u_early.loc["XSHG:600102", "in_tradable"]) is False
+        assert EXCLUDE_ST in u_early.loc["XSHG:600102", "exclude_reasons"]
+
+        u_after = build_universe(store, d_after, policy=policy).set_index("instrument_id")
+        assert bool(u_after.loc["XSHG:600101", "in_tradable"]) is True
+        assert bool(u_after.loc["XSHG:600102", "in_tradable"]) is True
+        assert u_after.loc["XSHG:600102", "exclude_reasons"] == ()
+
     def test_dual_suspension_checks_suspend_table_missing_bar_zero_vol_and_resumption(
         self, tmp_path: Path
     ) -> None:
@@ -393,6 +462,55 @@ class TestUniverseNewListingCalendar:
         assert bool(u5.loc["XSHG:600500", "in_tradable"]) is True
         assert u5.loc["XSHG:600500", "exclude_reasons"] == ()
 
+    def test_veteran_stock_listed_before_calendar_start_boundary(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path / "data_store")
+        # Calendar only covers 10 open trading days starting 2024-01-02
+        open_dates = _seed_trade_cal(store, date(2024, 1, 2), date(2024, 1, 15))
+        assert len(open_dates) == 10
+        target = open_dates[-1]
+
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": "XSHG:600000",
+                        "symbol": "600000",
+                        "exchange": "XSHG",
+                        "board": "main",
+                        "list_status": "L",
+                        "list_date": date(1999, 11, 10),  # Strictly before cal_first_date
+                        "delist_date": None,
+                    }
+                ]
+            ),
+        )
+        store.write_canonical("daily", _make_daily_rows(open_dates, "XSHG:600000"))
+
+        # (i) observed_sessions (10) >= min_listed_sessions (10): provably not new_listing,
+        #     and listed_sessions is None (unknown exact count, never misleadingly truncated).
+        u_ok = build_universe(
+            store, target, policy=UniversePolicy(min_listed_sessions=10, min_adv_cny=0.0)
+        ).set_index("instrument_id")
+        assert bool(u_ok.loc["XSHG:600000", "in_tradable"]) is True
+        assert u_ok.loc["XSHG:600000", "exclude_reasons"] == ()
+        assert u_ok.loc["XSHG:600000", "listed_sessions"] is None
+
+        # (ii) observed_sessions (10) < min_listed_sessions (60): must fail fast with CFG_INVALID
+        #      rather than silently wiping out veteran stocks!
+        with pytest.raises(QuantError) as exc_info:
+            build_universe(
+                store, target, policy=UniversePolicy(min_listed_sessions=60, min_adv_cny=0.0)
+            )
+        assert exc_info.value.code == CFG_INVALID
+
+        # (iii) min_listed_sessions == 0 disables IPO check even on a short calendar.
+        u_zero = build_universe(
+            store, target, policy=UniversePolicy(min_listed_sessions=0, min_adv_cny=0.0)
+        ).set_index("instrument_id")
+        assert bool(u_zero.loc["XSHG:600000", "in_tradable"]) is True
+        assert u_zero.loc["XSHG:600000", "listed_sessions"] is None
+
 
 class TestUniverseAdvBoardIndustryAndPitInvariance:
     """Seam: ADV_20 window, board filter, PIT industry, multi-reason, and PIT invariance."""
@@ -483,6 +601,80 @@ class TestUniverseAdvBoardIndustryAndPitInvariance:
         assert bool(u.loc["XSHG:600003", "in_tradable"]) is False
         assert EXCLUDE_INSUFFICIENT_ADV in u.loc["XSHG:600003", "exclude_reasons"]
         assert pd.isna(u.loc["XSHG:600003", "adv_20_cny"])
+
+    def test_adv_partial_window_when_require_full_adv_window_false_and_zero_traded(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path / "data_store")
+        open_dates = _seed_trade_cal(store, date(2024, 1, 2), date(2024, 1, 25))
+        target = open_dates[9]
+
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": f"XSHG:60001{i}",
+                        "symbol": f"60001{i}",
+                        "exchange": "XSHG",
+                        "board": "main",
+                        "list_status": "L",
+                        "list_date": open_dates[0],
+                        "delist_date": None,
+                    }
+                    for i in (1, 2, 3)
+                ]
+            ),
+        )
+        # 600011: 5 traded sessions (< adv_window=20) with turnover=30M >= 20M -> passes partial ADV
+        store.write_canonical(
+            "daily",
+            _make_daily_rows(
+                open_dates[5:10],
+                "XSHG:600011",
+                close=10.0,
+                volume_shares=3_000_000,
+                turnover_cny=30_000_000.0,
+            ),
+        )
+        # 600012: 5 traded sessions (< adv_window=20) with turnover=10M < 20M -> low_adv
+        store.write_canonical(
+            "daily",
+            _make_daily_rows(
+                open_dates[5:10],
+                "XSHG:600012",
+                close=10.0,
+                volume_shares=1_000_000,
+                turnover_cny=10_000_000.0,
+            ),
+        )
+        # 600013: 0 traded sessions (all zero-volume) -> insufficient_adv_history + suspended
+        store.write_canonical(
+            "daily",
+            _make_daily_rows(
+                open_dates[:10], "XSHG:600013", close=10.0, volume_shares=0, turnover_cny=0.0
+            ),
+        )
+
+        policy = UniversePolicy(
+            min_listed_sessions=1,
+            adv_window=20,
+            min_adv_cny=20_000_000.0,
+            require_full_adv_window=False,
+        )
+        u = build_universe(store, target, policy=policy).set_index("instrument_id")
+
+        assert bool(u.loc["XSHG:600011", "in_tradable"]) is True
+        assert u.loc["XSHG:600011", "adv_20_cny"] == pytest.approx(30_000_000.0, rel=1e-12)
+
+        assert bool(u.loc["XSHG:600012", "in_tradable"]) is False
+        assert EXCLUDE_LOW_ADV in u.loc["XSHG:600012", "exclude_reasons"]
+        assert u.loc["XSHG:600012", "adv_20_cny"] == pytest.approx(10_000_000.0, rel=1e-12)
+
+        assert bool(u.loc["XSHG:600013", "in_tradable"]) is False
+        assert EXCLUDE_INSUFFICIENT_ADV in u.loc["XSHG:600013", "exclude_reasons"]
+        assert EXCLUDE_SUSPENDED in u.loc["XSHG:600013", "exclude_reasons"]
+        assert pd.isna(u.loc["XSHG:600013", "adv_20_cny"])
 
     def test_board_filter_and_multi_reason_collection_no_short_circuit(
         self, tmp_path: Path
@@ -640,6 +832,59 @@ class TestUniverseAdvBoardIndustryAndPitInvariance:
         u_feb = build_universe(store, date(2024, 2, 1), policy=policy).set_index("instrument_id")
         assert u_feb.loc["XSHG:600001", "industry_l1"] == "非银金融"
         assert u_feb.loc["XSHG:600001", "industry_pit_quality"] == "pit_exact"
+
+    def test_pit_exact_industry_always_beats_current_snapshot_with_later_effective_from(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path / "data_store")
+        open_dates = _seed_trade_cal(store, date(2024, 1, 2), date(2024, 2, 15))
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": "XSHG:600001",
+                        "symbol": "600001",
+                        "exchange": "XSHG",
+                        "board": "main",
+                        "list_status": "L",
+                        "list_date": date(2024, 1, 2),
+                        "delist_date": None,
+                    }
+                ]
+            ),
+        )
+        store.write_canonical("daily", _make_daily_rows(open_dates, "XSHG:600001"))
+
+        # Snapshot approx row has a LATER non-null effective_from <= T, but pit_exact must win!
+        store.write_canonical(
+            "industry_map",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": "XSHG:600001",
+                        "industry_l1": "银行",
+                        "effective_from": date(2024, 1, 1),
+                        "effective_to": None,
+                        "pit_quality": "pit_exact",
+                        "source": "tushare",
+                    },
+                    {
+                        "instrument_id": "XSHG:600001",
+                        "industry_l1": "计算机",
+                        "effective_from": date(2024, 1, 15),
+                        "effective_to": None,
+                        "pit_quality": "current_snapshot_approx",
+                        "source": "akshare",
+                    },
+                ]
+            ),
+        )
+
+        policy = UniversePolicy(min_listed_sessions=1, min_adv_cny=0.0)
+        u = build_universe(store, date(2024, 2, 1), policy=policy).set_index("instrument_id")
+        assert u.loc["XSHG:600001", "industry_l1"] == "银行"
+        assert u.loc["XSHG:600001", "industry_pit_quality"] == "pit_exact"
 
     def test_future_data_perturbation_zero_lookahead(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path / "data_store")

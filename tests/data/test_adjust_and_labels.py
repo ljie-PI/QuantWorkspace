@@ -14,7 +14,9 @@ from qw.core.run_log import SHANGHAI_TZ
 from qw.data.adjust import (
     UNAVAILABLE_DELISTED_BEFORE_ENTRY,
     UNAVAILABLE_DELISTED_NO_TERMINAL,
+    UNAVAILABLE_ENTRY_ADJ_MISSING,
     UNAVAILABLE_ENTRY_NOT_TRADABLE,
+    UNAVAILABLE_EXIT_ADJ_MISSING,
     UNAVAILABLE_EXIT_NOT_TRADABLE,
     UNAVAILABLE_EXIT_QA,
     UNAVAILABLE_TERMINAL_QA_BLOCKED,
@@ -300,6 +302,108 @@ class TestPitAdjustedBars:
 
         perturbed = compute_pit_adjusted_bars(store, decision_date=d1)
         pd.testing.assert_frame_equal(baseline, perturbed)
+
+    def test_missing_null_nonpositive_adj_factor_and_null_volume_turnover_safe(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path / "data_store")
+        open_dates = _seed_trade_cal(store, date(2024, 5, 6), date(2024, 5, 17))
+        d0, d1, d2, d3 = open_dates[:4]
+        inst = "XSHG:600001"
+
+        # d0: missing adj_factor; d1: null adj_factor; d2: <= 0 adj_factor;
+        # d3: valid adj_factor but null volume_shares & NaN turnover_cny (C-5 guard).
+        store.write_canonical(
+            "daily",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": d0,
+                        "instrument_id": inst,
+                        "open": 10.0,
+                        "high": 10.2,
+                        "low": 9.8,
+                        "close": 10.1,
+                        "pre_close": 10.0,
+                        "volume_shares": 1_000_000,
+                        "turnover_cny": 10_100_000.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d1,
+                        "instrument_id": inst,
+                        "open": 10.1,
+                        "high": 10.3,
+                        "low": 9.9,
+                        "close": 10.2,
+                        "pre_close": 10.1,
+                        "volume_shares": 1_000_000,
+                        "turnover_cny": 10_200_000.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d2,
+                        "instrument_id": inst,
+                        "open": 10.2,
+                        "high": 10.4,
+                        "low": 10.0,
+                        "close": 10.3,
+                        "pre_close": 10.2,
+                        "volume_shares": 1_000_000,
+                        "turnover_cny": 10_300_000.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d3,
+                        "instrument_id": inst,
+                        "open": 10.3,
+                        "high": 10.5,
+                        "low": 10.1,
+                        "close": 10.4,
+                        "pre_close": 10.3,
+                        "volume_shares": None,
+                        "turnover_cny": float("nan"),
+                        "source": "tushare",
+                    },
+                ]
+            ),
+        )
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": d1,
+                        "instrument_id": inst,
+                        "adj_factor": None,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d2,
+                        "instrument_id": inst,
+                        "adj_factor": -1.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d3,
+                        "instrument_id": inst,
+                        "adj_factor": 2.0,
+                        "source": "tushare",
+                    },
+                ]
+            ),
+        )
+
+        bars = compute_pit_adjusted_bars(store, decision_date=d3).set_index("trade_date")
+        assert list(bars.index) == [d0, d1, d2, d3]
+        for bad_d in (d0, d1, d2):
+            assert pd.isna(bars.loc[bad_d, "adj_factor"])
+            assert pd.isna(bars.loc[bad_d, "tr_open"])
+            assert pd.isna(bars.loc[bad_d, "tr_close"])
+
+        assert bars.loc[d3, "tr_close"] == pytest.approx(20.8, rel=1e-12)
+        assert pd.isna(bars.loc[d3, "volume_shares"])
+        assert pd.isna(bars.loc[d3, "turnover_cny"])
 
 
 class TestHoldingPeriodLabelsAndQualityLog:
@@ -1132,3 +1236,313 @@ class TestTerminalValuePolicyDelistingAndSuspension:
 
         perturbed = compute_holding_period_labels(store, decision_date=d0, holding_sessions=1)
         pd.testing.assert_frame_equal(baseline, perturbed)
+
+    def test_empty_in_research_with_populated_stock_basic_does_not_leak_stray_daily(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path / "data_store")
+        open_dates = _seed_trade_cal(store, date(2024, 5, 6), date(2024, 5, 20))
+        d0, d1, d2 = open_dates[:3]
+
+        # stock_basic is populated, but NO stock is in_research on d0 (all future IPOs / delisted).
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": "XSHG:600999",
+                        "symbol": "600999",
+                        "exchange": "XSHG",
+                        "board": "main",
+                        "list_status": "L",
+                        "list_date": d2,  # Future IPO relative to d0
+                        "delist_date": None,
+                    },
+                    {
+                        "instrument_id": "XSHE:000999",
+                        "symbol": "000999",
+                        "exchange": "XSHE",
+                        "board": "main",
+                        "list_status": "D",
+                        "list_date": date(2020, 1, 2),
+                        "delist_date": d0,  # Already delisted on d0
+                    },
+                ]
+            ),
+        )
+        # Stray daily bar on d0/d1/d2 for already-delisted stock
+        store.write_canonical(
+            "daily",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": td,
+                        "instrument_id": "XSHE:000999",
+                        "open": 1.0,
+                        "high": 1.1,
+                        "low": 0.9,
+                        "close": 1.0,
+                        "pre_close": 1.0,
+                        "volume_shares": 100_000,
+                        "turnover_cny": 100_000.0,
+                        "source": "tushare",
+                    }
+                    for td in (d0, d1, d2)
+                ]
+            ),
+        )
+        _append_layer1_log(
+            store,
+            d2,
+            status="pass",
+            checked_at=datetime(2024, 6, 1, 10, 0, 0, tzinfo=SHANGHAI_TZ),
+            available_at=datetime(d2.year, d2.month, d2.day, 16, 30, 0, tzinfo=SHANGHAI_TZ),
+            basis="estimated",
+        )
+
+        lbl = compute_holding_period_labels(store, decision_date=d0, holding_sessions=1)
+        assert lbl.empty
+
+    def test_entry_exit_adj_missing_exit_out_of_calendar_and_suspend_table_s_vs_r(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path / "data_store")
+        open_dates = _seed_trade_cal(store, date(2024, 5, 6), date(2024, 5, 10))
+        d0, d1, d2 = open_dates[0], open_dates[1], open_dates[2]
+
+        # exit_date beyond calendar bounds -> QuantError(code=CFG_INVALID)
+        with pytest.raises(QuantError) as exc_oob:
+            compute_holding_period_labels(store, decision_date=d0, holding_sessions=20)
+        assert exc_oob.value.code == CFG_INVALID
+
+        # 4 stocks:
+        # 600001: missing entry adj_factor -> entry_adj_factor_missing
+        # 600002: missing exit adj_factor -> exit_adj_factor_missing
+        # 600003: suspend_type='S' on entry_date despite daily bar -> entry_not_tradable
+        # 600004: suspend_type='R' (resumption) on entry_date & exit_date -> status='ok'
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": f"XSHG:60000{i}",
+                        "symbol": f"60000{i}",
+                        "exchange": "XSHG",
+                        "board": "main",
+                        "list_status": "L",
+                        "list_date": d0,
+                        "delist_date": None,
+                    }
+                    for i in (1, 2, 3, 4)
+                ]
+            ),
+        )
+        store.write_canonical(
+            "daily",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": td,
+                        "instrument_id": f"XSHG:60000{i}",
+                        "open": 10.0 if td == d1 else 11.0,
+                        "high": 11.5,
+                        "low": 9.5,
+                        "close": 10.5,
+                        "pre_close": 10.0,
+                        "volume_shares": 1_000_000,
+                        "turnover_cny": 10_500_000.0,
+                        "source": "tushare",
+                    }
+                    for i in (1, 2, 3, 4)
+                    for td in (d1, d2)
+                ]
+            ),
+        )
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": d2,
+                        "instrument_id": "XSHG:600001",
+                        "adj_factor": 1.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d1,
+                        "instrument_id": "XSHG:600002",
+                        "adj_factor": 1.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d1,
+                        "instrument_id": "XSHG:600003",
+                        "adj_factor": 1.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d2,
+                        "instrument_id": "XSHG:600003",
+                        "adj_factor": 1.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d1,
+                        "instrument_id": "XSHG:600004",
+                        "adj_factor": 1.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d2,
+                        "instrument_id": "XSHG:600004",
+                        "adj_factor": 1.0,
+                        "source": "tushare",
+                    },
+                ]
+            ),
+        )
+        store.write_canonical(
+            "suspend",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": d1,
+                        "instrument_id": "XSHG:600003",
+                        "suspend_type": "S",
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d1,
+                        "instrument_id": "XSHG:600004",
+                        "suspend_type": "R",
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d2,
+                        "instrument_id": "XSHG:600004",
+                        "suspend_type": "R",
+                        "source": "tushare",
+                    },
+                ]
+            ),
+        )
+        _append_layer1_log(
+            store,
+            d2,
+            status="pass",
+            checked_at=datetime(2024, 6, 1, 10, 0, 0, tzinfo=SHANGHAI_TZ),
+            available_at=datetime(d2.year, d2.month, d2.day, 16, 30, 0, tzinfo=SHANGHAI_TZ),
+            basis="estimated",
+        )
+
+        lbl = compute_holding_period_labels(
+            store, decision_date=d0, holding_sessions=1
+        ).set_index("instrument_id")
+
+        assert lbl.loc["XSHG:600001", "status"] == "unavailable"
+        assert lbl.loc["XSHG:600001", "unavailable_reason"] == UNAVAILABLE_ENTRY_ADJ_MISSING
+
+        assert lbl.loc["XSHG:600002", "status"] == "unavailable"
+        assert lbl.loc["XSHG:600002", "unavailable_reason"] == UNAVAILABLE_EXIT_ADJ_MISSING
+
+        assert lbl.loc["XSHG:600003", "status"] == "unavailable"
+        assert lbl.loc["XSHG:600003", "unavailable_reason"] == UNAVAILABLE_ENTRY_NOT_TRADABLE
+
+        assert lbl.loc["XSHG:600004", "status"] == "ok"
+        assert lbl.loc["XSHG:600004", "gross_return"] == pytest.approx(0.10, rel=1e-12)
+
+    def test_early_delisting_strictly_half_open_ignores_bar_on_delist_date(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path / "data_store")
+        open_dates = _seed_trade_cal(store, date(2024, 5, 6), date(2024, 5, 20))
+        d0, d1, d2, d3, d4 = open_dates[:5]
+        inst = "XSHE:000001"
+
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                [
+                    {
+                        "instrument_id": inst,
+                        "symbol": "000001",
+                        "exchange": "XSHE",
+                        "board": "main",
+                        "list_status": "D",
+                        "list_date": d0,
+                        "delist_date": d3,
+                    }
+                ]
+            ),
+        )
+        # Spurious bar sits ON delist_date=d3 (close=99.0); half-open td < delist_date must use d2!
+        store.write_canonical(
+            "daily",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": d1,
+                        "instrument_id": inst,
+                        "open": 10.0,
+                        "high": 10.2,
+                        "low": 9.8,
+                        "close": 9.9,
+                        "pre_close": 10.0,
+                        "volume_shares": 1_000_000,
+                        "turnover_cny": 9_900_000.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d2,
+                        "instrument_id": inst,
+                        "open": 8.0,
+                        "high": 8.0,
+                        "low": 7.0,
+                        "close": 7.5,
+                        "pre_close": 9.9,
+                        "volume_shares": 800_000,
+                        "turnover_cny": 6_000_000.0,
+                        "source": "tushare",
+                    },
+                    {
+                        "trade_date": d3,
+                        "instrument_id": inst,
+                        "open": 99.0,
+                        "high": 99.0,
+                        "low": 99.0,
+                        "close": 99.0,
+                        "pre_close": 7.5,
+                        "volume_shares": 100,
+                        "turnover_cny": 9_900.0,
+                        "source": "tushare",
+                    },
+                ]
+            ),
+        )
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": td,
+                        "instrument_id": inst,
+                        "adj_factor": 1.0,
+                        "source": "tushare",
+                    }
+                    for td in (d1, d2, d3)
+                ]
+            ),
+        )
+        _append_layer1_log(
+            store,
+            d4,
+            status="pass",
+            checked_at=datetime(2024, 6, 1, 10, 0, 0, tzinfo=SHANGHAI_TZ),
+            available_at=datetime(d4.year, d4.month, d4.day, 16, 30, 0, tzinfo=SHANGHAI_TZ),
+            basis="estimated",
+        )
+
+        lbl = compute_holding_period_labels(store, decision_date=d0, holding_sessions=3)
+        assert lbl.iloc[0]["status"] == "delisted_early"
+        assert lbl.iloc[0]["terminal_date"] == d2
+        assert lbl.iloc[0]["gross_return"] == pytest.approx(-0.25, rel=1e-12)
