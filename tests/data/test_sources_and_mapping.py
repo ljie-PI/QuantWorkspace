@@ -705,6 +705,147 @@ def test_tushare_pagination_normal_partial_and_exact_multiple_within_max_pages()
     assert len(exact_df) == 4
 
 
+def test_tushare_pagination_duplicate_page_with_reordered_columns() -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    class ReorderedColumnsClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def namechange(self, **kwargs: Any) -> pd.DataFrame:
+            self.calls += 1
+            if self.calls > 5:
+                raise AssertionError("infinite pagination loop detected")
+            rows = [
+                {
+                    "ts_code": "600000.SH",
+                    "name": "示例银行",
+                    "start_date": "20200101",
+                    "end_date": "20210101",
+                },
+                {
+                    "ts_code": "000001.SZ",
+                    "name": "平安示例",
+                    "start_date": "20200101",
+                    "end_date": None,
+                },
+            ]
+            cols = (
+                ["ts_code", "name", "start_date", "end_date"]
+                if self.calls == 1
+                else ["end_date", "start_date", "name", "ts_code"]
+            )
+            return pd.DataFrame(rows, columns=cols)
+
+    client = ReorderedColumnsClient()
+    src = TushareSource(client=client, namechange_page_size=2)
+
+    with pytest.raises(errors.QuantError) as exc_info:
+        src.fetch_namechange()
+
+    assert client.calls == 2
+    assert exc_info.value.code == errors.SOURCE_UNSUPPORTED
+    assert exc_info.value.details["reason"] == "pagination_duplicate_page"
+
+
+def test_tushare_pagination_duplicate_page_with_differing_dtypes() -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    class DifferingDtypeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def namechange(self, **kwargs: Any) -> pd.DataFrame:
+            self.calls += 1
+            if self.calls > 5:
+                raise AssertionError("infinite pagination loop detected")
+            if self.calls == 1:
+                return pd.DataFrame(
+                    {
+                        "ts_code": pd.Series(["600000.SH", "000001.SZ"], dtype="object"),
+                        "name": pd.Series(["示例银行", "平安示例"], dtype="object"),
+                        "start_date": pd.Series(["20200101", "20200201"], dtype="object"),
+                        "end_date": pd.Series([None, None], dtype="object"),
+                        "extra_num": pd.Series([1, 2], dtype="int64"),
+                    }
+                )
+            return pd.DataFrame(
+                {
+                    "ts_code": pd.Series(["600000.SH", "000001.SZ"], dtype="string"),
+                    "name": pd.Series(["示例银行", "平安示例"], dtype="string"),
+                    "start_date": pd.Series(["20200101", "20200201"], dtype="string"),
+                    "end_date": pd.Series([float("nan"), float("nan")], dtype="float64"),
+                    "extra_num": pd.Series([1.0, 2.0], dtype="float64"),
+                }
+            )
+
+    client = DifferingDtypeClient()
+    src = TushareSource(client=client, namechange_page_size=2)
+
+    with pytest.raises(errors.QuantError) as exc_info:
+        src.fetch_namechange()
+
+    assert client.calls == 2
+    assert exc_info.value.code == errors.SOURCE_UNSUPPORTED
+    assert exc_info.value.details["reason"] == "pagination_duplicate_page"
+
+
+def test_tushare_pagination_bool_vs_int_pages_are_not_treated_as_duplicate() -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    class BoolVsIntClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def namechange(self, **kwargs: Any) -> pd.DataFrame:
+            self.calls += 1
+            if self.calls == 1:
+                return pd.DataFrame(
+                    {
+                        "ts_code": ["600000.SH", "000001.SZ"],
+                        "name": ["示例银行", "平安示例"],
+                        "start_date": ["20200101", "20200201"],
+                        "end_date": [None, None],
+                        "flag": pd.Series([True, False], dtype="bool"),
+                    }
+                )
+            if self.calls == 2:
+                return pd.DataFrame(
+                    {
+                        "ts_code": ["600000.SH", "000001.SZ"],
+                        "name": ["示例银行", "平安示例"],
+                        "start_date": ["20200101", "20200201"],
+                        "end_date": [None, None],
+                        "flag": pd.Series([1, 0], dtype="int64"),
+                    }
+                )
+            return pd.DataFrame()
+
+    client = BoolVsIntClient()
+    src = TushareSource(client=client, namechange_page_size=2, max_pages=3)
+    df = src.fetch_namechange()
+    assert client.calls == 3
+    assert len(df) == 2
+
+
+@pytest.mark.parametrize("bad_page_size", [0, -1])
+def test_tushare_pagination_invalid_page_size_fails_fast_without_api_calls(
+    bad_page_size: int,
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    client = FakeTushareClient()
+    src = TushareSource(client=client)
+    src.namechange_page_size = bad_page_size
+
+    with pytest.raises(errors.QuantError) as exc_info:
+        src.fetch_namechange()
+
+    assert exc_info.value.code == errors.CFG_INVALID
+    assert "page_size" in exc_info.value.message
+    assert client.calls == []
+
+
 def test_tushare_rate_limit_backoff_error_classification_and_token_redaction(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
