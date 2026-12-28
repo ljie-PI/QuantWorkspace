@@ -51,6 +51,17 @@ def coerce_optional_date(value: Any) -> date | None:
     return date.fromisoformat(str(value).strip()[:10])
 
 
+def to_finite_float(value: Any) -> float | None:
+    """Coerce ``value`` to a finite ``float`` or return ``None``."""
+    if is_null(value):
+        return None
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
 def is_suspend_type(suspend_type: Any) -> bool:
     """Return True if ``suspend_type`` represents a suspension rather than resumption."""
     if is_null(suspend_type):
@@ -66,5 +77,6 @@ __all__ = [
     "coerce_optional_date",
     "is_null",
     "is_suspend_type",
+    "to_finite_float",
     "validate_date",
 ]
