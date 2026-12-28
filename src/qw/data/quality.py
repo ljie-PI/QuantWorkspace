@@ -1,0 +1,2369 @@
+"""Three-layer data quality checks and quality_log persistence (p1 §3.1, ADR-0003)."""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import uuid
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+import duckdb
+import pandas as pd
+
+from qw.core.config import QualityThresholdsConfig, SourcesConfig
+from qw.core.errors import (
+    CFG_INVALID,
+    DATA_QUALITY_BLOCKER,
+    DATA_SPOT_MISMATCH,
+    SOURCE_AUTH_FAILED,
+    SOURCE_RATE_LIMITED,
+    SOURCE_UNSUPPORTED,
+    QuantError,
+)
+from qw.core.models import (
+    AvailabilityBasis,
+    QualityCheckItem,
+    QualityLayer,
+    QualityLogRecord,
+    QualityReport,
+    QualityStatus,
+    normalize_instrument_id,
+)
+from qw.core.run_log import SHANGHAI_TZ
+from qw.data.sources.base import DataSource
+from qw.data.store import DataStore
+
+logger = logging.getLogger(__name__)
+
+_FLOAT_REL_EPS = 1e-12
+_FLOAT_ABS_EPS = 1e-9
+_DEFAULT_DAILY_VERIFY: tuple[str, ...] = ("qmt_export", "akshare")
+_DEFAULT_LAYER3_FALLBACK: tuple[str, ...] = ("qmt_export", "akshare")
+_LAYER1_VIEWS: tuple[str, ...] = ("daily", "adj_factor", "dividend", "trade_cal")
+_FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        SOURCE_UNSUPPORTED,
+        SOURCE_AUTH_FAILED,
+        SOURCE_RATE_LIMITED,
+    }
+)
+
+CheckSeverity = Literal["blocker", "warning", "pass"]
+Layer3CloseStatus = Literal["consistent", "mismatch", "fallback_unavailable"]
+Layer3AdjRatioStatus = Literal[
+    "consistent",
+    "mismatch",
+    "primary_adj_missing",
+    "unsupported_by_fallback",
+    "fallback_missing_symbol",
+    "fallback_unavailable",
+]
+Layer3Conclusion = Literal["verified_consistent", "mismatch_detected", "needs_manual_review"]
+
+
+@dataclass(frozen=True)
+class AdjRatioComparison:
+    """Base-period-invariant comparison of adjacent-day adjustment ratios ``adj[t]/adj[t-1]``."""
+
+    primary_ratio: float | None
+    verify_ratio: float | None
+    rel_diff: float | None
+    is_consistent: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class _PendingLayer1Check:
+    """In-memory Layer 1 check result materialized to CSV after DuckDB connection closes."""
+
+    check_id: str
+    severity: CheckSeverity
+    message: str
+    affected_count: int = 0
+    sample_df: pd.DataFrame | None = None
+    sample_filename: str | None = None
+
+
+@dataclass
+class _Layer3FallbackCache:
+    """Per-run cache for Layer 3 fallback lookups across anomalous symbols."""
+
+    daily_by_date: dict[tuple[str, date], pd.DataFrame | None] = field(default_factory=dict)
+    adj_by_date: dict[tuple[str, date], pd.DataFrame | None] = field(default_factory=dict)
+    adj_unsupported: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class _FallbackAdjLookup:
+    """Outcome of querying fallback providers for ``(adj[t-1], adj[t])``."""
+
+    source: str | None
+    adj_prev: float | None
+    adj_curr: float | None
+    outcome: Literal["found", "missing_symbol", "unsupported", "unavailable"]
+
+
+def compare_adj_ratios(
+    primary_adj_prev: float,
+    primary_adj_curr: float,
+    verify_adj_prev: float,
+    verify_adj_curr: float,
+    *,
+    rel_tol: float = 0.005,
+) -> AdjRatioComparison:
+    """Compare ``adj[t] / adj[t-1]`` across two providers independent of base-period scaling."""
+    parsed = tuple(
+        _to_finite_float(v)
+        for v in (primary_adj_prev, primary_adj_curr, verify_adj_prev, verify_adj_curr)
+    )
+    if any(v is None or v <= 0.0 for v in parsed):
+        return AdjRatioComparison(
+            primary_ratio=None,
+            verify_ratio=None,
+            rel_diff=None,
+            is_consistent=False,
+            reason="non_positive_or_non_finite_adj_factor",
+        )
+
+    p_prev, p_curr, v_prev, v_curr = (
+        float(primary_adj_prev),
+        float(primary_adj_curr),
+        float(verify_adj_prev),
+        float(verify_adj_curr),
+    )
+    primary_ratio = p_curr / p_prev
+    verify_ratio = v_curr / v_prev
+    rel_diff = abs(primary_ratio - verify_ratio) / verify_ratio
+    is_consistent = rel_diff <= rel_tol + _FLOAT_REL_EPS
+    return AdjRatioComparison(
+        primary_ratio=primary_ratio,
+        verify_ratio=verify_ratio,
+        rel_diff=rel_diff,
+        is_consistent=is_consistent,
+        reason="consistent" if is_consistent else "adj_ratio_mismatch",
+    )
+
+
+def _default_now() -> datetime:
+    return datetime.now(SHANGHAI_TZ)
+
+
+def compute_availability(
+    trade_date: date,
+    checked_at: datetime,
+) -> tuple[datetime, AvailabilityBasis]:
+    """Compute ``(available_at, availability_basis)`` for ``quality_log.parquet`` (p1 §3.1).
+
+    - Same-day live incremental (``checked_at`` local date ``== trade_date``):
+      ``available_at = max(checked_at, trade_date 15:00:00+08:00)``, ``basis = "observed"``.
+    - Historical backfill (``checked_at`` local date ``> trade_date``):
+      ``available_at = trade_date 16:30:00+08:00``, ``basis = "estimated"``.
+    - Future ``trade_date > checked_at`` local date or naive ``checked_at`` raises ``CFG_INVALID``.
+    """
+    if isinstance(trade_date, datetime):
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"trade_date must be datetime.date, not datetime: {trade_date!r}",
+            details={"trade_date": repr(trade_date)},
+        )
+    if checked_at.tzinfo is None or checked_at.utcoffset() is None:
+        raise QuantError(
+            code=CFG_INVALID,
+            message="checked_at must be a timezone-aware datetime",
+            details={"checked_at": repr(checked_at)},
+        )
+
+    checked_sh = checked_at.astimezone(SHANGHAI_TZ)
+    checked_local_date = checked_sh.date()
+
+    if trade_date > checked_local_date:
+        raise QuantError(
+            code=CFG_INVALID,
+            message=(
+                f"trade_date {trade_date.isoformat()} is in the future relative to "
+                f"checked_at date {checked_local_date.isoformat()} (Asia/Shanghai)"
+            ),
+            details={
+                "trade_date": trade_date.isoformat(),
+                "checked_at": checked_sh.isoformat(),
+            },
+        )
+
+    if checked_local_date == trade_date:
+        market_close = datetime(
+            trade_date.year,
+            trade_date.month,
+            trade_date.day,
+            15,
+            0,
+            0,
+            tzinfo=SHANGHAI_TZ,
+        )
+        return max(checked_sh, market_close), "observed"
+
+    estimated_avail = datetime(
+        trade_date.year,
+        trade_date.month,
+        trade_date.day,
+        16,
+        30,
+        0,
+        tzinfo=SHANGHAI_TZ,
+    )
+    return estimated_avail, "estimated"
+
+
+def _atomic_write_text(text: str, target: Path) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".tmp-{target.name}-{uuid.uuid4().hex[:8]}")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _atomic_write_csv(df: pd.DataFrame, target: Path) -> Path:
+    return _atomic_write_text(df.to_csv(index=False), target)
+
+
+def _to_finite_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    return fval if math.isfinite(fval) else None
+
+
+def _safe_normalize_instrument_id(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        na_flag = pd.isna(value)
+        if isinstance(na_flag, bool) and na_flag:
+            return None
+    except (TypeError, ValueError):
+        pass
+    try:
+        return normalize_instrument_id(str(value))
+    except ValueError:
+        return None
+
+
+def _coerce_row_date(value: Any) -> date | None:
+    if value is None:
+        return None
+    try:
+        na_flag = pd.isna(value)
+        if isinstance(na_flag, bool) and na_flag:
+            return None
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, pd.Timestamp):
+        return value.date()
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if len(text) == 8 and text.isdigit():
+            try:
+                return date(int(text[:4]), int(text[4:6]), int(text[6:8]))
+            except ValueError:
+                return None
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _filter_df_by_trade_date(df: pd.DataFrame, target_date: date) -> pd.DataFrame:
+    if "trade_date" not in df.columns or df.empty:
+        return df
+    coerced = [_coerce_row_date(v) for v in df["trade_date"].tolist()]
+    return df.loc[[d == target_date for d in coerced]].copy()
+
+
+def _normalize_df_instrument_ids(
+    df: pd.DataFrame, *, provider_name: str
+) -> tuple[pd.DataFrame, int]:
+    """Normalize ``instrument_id`` column, logging and returning count of dropped bad rows."""
+    working = df.copy()
+    raw_ids = working["instrument_id"].tolist()
+    normalized = [_safe_normalize_instrument_id(v) for v in raw_ids]
+    dropped = sum(1 for v in normalized if v is None)
+    if dropped > 0:
+        logger.warning(
+            "Dropped %d row(s) with unparseable instrument_id from provider %r",
+            dropped,
+            provider_name,
+        )
+    working["instrument_id"] = normalized
+    working = working.dropna(subset=["instrument_id"])
+    return working, dropped
+
+
+def _summarize_checks(checks: list[QualityCheckItem]) -> tuple[QualityStatus, int, int]:
+    blocker_count = sum(1 for item in checks if item.severity == "blocker")
+    warning_count = sum(1 for item in checks if item.severity == "warning")
+    status: QualityStatus
+    if blocker_count > 0:
+        status = "blocked"
+    elif warning_count > 0:
+        status = "warning"
+    else:
+        status = "pass"
+    return status, blocker_count, warning_count
+
+
+class DataQualityChecker:
+    """Three-layer data quality engine backed by DuckDB views and ``quality_log.parquet``."""
+
+    def __init__(
+        self,
+        store: DataStore,
+        *,
+        sources: Mapping[str, DataSource] | None = None,
+        sources_config: SourcesConfig | None = None,
+        artifacts_dir: Path | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.store = store
+        self.sources: dict[str, DataSource] = dict(sources) if sources is not None else {}
+        self.sources_config = sources_config
+        self.thresholds: QualityThresholdsConfig = (
+            sources_config.quality if sources_config is not None else QualityThresholdsConfig()
+        )
+        self.artifacts_dir: Path = (
+            Path(artifacts_dir) if artifacts_dir is not None else (store.root / "quality_reports")
+        )
+        self._now_fn: Callable[[], datetime] = now_fn or _default_now
+
+    def _build_report_and_persist(
+        self,
+        *,
+        trade_date: date,
+        layer: QualityLayer,
+        checks: list[QualityCheckItem],
+        report_uri: str | None,
+        persist_log: bool,
+    ) -> QualityReport:
+        checked_at = self._now_fn()
+        available_at, availability_basis = compute_availability(trade_date, checked_at)
+        checked_sh = checked_at.astimezone(SHANGHAI_TZ)
+        status, blocker_count, warning_count = _summarize_checks(checks)
+
+        report = QualityReport(
+            trade_date=trade_date,
+            layer=layer,
+            status=status,
+            checked_at=checked_sh,
+            available_at=available_at,
+            availability_basis=availability_basis,
+            checks=checks,
+            blocker_count=blocker_count,
+            warning_count=warning_count,
+        )
+        if persist_log:
+            log_record = QualityLogRecord(
+                trade_date=trade_date,
+                layer=layer,
+                status=status,
+                blocker_count=blocker_count,
+                warning_count=warning_count,
+                checked_at=checked_sh,
+                available_at=available_at,
+                availability_basis=availability_basis,
+                report_uri=report_uri,
+            )
+            self.store.append_quality_log(log_record)
+        return report
+
+    def _materialize_layer1_checks(
+        self,
+        pending_checks: Sequence[_PendingLayer1Check],
+        trade_date: date,
+    ) -> tuple[list[QualityCheckItem], str | None]:
+        """Write per-check and consolidated CSVs after DuckDB connection is closed."""
+        items: list[QualityCheckItem] = []
+        written_files: dict[str, Path] = {}
+        consolidated_frames: list[pd.DataFrame] = []
+        consolidated_seen: set[str] = set()
+
+        for pending in pending_checks:
+            sample_uri: str | None = None
+            if (
+                pending.sample_df is not None
+                and not pending.sample_df.empty
+                and pending.sample_filename is not None
+            ):
+                if pending.sample_filename not in written_files:
+                    written_files[pending.sample_filename] = _atomic_write_csv(
+                        pending.sample_df,
+                        self.artifacts_dir / pending.sample_filename,
+                    )
+                sample_uri = str(written_files[pending.sample_filename])
+                if pending.sample_filename not in consolidated_seen:
+                    consolidated_seen.add(pending.sample_filename)
+                    tagged = pending.sample_df.copy()
+                    tagged.insert(0, "check_id", pending.check_id)
+                    consolidated_frames.append(tagged)
+
+            items.append(
+                QualityCheckItem(
+                    check_id=pending.check_id,
+                    layer="layer1",
+                    severity=pending.severity,
+                    message=pending.message,
+                    affected_count=pending.affected_count,
+                    sample_uri=sample_uri,
+                )
+            )
+
+        report_uri: str | None = None
+        if consolidated_frames:
+            combined = pd.concat(consolidated_frames, ignore_index=True)
+            consolidated_path = _atomic_write_csv(
+                combined,
+                self.artifacts_dir / f"layer1_anomalies_{trade_date.strftime('%Y%m%d')}.csv",
+            )
+            report_uri = str(consolidated_path)
+
+        return items, report_uri
+
+    # ------------------------------------------------------------------
+    # Layer 1: Single-source full-market DuckDB hard quality checks
+    # ------------------------------------------------------------------
+
+    def _layer1_check_daily_and_calendar(
+        self, con: duckdb.DuckDBPyConnection, trade_date: date
+    ) -> tuple[list[_PendingLayer1Check], int, bool]:
+        row = con.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT instrument_id) FROM daily WHERE trade_date = ?",
+            [trade_date],
+        ).fetchone()
+        total_rows = int(row[0]) if row is not None else 0
+        distinct_stocks = int(row[1]) if row is not None else 0
+
+        pending: list[_PendingLayer1Check] = []
+        if total_rows == 0:
+            pending.append(
+                _PendingLayer1Check(
+                    check_id="layer1_daily_non_empty",
+                    severity="blocker",
+                    message=f"no canonical daily rows found for {trade_date.isoformat()}",
+                )
+            )
+        else:
+            pending.append(
+                _PendingLayer1Check(
+                    check_id="layer1_daily_non_empty",
+                    severity="pass",
+                    message=(
+                        f"found {total_rows} daily rows ({distinct_stocks} distinct instruments) "
+                        f"for {trade_date.isoformat()}"
+                    ),
+                )
+            )
+
+        cal_total_row = con.execute("SELECT COUNT(*) FROM trade_cal").fetchone()
+        has_trade_cal = bool(cal_total_row is not None and int(cal_total_row[0]) > 0)
+        if has_trade_cal:
+            cal_day_row = con.execute(
+                "SELECT BOOL_OR(is_open) FROM trade_cal WHERE trade_date = ?",
+                [trade_date],
+            ).fetchone()
+            if cal_day_row is not None and cal_day_row[0] is not None and not bool(cal_day_row[0]):
+                date_tag = trade_date.strftime("%Y%m%d")
+                if total_rows > 0:
+                    cal_df = pd.DataFrame(
+                        [
+                            {
+                                "trade_date": trade_date,
+                                "instrument_id": "",
+                                "row_count": total_rows,
+                                "reason": "bars_present_on_closed_non_trading_day",
+                            }
+                        ]
+                    )
+                    pending.append(
+                        _PendingLayer1Check(
+                            check_id="layer1_trade_cal_open",
+                            severity="blocker",
+                            message=(
+                                f"{trade_date.isoformat()} is marked closed (is_open=FALSE) in "
+                                f"trade_cal, but canonical daily contains {total_rows} row(s)"
+                            ),
+                            affected_count=total_rows,
+                            sample_df=cal_df,
+                            sample_filename=f"layer1_trade_cal_open_{date_tag}.csv",
+                        )
+                    )
+                else:
+                    pending.append(
+                        _PendingLayer1Check(
+                            check_id="layer1_trade_cal_open",
+                            severity="warning",
+                            message=(
+                                f"{trade_date.isoformat()} is marked closed (is_open=FALSE) "
+                                "in trade_cal"
+                            ),
+                        )
+                    )
+
+        return pending, distinct_stocks, has_trade_cal
+
+    def _layer1_check_ohlc_order(
+        self, con: duckdb.DuckDBPyConnection, trade_date: date
+    ) -> _PendingLayer1Check:
+        bad_df = con.execute(
+            """
+            SELECT
+                trade_date,
+                instrument_id,
+                open,
+                high,
+                low,
+                close,
+                volume_shares,
+                turnover_cny,
+                source,
+                'ohlc_order_or_non_finite' AS reason
+            FROM daily
+            WHERE trade_date = ?
+              AND (
+                  open IS NULL OR high IS NULL OR low IS NULL OR close IS NULL
+                  OR NOT isfinite(open) OR NOT isfinite(high)
+                  OR NOT isfinite(low) OR NOT isfinite(close)
+                  OR low <= 0
+                  OR high < GREATEST(open, close)
+                  OR low > LEAST(open, close)
+              )
+            ORDER BY instrument_id
+            """,
+            [trade_date],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_ohlc_order",
+                severity="pass",
+                message=(
+                    "all daily bars satisfy "
+                    "high >= max(open,close) >= min(open,close) >= low > 0"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_ohlc_order",
+            severity="blocker",
+            message=(
+                f"{len(bad_df)} row(s) violated OHLC price order or finiteness "
+                f"on {trade_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=f"layer1_ohlc_order_{trade_date.strftime('%Y%m%d')}.csv",
+        )
+
+    def _layer1_check_avg_price_unit(
+        self, con: duckdb.DuckDBPyConnection, trade_date: date
+    ) -> _PendingLayer1Check:
+        bad_df = con.execute(
+            """
+            SELECT
+                trade_date,
+                instrument_id,
+                open,
+                high,
+                low,
+                close,
+                volume_shares,
+                turnover_cny,
+                CASE
+                    WHEN volume_shares IS NOT NULL AND volume_shares > 0
+                    THEN turnover_cny / CAST(volume_shares AS DOUBLE)
+                    ELSE NULL
+                END AS avg_price,
+                source,
+                CASE
+                    WHEN volume_shares IS NULL OR volume_shares < 0 THEN 'negative_or_null_volume'
+                    WHEN turnover_cny IS NULL OR NOT isfinite(turnover_cny) OR turnover_cny < 0
+                        THEN 'negative_or_non_finite_turnover'
+                    WHEN volume_shares = 0 AND turnover_cny > 0
+                        THEN 'zero_volume_with_positive_turnover'
+                    ELSE 'avg_price_outside_low_high_band'
+                END AS reason
+            FROM daily
+            WHERE trade_date = ?
+              AND (
+                  volume_shares IS NULL
+                  OR volume_shares < 0
+                  OR turnover_cny IS NULL
+                  OR NOT isfinite(turnover_cny)
+                  OR turnover_cny < 0
+                  OR (volume_shares = 0 AND turnover_cny > 0)
+                  OR (
+                      volume_shares > 0
+                      AND (
+                          low IS NULL OR high IS NULL
+                          OR NOT isfinite(low) OR NOT isfinite(high)
+                          OR low <= 0 OR high <= 0
+                          OR (turnover_cny / CAST(volume_shares AS DOUBLE)) < low * 0.99
+                          OR (turnover_cny / CAST(volume_shares AS DOUBLE)) > high * 1.01
+                      )
+                  )
+              )
+            ORDER BY instrument_id
+            """,
+            [trade_date],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_avg_price_unit",
+                severity="pass",
+                message=(
+                    "all active bars satisfy turnover_cny / volume_shares in "
+                    "[low * 0.99, high * 1.01]"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_avg_price_unit",
+            severity="blocker",
+            message=(
+                f"{len(bad_df)} row(s) failed anti-unit-confusion average-price check "
+                f"on {trade_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=f"layer1_avg_price_unit_{trade_date.strftime('%Y%m%d')}.csv",
+        )
+
+    def _layer1_check_coverage_drop(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        trade_date: date,
+        *,
+        current_count: int,
+        has_trade_cal: bool,
+    ) -> list[_PendingLayer1Check]:
+        pending: list[_PendingLayer1Check] = []
+        missing_open_dates: list[date] = []
+
+        if has_trade_cal:
+            prior_df = con.execute(
+                """
+                WITH open_prior_cte AS (
+                    SELECT DISTINCT trade_date
+                    FROM trade_cal
+                    WHERE is_open = TRUE AND trade_date < ?
+                    ORDER BY trade_date DESC
+                    LIMIT 5
+                ),
+                daily_counts_cte AS (
+                    SELECT trade_date, COUNT(DISTINCT instrument_id) AS stock_count
+                    FROM daily
+                    WHERE trade_date < ?
+                    GROUP BY trade_date
+                )
+                SELECT
+                    o.trade_date,
+                    COALESCE(d.stock_count, 0) AS stock_count
+                FROM open_prior_cte o
+                LEFT JOIN daily_counts_cte d ON o.trade_date = d.trade_date
+                ORDER BY o.trade_date DESC
+                """,
+                [trade_date, trade_date],
+            ).fetchdf()
+
+            populated_counts: list[int] = []
+            for row in prior_df.to_dict(orient="records"):
+                cnt = int(row["stock_count"])
+                row_d = _coerce_row_date(row["trade_date"])
+                if cnt > 0:
+                    populated_counts.append(cnt)
+                elif row_d is not None:
+                    missing_open_dates.append(row_d)
+
+            # Surface gaps only when at least one prior open session is already populated
+            # (so the very first day of a backfill with a pre-loaded trade_cal does not false-warn).
+            if missing_open_dates and populated_counts:
+                missing_sorted = sorted(missing_open_dates)
+                miss_df = pd.DataFrame(
+                    [
+                        {
+                            "trade_date": d,
+                            "instrument_id": "",
+                            "reason": "missing_prior_open_session_daily",
+                        }
+                        for d in missing_sorted
+                    ]
+                )
+                pending.append(
+                    _PendingLayer1Check(
+                        check_id="layer1_prior_open_session_missing",
+                        severity="warning",
+                        message=(
+                            f"{len(missing_sorted)} of trailing 5 prior open trading session(s) "
+                            f"had no daily rows: {', '.join(d.isoformat() for d in missing_sorted)}"
+                        ),
+                        affected_count=len(missing_sorted),
+                        sample_df=miss_df,
+                        sample_filename=(
+                            f"layer1_prior_open_session_missing_{trade_date.strftime('%Y%m%d')}.csv"
+                        ),
+                    )
+                )
+            prior_counts = populated_counts
+        else:
+            prior_df = con.execute(
+                """
+                SELECT trade_date, COUNT(DISTINCT instrument_id) AS stock_count
+                FROM daily
+                WHERE trade_date < ?
+                GROUP BY trade_date
+                ORDER BY trade_date DESC
+                LIMIT 5
+                """,
+                [trade_date],
+            ).fetchdf()
+            prior_counts = [int(v) for v in prior_df["stock_count"].tolist() if int(v) > 0]
+
+        if not prior_counts:
+            pending.append(
+                _PendingLayer1Check(
+                    check_id="layer1_coverage_drop",
+                    severity="pass",
+                    message=(
+                        f"coverage drop check skipped (0 populated prior trading days available; "
+                        f"current={current_count})"
+                    ),
+                )
+            )
+            return pending
+
+        prior_mean = sum(prior_counts) / len(prior_counts)
+        drop_ratio = (prior_mean - current_count) / prior_mean
+        threshold = self.thresholds.coverage_drop_threshold
+        if drop_ratio <= threshold + _FLOAT_REL_EPS:
+            pending.append(
+                _PendingLayer1Check(
+                    check_id="layer1_coverage_drop",
+                    severity="pass",
+                    message=(
+                        f"coverage ok: current={current_count}, "
+                        f"trailing_{len(prior_counts)}d_mean={prior_mean:.2f}, "
+                        f"drop={drop_ratio:.4%} <= {threshold:.2%}"
+                    ),
+                )
+            )
+            return pending
+
+        anomaly_df = pd.DataFrame(
+            [
+                {
+                    "trade_date": trade_date,
+                    "instrument_id": "",
+                    "current_count": current_count,
+                    "prior_days_used": len(prior_counts),
+                    "prior_mean": round(prior_mean, 4),
+                    "drop_ratio": round(drop_ratio, 6),
+                    "threshold": threshold,
+                    "reason": "coverage_drop_exceeded",
+                }
+            ]
+        )
+        pending.append(
+            _PendingLayer1Check(
+                check_id="layer1_coverage_drop",
+                severity="blocker",
+                message=(
+                    f"active stock coverage dropped {drop_ratio:.2%} "
+                    f"(current={current_count} vs trailing {len(prior_counts)}d mean "
+                    f"{prior_mean:.2f}, threshold={threshold:.2%})"
+                ),
+                affected_count=max(1, int(round(prior_mean - current_count))),
+                sample_df=anomaly_df,
+                sample_filename=f"layer1_coverage_drop_{trade_date.strftime('%Y%m%d')}.csv",
+            )
+        )
+        return pending
+
+    def _layer1_check_pk_unique(
+        self, con: duckdb.DuckDBPyConnection, trade_date: date
+    ) -> _PendingLayer1Check:
+        bad_df = con.execute(
+            """
+            SELECT 'daily' AS dataset, trade_date, instrument_id, COUNT(*) AS row_count,
+                   'duplicate_primary_key' AS reason
+            FROM daily
+            WHERE trade_date = ?
+              AND instrument_id IS NOT NULL
+              AND TRIM(instrument_id) <> ''
+            GROUP BY trade_date, instrument_id
+            HAVING COUNT(*) > 1
+            UNION ALL
+            SELECT 'daily' AS dataset, trade_date, COALESCE(instrument_id, '') AS instrument_id,
+                   1 AS row_count, 'null_or_blank_primary_key' AS reason
+            FROM daily
+            WHERE trade_date = ?
+              AND (instrument_id IS NULL OR TRIM(instrument_id) = '')
+            UNION ALL
+            SELECT 'adj_factor' AS dataset, trade_date, instrument_id, COUNT(*) AS row_count,
+                   'duplicate_primary_key' AS reason
+            FROM adj_factor
+            WHERE trade_date = ?
+              AND instrument_id IS NOT NULL
+              AND TRIM(instrument_id) <> ''
+            GROUP BY trade_date, instrument_id
+            HAVING COUNT(*) > 1
+            UNION ALL
+            SELECT 'adj_factor' AS dataset, trade_date,
+                   COALESCE(instrument_id, '') AS instrument_id,
+                   1 AS row_count, 'null_or_blank_primary_key' AS reason
+            FROM adj_factor
+            WHERE trade_date = ?
+              AND (instrument_id IS NULL OR TRIM(instrument_id) = '')
+            ORDER BY dataset, reason, instrument_id
+            """,
+            [trade_date, trade_date, trade_date, trade_date],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_pk_unique",
+                severity="pass",
+                message=(
+                    "primary key (instrument_id, trade_date) is unique and non-null "
+                    "in daily and adj_factor"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_pk_unique",
+            severity="blocker",
+            message=(
+                f"{len(bad_df)} duplicate or null/blank (instrument_id, trade_date) key(s) "
+                f"found on {trade_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=f"layer1_pk_unique_{trade_date.strftime('%Y%m%d')}.csv",
+        )
+
+    def _layer1_check_ex_dividend_consistency(
+        self, con: duckdb.DuckDBPyConnection, trade_date: date
+    ) -> list[_PendingLayer1Check]:
+        ex_df = con.execute(
+            """
+            WITH ex_events_cte AS (
+                SELECT
+                    instrument_id,
+                    ex_date,
+                    SUM(COALESCE(cash_div_per_share, 0.0)) AS cash_div_per_share,
+                    SUM(COALESCE(bonus_ratio, 0.0)) AS bonus_ratio,
+                    BOOL_OR(
+                        (cash_div_per_share IS NOT NULL AND NOT isfinite(cash_div_per_share))
+                        OR (bonus_ratio IS NOT NULL AND NOT isfinite(bonus_ratio))
+                        OR COALESCE(cash_div_per_share, 0.0) < 0
+                        OR COALESCE(bonus_ratio, 0.0) < 0
+                    ) AS has_invalid_div
+                FROM dividend
+                WHERE ex_date = ?
+                GROUP BY instrument_id, ex_date
+            ),
+            prev_daily_cte AS (
+                SELECT
+                    d.instrument_id,
+                    d.trade_date AS prev_daily_date,
+                    d.close AS prev_close,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY d.instrument_id ORDER BY d.trade_date DESC
+                    ) AS rn
+                FROM daily d
+                INNER JOIN ex_events_cte e ON d.instrument_id = e.instrument_id
+                WHERE d.trade_date < ?
+            ),
+            prev_adj_cte AS (
+                SELECT
+                    a.instrument_id,
+                    a.trade_date AS prev_adj_date,
+                    a.adj_factor AS adj_prev,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY a.instrument_id ORDER BY a.trade_date DESC
+                    ) AS rn
+                FROM adj_factor a
+                INNER JOIN ex_events_cte e ON a.instrument_id = e.instrument_id
+                WHERE a.trade_date < ?
+            ),
+            curr_adj_cte AS (
+                SELECT
+                    a.instrument_id,
+                    a.adj_factor AS adj_curr
+                FROM adj_factor a
+                INNER JOIN ex_events_cte e ON a.instrument_id = e.instrument_id
+                WHERE a.trade_date = ?
+            )
+            SELECT
+                e.ex_date AS trade_date,
+                e.instrument_id,
+                e.cash_div_per_share,
+                e.bonus_ratio,
+                e.has_invalid_div,
+                pd.prev_daily_date,
+                pd.prev_close,
+                pa.prev_adj_date,
+                pa.adj_prev,
+                ca.adj_curr
+            FROM ex_events_cte e
+            LEFT JOIN prev_daily_cte pd ON e.instrument_id = pd.instrument_id AND pd.rn = 1
+            LEFT JOIN prev_adj_cte pa ON e.instrument_id = pa.instrument_id AND pa.rn = 1
+            LEFT JOIN curr_adj_cte ca ON e.instrument_id = ca.instrument_id
+            ORDER BY e.instrument_id
+            """,
+            [trade_date, trade_date, trade_date, trade_date],
+        ).fetchdf()
+
+        if ex_df.empty:
+            return [
+                _PendingLayer1Check(
+                    check_id="layer1_ex_dividend_consistency",
+                    severity="pass",
+                    message=f"no ex-dividend events on {trade_date.isoformat()}",
+                )
+            ]
+
+        tol = self.thresholds.adj_ratio_rel_tol
+        blocker_rows: list[dict[str, Any]] = []
+        warning_rows: list[dict[str, Any]] = []
+
+        for row in ex_df.to_dict(orient="records"):
+            inst = str(row["instrument_id"])
+            cash_div_f = _to_finite_float(row["cash_div_per_share"])
+            bonus_f = _to_finite_float(row["bonus_ratio"])
+            has_invalid_div = bool(row["has_invalid_div"])
+            prev_daily_date = _coerce_row_date(row["prev_daily_date"])
+            prev_adj_date = _coerce_row_date(row["prev_adj_date"])
+            prev_close_f = _to_finite_float(row["prev_close"])
+            adj_prev_f = _to_finite_float(row["adj_prev"])
+            adj_curr_f = _to_finite_float(row["adj_curr"])
+
+            base_rec: dict[str, Any] = {
+                "trade_date": trade_date,
+                "instrument_id": inst,
+                "severity": "",
+                "cash_div_per_share": cash_div_f,
+                "bonus_ratio": bonus_f,
+                "prev_daily_date": prev_daily_date,
+                "prev_adj_date": prev_adj_date,
+                "prev_close": prev_close_f,
+                "adj_prev": adj_prev_f,
+                "adj_curr": adj_curr_f,
+                "actual_ratio": None,
+                "theoretical_ratio": None,
+                "rel_diff": None,
+                "reason": "",
+            }
+
+            if (
+                has_invalid_div
+                or cash_div_f is None
+                or bonus_f is None
+                or cash_div_f < 0.0
+                or bonus_f < 0.0
+            ):
+                base_rec["severity"] = "blocker"
+                base_rec["reason"] = "invalid_dividend_values"
+                blocker_rows.append(base_rec)
+                continue
+
+            # Detect genuinely missing prior-day daily history (e.g. first day of store).
+            if prev_daily_date is None:
+                if adj_curr_f is None or adj_curr_f <= 0.0:
+                    base_rec["severity"] = "blocker"
+                    base_rec["reason"] = "missing_or_invalid_ex_date_adj_factor"
+                    blocker_rows.append(base_rec)
+                else:
+                    base_rec["severity"] = "warning"
+                    base_rec["reason"] = "missing_prior_day_history_for_ex_div_check"
+                    warning_rows.append(base_rec)
+                continue
+
+            if prev_adj_date is None or prev_adj_date < prev_daily_date:
+                base_rec["severity"] = "blocker"
+                base_rec["reason"] = "missing_prev_day_adj_factor"
+                blocker_rows.append(base_rec)
+                continue
+
+            if adj_curr_f is None or adj_curr_f <= 0.0:
+                base_rec["severity"] = "blocker"
+                base_rec["reason"] = "missing_or_invalid_ex_date_adj_factor"
+                blocker_rows.append(base_rec)
+                continue
+
+            if adj_prev_f is None or adj_prev_f <= 0.0:
+                base_rec["severity"] = "blocker"
+                base_rec["reason"] = "invalid_prior_adj_factor"
+                blocker_rows.append(base_rec)
+                continue
+
+            if prev_close_f is None or prev_close_f <= 0.0:
+                base_rec["severity"] = "blocker"
+                base_rec["reason"] = "invalid_prev_close"
+                blocker_rows.append(base_rec)
+                continue
+
+            denom = prev_close_f - cash_div_f
+            if denom <= 0.0:
+                base_rec["severity"] = "blocker"
+                base_rec["reason"] = "prev_close_le_cash_div_per_share"
+                blocker_rows.append(base_rec)
+                continue
+
+            actual_ratio = adj_curr_f / adj_prev_f
+            theoretical_ratio = (prev_close_f * (1.0 + bonus_f)) / denom
+            rel_diff = abs(actual_ratio - theoretical_ratio) / theoretical_ratio
+            base_rec["actual_ratio"] = round(actual_ratio, 8)
+            base_rec["theoretical_ratio"] = round(theoretical_ratio, 8)
+            base_rec["rel_diff"] = round(rel_diff, 8)
+
+            if rel_diff > tol + _FLOAT_REL_EPS:
+                base_rec["severity"] = "blocker"
+                base_rec["reason"] = "adj_ratio_mismatch"
+                blocker_rows.append(base_rec)
+
+        combined_rows = [*blocker_rows, *warning_rows]
+        if not combined_rows:
+            return [
+                _PendingLayer1Check(
+                    check_id="layer1_ex_dividend_consistency",
+                    severity="pass",
+                    message=(
+                        f"all {len(ex_df)} ex-dividend event(s) on {trade_date.isoformat()} "
+                        f"matched theoretical adj_factor multiplier within {tol:.4%}"
+                    ),
+                )
+            ]
+
+        sample_df = pd.DataFrame(combined_rows)
+        sample_filename = f"layer1_ex_dividend_consistency_{trade_date.strftime('%Y%m%d')}.csv"
+        pending: list[_PendingLayer1Check] = []
+
+        if blocker_rows:
+            pending.append(
+                _PendingLayer1Check(
+                    check_id="layer1_ex_dividend_consistency",
+                    severity="blocker",
+                    message=(
+                        f"{len(blocker_rows)} ex-dividend instrument(s) failed adj_factor "
+                        f"consistency check (tol={tol:.4%}) on {trade_date.isoformat()}"
+                    ),
+                    affected_count=len(blocker_rows),
+                    sample_df=sample_df,
+                    sample_filename=sample_filename,
+                )
+            )
+
+        if warning_rows:
+            pending.append(
+                _PendingLayer1Check(
+                    check_id="layer1_ex_dividend_missing_history",
+                    severity="warning",
+                    message=(
+                        f"{len(warning_rows)} ex-dividend instrument(s) lacked prior day "
+                        f"history on {trade_date.isoformat()}"
+                    ),
+                    affected_count=len(warning_rows),
+                    sample_df=sample_df,
+                    sample_filename=sample_filename,
+                )
+            )
+
+        return pending
+
+    def run_layer1(
+        self,
+        trade_date: date,
+        *,
+        raise_on_blocker: bool = False,
+        persist_log: bool = True,
+    ) -> QualityReport:
+        """Run Layer 1 single-source full-market DuckDB hard quality checks."""
+        # Validate clock / date availability upfront before touching disk artifacts.
+        compute_availability(trade_date, self._now_fn())
+
+        self.store.refresh_views(list(_LAYER1_VIEWS))
+
+        pending: list[_PendingLayer1Check] = []
+        with self.store.duckdb_connection() as con:
+            daily_cal_checks, distinct_stocks, has_trade_cal = (
+                self._layer1_check_daily_and_calendar(con, trade_date)
+            )
+            pending.extend(daily_cal_checks)
+            pending.append(self._layer1_check_ohlc_order(con, trade_date))
+            pending.append(self._layer1_check_avg_price_unit(con, trade_date))
+            pending.extend(
+                self._layer1_check_coverage_drop(
+                    con,
+                    trade_date,
+                    current_count=distinct_stocks,
+                    has_trade_cal=has_trade_cal,
+                )
+            )
+            pending.append(self._layer1_check_pk_unique(con, trade_date))
+            pending.extend(self._layer1_check_ex_dividend_consistency(con, trade_date))
+
+        # Write CSV artifacts strictly after closing the DuckDB connection.
+        checks, report_uri = self._materialize_layer1_checks(pending, trade_date)
+
+        report = self._build_report_and_persist(
+            trade_date=trade_date,
+            layer="layer1",
+            checks=checks,
+            report_uri=report_uri,
+            persist_log=persist_log,
+        )
+
+        if raise_on_blocker and report.status == "blocked":
+            failed_ids = [c.check_id for c in report.checks if c.severity == "blocker"]
+            raise QuantError(
+                code=DATA_QUALITY_BLOCKER,
+                message=(
+                    f"Layer 1 quality check blocked for {trade_date.isoformat()}: "
+                    f"{report.blocker_count} blocker(s) ({', '.join(failed_ids)})"
+                ),
+                details={
+                    "trade_date": trade_date.isoformat(),
+                    "blocker_count": report.blocker_count,
+                    "failed_checks": failed_ids,
+                    "report_uri": report_uri,
+                },
+            )
+
+        return report
+
+    # ------------------------------------------------------------------
+    # Layer 2: Post-close full-market snapshot light reconciliation
+    # ------------------------------------------------------------------
+
+    def _resolve_daily_verify_order(self) -> list[str]:
+        if (
+            self.sources_config is not None
+            and "daily" in self.sources_config.datasets
+            and self.sources_config.datasets["daily"].daily_verify
+        ):
+            return list(self.sources_config.datasets["daily"].daily_verify)
+        return list(_DEFAULT_DAILY_VERIFY)
+
+    def _fetch_layer2_snapshot(
+        self, trade_date: date
+    ) -> tuple[str | None, pd.DataFrame, list[str], bool]:
+        """Try ``daily_verify`` providers in priority order.
+
+        Only ``SOURCE_UNSUPPORTED`` / ``SOURCE_AUTH_FAILED`` / ``SOURCE_RATE_LIMITED``
+        trigger fallback; integrity errors like ``DATA_QUALITY_BLOCKER`` propagate immediately.
+        Returns ``(provider_name, normalized_df, notes, had_trade_date_col)``.
+        """
+        notes: list[str] = []
+        for provider_name in self._resolve_daily_verify_order():
+            adapter = self.sources.get(provider_name)
+            if adapter is None:
+                notes.append(f"{provider_name}: not registered")
+                continue
+
+            try:
+                snap_df = adapter.fetch_market_spot_snapshot()
+            except QuantError as exc:
+                if exc.code not in _FALLBACK_ELIGIBLE_ERROR_CODES:
+                    raise
+                notes.append(f"{provider_name}: [{exc.code}] {exc.message}")
+                logger.warning(
+                    "Layer 2 verify source %r unavailable on %s: [%s] %s; trying next source",
+                    provider_name,
+                    trade_date.isoformat(),
+                    exc.code,
+                    exc.message,
+                )
+                continue
+
+            if snap_df is None or snap_df.empty:
+                notes.append(f"{provider_name}: empty snapshot")
+                logger.warning(
+                    "Layer 2 verify source %r returned empty snapshot on %s; trying next source",
+                    provider_name,
+                    trade_date.isoformat(),
+                )
+                continue
+
+            if "instrument_id" not in snap_df.columns or "close" not in snap_df.columns:
+                notes.append(f"{provider_name}: missing instrument_id/close columns")
+                logger.warning(
+                    "Layer 2 verify source %r missing required instrument_id/close columns "
+                    "on %s; trying next source",
+                    provider_name,
+                    trade_date.isoformat(),
+                )
+                continue
+
+            has_trade_date_col = "trade_date" in snap_df.columns
+            working = (
+                _filter_df_by_trade_date(snap_df, trade_date) if has_trade_date_col else snap_df
+            )
+            if working.empty:
+                notes.append(f"{provider_name}: no snapshot rows for {trade_date.isoformat()}")
+                logger.warning(
+                    "Layer 2 verify source %r had no rows for %s; trying next source",
+                    provider_name,
+                    trade_date.isoformat(),
+                )
+                continue
+
+            working, _dropped = _normalize_df_instrument_ids(working, provider_name=provider_name)
+            working = working.drop_duplicates(subset=["instrument_id"], keep="last")
+            if working.empty:
+                notes.append(f"{provider_name}: no valid instrument_id rows")
+                logger.warning(
+                    "Layer 2 verify source %r had zero valid instrument_id rows on %s; "
+                    "trying next source",
+                    provider_name,
+                    trade_date.isoformat(),
+                )
+                continue
+
+            return provider_name, working.reset_index(drop=True), notes, has_trade_date_col
+
+        return None, pd.DataFrame(), notes, False
+
+    def run_layer2(
+        self,
+        trade_date: date,
+        *,
+        raise_on_mismatch: bool = False,
+        persist_log: bool = True,
+    ) -> QualityReport:
+        """Run Layer 2 post-close snapshot reconciliation against canonical ``daily``."""
+        compute_availability(trade_date, self._now_fn())
+        self.store.refresh_views(["daily"])
+
+        with self.store.duckdb_connection() as con:
+            canonical_df = con.execute(
+                """
+                SELECT instrument_id, close, turnover_cny, volume_shares, source
+                FROM daily
+                WHERE trade_date = ?
+                ORDER BY instrument_id
+                """,
+                [trade_date],
+            ).fetchdf()
+
+        checks: list[QualityCheckItem] = []
+        report_uri: str | None = None
+
+        if canonical_df.empty:
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer2_canonical_missing",
+                    layer="layer2",
+                    severity="blocker",
+                    message=f"no canonical daily rows found for {trade_date.isoformat()}",
+                    affected_count=0,
+                )
+            )
+            return self._build_report_and_persist(
+                trade_date=trade_date,
+                layer="layer2",
+                checks=checks,
+                report_uri=None,
+                persist_log=persist_log,
+            )
+
+        canonical_df = canonical_df.drop_duplicates(subset=["instrument_id"], keep="last")
+        verify_source, spot_df, fallback_notes, has_trade_date_col = self._fetch_layer2_snapshot(
+            trade_date
+        )
+
+        if verify_source is None or spot_df.empty:
+            detail = "; ".join(fallback_notes) if fallback_notes else "no sources configured"
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer2_spot_source_unavailable",
+                    layer="layer2",
+                    severity="warning",
+                    message=(
+                        f"all Layer 2 daily_verify sources unavailable for "
+                        f"{trade_date.isoformat()}: {detail}"
+                    ),
+                    affected_count=0,
+                )
+            )
+            return self._build_report_and_persist(
+                trade_date=trade_date,
+                layer="layer2",
+                checks=checks,
+                report_uri=None,
+                persist_log=persist_log,
+            )
+
+        source_msg = f"verified against {verify_source} snapshot ({len(spot_df)} rows)"
+        if fallback_notes:
+            source_msg += f" (fallback notes: {'; '.join(fallback_notes)})"
+        checks.append(
+            QualityCheckItem(
+                check_id="layer2_verify_source",
+                layer="layer2",
+                severity="pass",
+                message=source_msg,
+                affected_count=0,
+            )
+        )
+
+        if not has_trade_date_col:
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer2_spot_missing_trade_date_col",
+                    layer="layer2",
+                    severity="warning",
+                    message=(
+                        f"{verify_source} snapshot omitted 'trade_date' column; "
+                        f"date alignment with {trade_date.isoformat()} could not be verified"
+                    ),
+                    affected_count=len(spot_df),
+                )
+            )
+
+        has_spot_turnover = "turnover_cny" in spot_df.columns
+        if not has_spot_turnover:
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer2_spot_missing_turnover_col",
+                    layer="layer2",
+                    severity="warning",
+                    message=(
+                        f"{verify_source} snapshot omitted 'turnover_cny' column; "
+                        "turnover reconciliation was not performed"
+                    ),
+                    affected_count=len(spot_df),
+                )
+            )
+
+        spot_cols = ["instrument_id", "close"]
+        if has_spot_turnover:
+            spot_cols.append("turnover_cny")
+
+        merged = canonical_df.merge(
+            spot_df[spot_cols],
+            on="instrument_id",
+            how="inner",
+            suffixes=("_canonical", "_spot"),
+        ).sort_values("instrument_id", kind="mergesort")
+
+        if merged.empty:
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer2_no_overlap",
+                    layer="layer2",
+                    severity="warning",
+                    message=(
+                        f"zero overlapping instruments between canonical daily and "
+                        f"{verify_source} snapshot on {trade_date.isoformat()}"
+                    ),
+                    affected_count=0,
+                )
+            )
+            return self._build_report_and_persist(
+                trade_date=trade_date,
+                layer="layer2",
+                checks=checks,
+                report_uri=None,
+                persist_log=persist_log,
+            )
+
+        # Symbol overlap check on comparable active non-BSE instruments (avoids false alarms
+        # when QMT's default ["沪深A股"] sector excludes XBSE: stocks).
+        canonical_ids = {str(v) for v in canonical_df["instrument_id"].tolist() if v is not None}
+        spot_ids = {str(v) for v in spot_df["instrument_id"].tolist() if v is not None}
+        non_bse_rows = canonical_df.loc[
+            ~canonical_df["instrument_id"].astype(str).str.startswith("XBSE:")
+        ]
+        active_non_bse = non_bse_rows.loc[non_bse_rows["volume_shares"].fillna(0) > 0]
+        comparable_df = active_non_bse if not active_non_bse.empty else non_bse_rows
+        comparable_ids = {str(v) for v in comparable_df["instrument_id"].tolist() if v is not None}
+
+        if comparable_ids:
+            missing_comparable = comparable_ids - spot_ids
+            overlap_ratio = (len(comparable_ids) - len(missing_comparable)) / len(comparable_ids)
+            min_overlap = 1.0 - self.thresholds.coverage_drop_threshold
+            canonical_only_count = len(canonical_ids - spot_ids)
+            spot_only_count = len(spot_ids - canonical_ids)
+            if overlap_ratio < min_overlap - _FLOAT_REL_EPS:
+                checks.append(
+                    QualityCheckItem(
+                        check_id="layer2_spot_low_overlap",
+                        layer="layer2",
+                        severity="warning",
+                        message=(
+                            f"low symbol overlap vs {verify_source} on {trade_date.isoformat()}: "
+                            f"{overlap_ratio:.2%} of {len(comparable_ids)} comparable non-BSE "
+                            f"canonical symbols matched (min={min_overlap:.2%}, "
+                            f"canonical_only={canonical_only_count}, spot_only={spot_only_count})"
+                        ),
+                        affected_count=len(missing_comparable),
+                    )
+                )
+
+        close_tol = self.thresholds.spot_close_abs_tol_cny
+        turn_rel_tol = self.thresholds.spot_turnover_rel_tol
+        turn_abs_tol = self.thresholds.spot_turnover_abs_tol_cny
+
+        diff_rows: list[dict[str, Any]] = []
+        close_mismatch_count = 0
+        turnover_mismatch_count = 0
+
+        for row in merged.to_dict(orient="records"):
+            inst = str(row["instrument_id"])
+            canonical_close = _to_finite_float(row["close_canonical"])
+            spot_close = _to_finite_float(row["close_spot"])
+            canonical_turnover = _to_finite_float(
+                row["turnover_cny_canonical"] if has_spot_turnover else row["turnover_cny"]
+            )
+            spot_turnover = (
+                _to_finite_float(row["turnover_cny_spot"]) if has_spot_turnover else None
+            )
+
+            mismatch_fields: list[str] = []
+
+            close_abs_diff: float | None = None
+            if canonical_close is not None and spot_close is not None:
+                diff_close = abs(canonical_close - spot_close)
+                close_abs_diff = diff_close
+                if diff_close > close_tol + _FLOAT_ABS_EPS:
+                    mismatch_fields.append("close")
+                    close_mismatch_count += 1
+            else:
+                mismatch_fields.append("close")
+                close_mismatch_count += 1
+
+            turn_abs_diff: float | None = None
+            turn_rel_diff: float | None = None
+            if has_spot_turnover:
+                if canonical_turnover is not None and spot_turnover is not None:
+                    diff_turn = abs(canonical_turnover - spot_turnover)
+                    denom = max(abs(canonical_turnover), abs(spot_turnover))
+                    rel_turn = (diff_turn / denom) if denom > 0.0 else 0.0
+                    turn_abs_diff = diff_turn
+                    turn_rel_diff = rel_turn
+                    exceeds_rel = rel_turn > turn_rel_tol + _FLOAT_REL_EPS
+                    exceeds_abs = diff_turn > turn_abs_tol + _FLOAT_ABS_EPS
+                    if exceeds_rel and exceeds_abs:
+                        mismatch_fields.append("turnover_cny")
+                        turnover_mismatch_count += 1
+                else:
+                    mismatch_fields.append("turnover_cny")
+                    turnover_mismatch_count += 1
+
+            if mismatch_fields:
+                diff_rows.append(
+                    {
+                        "trade_date": trade_date,
+                        "instrument_id": inst,
+                        "verify_source": verify_source,
+                        "canonical_source": row["source"],
+                        "canonical_close": canonical_close,
+                        "spot_close": spot_close,
+                        "close_abs_diff": (
+                            round(close_abs_diff, 6) if close_abs_diff is not None else None
+                        ),
+                        "canonical_turnover_cny": canonical_turnover,
+                        "spot_turnover_cny": spot_turnover,
+                        "turnover_abs_diff": (
+                            round(turn_abs_diff, 2) if turn_abs_diff is not None else None
+                        ),
+                        "turnover_rel_diff": (
+                            round(turn_rel_diff, 8) if turn_rel_diff is not None else None
+                        ),
+                        "mismatch_fields": ",".join(mismatch_fields),
+                    }
+                )
+
+        if diff_rows:
+            diff_path = _atomic_write_csv(
+                pd.DataFrame(diff_rows),
+                self.artifacts_dir / f"diff_report_{trade_date.strftime('%Y%m%d')}.csv",
+            )
+            report_uri = str(diff_path)
+
+        if close_mismatch_count > 0:
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer2_spot_close_mismatch",
+                    layer="layer2",
+                    severity="warning",
+                    message=(
+                        f"{close_mismatch_count} instrument(s) exceeded raw close tolerance "
+                        f"({close_tol:.4f} CNY) vs {verify_source} on {trade_date.isoformat()}"
+                    ),
+                    affected_count=close_mismatch_count,
+                    sample_uri=report_uri,
+                )
+            )
+        else:
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer2_spot_close_mismatch",
+                    layer="layer2",
+                    severity="pass",
+                    message=(
+                        f"all {len(merged)} overlapping instruments matched raw close "
+                        f"within {close_tol:.4f} CNY vs {verify_source}"
+                    ),
+                    affected_count=0,
+                )
+            )
+
+        if has_spot_turnover:
+            if turnover_mismatch_count > 0:
+                checks.append(
+                    QualityCheckItem(
+                        check_id="layer2_spot_turnover_mismatch",
+                        layer="layer2",
+                        severity="warning",
+                        message=(
+                            f"{turnover_mismatch_count} instrument(s) exceeded turnover_cny "
+                            f"tolerance (rel>{turn_rel_tol:.4%} and abs>{turn_abs_tol:.2f} CNY) "
+                            f"vs {verify_source} on {trade_date.isoformat()}"
+                        ),
+                        affected_count=turnover_mismatch_count,
+                        sample_uri=report_uri,
+                    )
+                )
+            else:
+                checks.append(
+                    QualityCheckItem(
+                        check_id="layer2_spot_turnover_mismatch",
+                        layer="layer2",
+                        severity="pass",
+                        message=(
+                            f"all {len(merged)} overlapping instruments matched turnover_cny "
+                            f"within tolerance vs {verify_source}"
+                        ),
+                        affected_count=0,
+                    )
+                )
+
+        report = self._build_report_and_persist(
+            trade_date=trade_date,
+            layer="layer2",
+            checks=checks,
+            report_uri=report_uri,
+            persist_log=persist_log,
+        )
+
+        if raise_on_mismatch and diff_rows:
+            raise QuantError(
+                code=DATA_SPOT_MISMATCH,
+                message=(
+                    f"Layer 2 spot reconciliation found {len(diff_rows)} mismatch(es) "
+                    f"(close={close_mismatch_count}, turnover={turnover_mismatch_count}) "
+                    f"against {verify_source} on {trade_date.isoformat()}"
+                ),
+                details={
+                    "trade_date": trade_date.isoformat(),
+                    "verify_source": verify_source,
+                    "mismatch_count": len(diff_rows),
+                    "close_mismatch_count": close_mismatch_count,
+                    "turnover_mismatch_count": turnover_mismatch_count,
+                    "report_uri": report_uri,
+                },
+            )
+
+        return report
+
+    # ------------------------------------------------------------------
+    # Layer 3: On-demand anomaly review (return jump + targeted fallback)
+    # ------------------------------------------------------------------
+
+    def _resolve_layer3_sources(self, verify_sources: Sequence[str] | None) -> list[str]:
+        if verify_sources is not None:
+            return list(verify_sources)
+        if (
+            self.sources_config is not None
+            and "daily" in self.sources_config.datasets
+            and self.sources_config.datasets["daily"].fallback
+        ):
+            return list(self.sources_config.datasets["daily"].fallback)
+        return list(_DEFAULT_LAYER3_FALLBACK)
+
+    @staticmethod
+    def _is_within_ipo_grace(
+        list_date: date | None,
+        trade_date: date,
+        *,
+        open_cal_dates: list[date],
+        trading_dates_union: list[date],
+        ipo_grace_sessions: int,
+    ) -> bool:
+        """Return True iff ``trade_date`` is provably within the first ``ipo_grace_sessions``
+        trading sessions of ``list_date`` using trading calendar dates only (never natural days).
+
+        Corrupt pre-listing bars (``list_date > trade_date``) return ``False`` so they are
+        surfaced for review rather than suppressed.
+        """
+        if list_date is None or ipo_grace_sessions <= 0:
+            return False
+        if list_date > trade_date:
+            return False
+
+        if (
+            open_cal_dates
+            and open_cal_dates[0] <= list_date
+            and trade_date <= open_cal_dates[-1]
+        ):
+            sessions = bisect_right(open_cal_dates, trade_date) - bisect_left(
+                open_cal_dates, list_date
+            )
+            return sessions <= ipo_grace_sessions
+
+        if (
+            trading_dates_union
+            and trading_dates_union[0] <= list_date
+            and trade_date <= trading_dates_union[-1]
+        ):
+            sessions = bisect_right(trading_dates_union, trade_date) - bisect_left(
+                trading_dates_union, list_date
+            )
+            return sessions <= ipo_grace_sessions
+
+        return False
+
+    @staticmethod
+    def _extract_symbol_close_for_date(
+        df: pd.DataFrame | None,
+        *,
+        instrument_id: str,
+        target_date: date,
+        provider_name: str,
+    ) -> float | None:
+        if (
+            df is None
+            or df.empty
+            or "instrument_id" not in df.columns
+            or "close" not in df.columns
+        ):
+            return None
+        working = _filter_df_by_trade_date(df, target_date)
+        if working.empty:
+            return None
+        working, _ = _normalize_df_instrument_ids(working, provider_name=provider_name)
+        matched = working.loc[working["instrument_id"] == instrument_id]
+        if matched.empty:
+            return None
+        return _to_finite_float(matched["close"].iloc[-1])
+
+    def _lookup_fallback_closes(
+        self,
+        *,
+        instrument_id: str,
+        prev_date: date,
+        trade_date: date,
+        source_names: Sequence[str],
+        cache: _Layer3FallbackCache,
+    ) -> tuple[str | None, float | None, float | None]:
+        """Fetch fallback raw close for ``(prev_date, trade_date)`` across fallback sources.
+
+        Continues through ``source_names`` until both dates are resolved so partial
+        providers (e.g. ``qmt_export`` with ``trade_date`` only) can be completed by a
+        subsequent source (e.g. ``akshare`` for ``prev_date``).
+        """
+        resolved_prev: float | None = None
+        resolved_curr: float | None = None
+        contributing_sources: list[str] = []
+
+        for src_name in source_names:
+            if resolved_prev is not None and resolved_curr is not None:
+                break
+            adapter = self.sources.get(src_name)
+            if adapter is None:
+                continue
+
+            prev_close: float | None = None
+            curr_close: float | None = None
+            by_sym_fn = getattr(adapter, "fetch_daily_by_symbol", None)
+            if callable(by_sym_fn):
+                try:
+                    raw_df = by_sym_fn(instrument_id, prev_date, trade_date)
+                    df = raw_df if isinstance(raw_df, pd.DataFrame) else None
+                except QuantError as exc:
+                    if exc.code not in _FALLBACK_ELIGIBLE_ERROR_CODES:
+                        raise
+                    logger.warning(
+                        "Layer 3 targeted close verify failed on %s for %s: [%s] %s",
+                        src_name,
+                        instrument_id,
+                        exc.code,
+                        exc.message,
+                    )
+                    continue
+                if resolved_prev is None:
+                    prev_close = self._extract_symbol_close_for_date(
+                        df,
+                        instrument_id=instrument_id,
+                        target_date=prev_date,
+                        provider_name=src_name,
+                    )
+                if resolved_curr is None:
+                    curr_close = self._extract_symbol_close_for_date(
+                        df,
+                        instrument_id=instrument_id,
+                        target_date=trade_date,
+                        provider_name=src_name,
+                    )
+            else:
+                needed: tuple[tuple[date, bool], ...] = (
+                    (prev_date, resolved_prev is None),
+                    (trade_date, resolved_curr is None),
+                )
+                extracted: list[float | None] = []
+                for target_d, is_needed in needed:
+                    if not is_needed:
+                        extracted.append(None)
+                        continue
+                    cache_key = (src_name, target_d)
+                    if cache_key not in cache.daily_by_date:
+                        try:
+                            cache.daily_by_date[cache_key] = adapter.fetch_daily_by_date(target_d)
+                        except QuantError as exc:
+                            if exc.code not in _FALLBACK_ELIGIBLE_ERROR_CODES:
+                                raise
+                            logger.warning(
+                                "Layer 3 date close verify failed on %s for %s: [%s] %s",
+                                src_name,
+                                target_d.isoformat(),
+                                exc.code,
+                                exc.message,
+                            )
+                            cache.daily_by_date[cache_key] = None
+                    extracted.append(
+                        self._extract_symbol_close_for_date(
+                            cache.daily_by_date[cache_key],
+                            instrument_id=instrument_id,
+                            target_date=target_d,
+                            provider_name=src_name,
+                        )
+                    )
+                prev_close, curr_close = extracted[0], extracted[1]
+
+            contributed = False
+            if resolved_prev is None and prev_close is not None:
+                resolved_prev = prev_close
+                contributed = True
+            if resolved_curr is None and curr_close is not None:
+                resolved_curr = curr_close
+                contributed = True
+            if contributed and src_name not in contributing_sources:
+                contributing_sources.append(src_name)
+
+        src_label = ",".join(contributing_sources) if contributing_sources else None
+        return src_label, resolved_prev, resolved_curr
+
+    def _lookup_fallback_adj_pair(
+        self,
+        *,
+        instrument_id: str,
+        prev_date: date,
+        trade_date: date,
+        source_names: Sequence[str],
+        cache: _Layer3FallbackCache,
+    ) -> _FallbackAdjLookup:
+        """Query fallback providers for ``(adj[t-1], adj[t])`` with narrow error handling."""
+        any_supported = False
+        any_transient_failure = False
+        any_explicit_unsupported = False
+
+        for src_name in source_names:
+            if src_name in cache.adj_unsupported:
+                any_explicit_unsupported = True
+                continue
+            adapter = self.sources.get(src_name)
+            if adapter is None:
+                continue
+
+            pair_vals: list[float | None] = []
+            provider_failed = False
+            for target_d in (prev_date, trade_date):
+                cache_key = (src_name, target_d)
+                if cache_key in cache.adj_by_date:
+                    adj_df = cache.adj_by_date[cache_key]
+                else:
+                    try:
+                        adj_df = adapter.fetch_adj_factor_by_date(target_d)
+                        cache.adj_by_date[cache_key] = adj_df
+                    except QuantError as exc:
+                        if exc.code not in _FALLBACK_ELIGIBLE_ERROR_CODES:
+                            raise
+                        if exc.code == SOURCE_UNSUPPORTED:
+                            logger.info(
+                                "Layer 3 fallback %s does not support adj_factor: %s",
+                                src_name,
+                                exc.message,
+                            )
+                            cache.adj_unsupported.add(src_name)
+                            any_explicit_unsupported = True
+                        else:
+                            logger.warning(
+                                "Layer 3 fallback %s adj_factor transiently unavailable on %s: "
+                                "[%s] %s",
+                                src_name,
+                                target_d.isoformat(),
+                                exc.code,
+                                exc.message,
+                            )
+                            any_transient_failure = True
+                        provider_failed = True
+                        break
+
+                if (
+                    adj_df is None
+                    or adj_df.empty
+                    or "instrument_id" not in adj_df.columns
+                    or "adj_factor" not in adj_df.columns
+                ):
+                    pair_vals.append(None)
+                    continue
+
+                working, _ = _normalize_df_instrument_ids(adj_df, provider_name=src_name)
+                matched = working.loc[working["instrument_id"] == instrument_id]
+                if matched.empty:
+                    pair_vals.append(None)
+                else:
+                    pair_vals.append(_to_finite_float(matched["adj_factor"].iloc[-1]))
+
+            if provider_failed:
+                continue
+            any_supported = True
+            if len(pair_vals) == 2 and pair_vals[0] is not None and pair_vals[1] is not None:
+                return _FallbackAdjLookup(
+                    source=src_name,
+                    adj_prev=pair_vals[0],
+                    adj_curr=pair_vals[1],
+                    outcome="found",
+                )
+
+        if any_supported:
+            return _FallbackAdjLookup(None, None, None, "missing_symbol")
+        if any_transient_failure or not any_explicit_unsupported:
+            return _FallbackAdjLookup(None, None, None, "unavailable")
+        return _FallbackAdjLookup(None, None, None, "unsupported")
+
+    def run_layer3(
+        self,
+        trade_date: date,
+        *,
+        return_jump_threshold: float = 0.25,
+        ipo_grace_sessions: int = 5,
+        verify_sources: Sequence[str] | None = None,
+        persist_log: bool = True,
+    ) -> QualityReport:
+        """Run Layer 3 on-demand anomaly review for single-day backward-adjusted return jumps."""
+        compute_availability(trade_date, self._now_fn())
+        self.store.refresh_views(["daily", "adj_factor", "stock_basic", "trade_cal"])
+
+        with self.store.duckdb_connection() as con:
+            open_cal_rows = con.execute(
+                """
+                SELECT DISTINCT trade_date
+                FROM trade_cal
+                WHERE is_open = TRUE AND trade_date <= ?
+                ORDER BY trade_date
+                """,
+                [trade_date],
+            ).fetchall()
+            open_cal_dates: list[date] = [r[0] for r in open_cal_rows if r[0] is not None]
+
+            closed_cal_rows = con.execute(
+                """
+                SELECT DISTINCT trade_date
+                FROM trade_cal
+                WHERE is_open = FALSE AND trade_date <= ?
+                """,
+                [trade_date],
+            ).fetchall()
+            closed_cal_set: set[date] = {r[0] for r in closed_cal_rows if r[0] is not None}
+
+            daily_date_rows = con.execute(
+                """
+                SELECT DISTINCT trade_date
+                FROM daily
+                WHERE trade_date <= ?
+                ORDER BY trade_date
+                """,
+                [trade_date],
+            ).fetchall()
+            non_closed_daily_dates: list[date] = [
+                r[0]
+                for r in daily_date_rows
+                if r[0] is not None and r[0] not in closed_cal_set
+            ]
+
+            joined_df = con.execute(
+                """
+                WITH curr_daily_cte AS (
+                    SELECT trade_date, instrument_id, close AS close_curr
+                    FROM daily
+                    WHERE trade_date = ?
+                ),
+                prev_daily_cte AS (
+                    SELECT
+                        d.instrument_id,
+                        d.trade_date AS prev_date,
+                        d.close AS close_prev,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY d.instrument_id ORDER BY d.trade_date DESC
+                        ) AS rn
+                    FROM daily d
+                    INNER JOIN curr_daily_cte c ON d.instrument_id = c.instrument_id
+                    WHERE d.trade_date < ?
+                ),
+                curr_adj_cte AS (
+                    SELECT instrument_id, adj_factor AS adj_curr
+                    FROM adj_factor
+                    WHERE trade_date = ?
+                ),
+                prev_adj_cte AS (
+                    SELECT
+                        a.instrument_id,
+                        a.trade_date,
+                        a.adj_factor AS adj_prev
+                    FROM adj_factor a
+                    WHERE a.trade_date < ?
+                )
+                SELECT
+                    c.trade_date,
+                    p.prev_date,
+                    c.instrument_id,
+                    c.close_curr,
+                    p.close_prev,
+                    ca.adj_curr,
+                    pa.adj_prev,
+                    sb.board,
+                    sb.list_date
+                FROM curr_daily_cte c
+                INNER JOIN prev_daily_cte p ON c.instrument_id = p.instrument_id AND p.rn = 1
+                LEFT JOIN curr_adj_cte ca ON c.instrument_id = ca.instrument_id
+                LEFT JOIN prev_adj_cte pa
+                    ON c.instrument_id = pa.instrument_id AND pa.trade_date = p.prev_date
+                LEFT JOIN stock_basic sb ON c.instrument_id = sb.instrument_id
+                ORDER BY c.instrument_id
+                """,
+                [trade_date, trade_date, trade_date, trade_date],
+            ).fetchdf()
+
+        trading_dates_union = sorted(set(open_cal_dates) | set(non_closed_daily_dates))
+
+        anomalies: list[dict[str, Any]] = []
+        for row in joined_df.to_dict(orient="records"):
+            inst = str(row["instrument_id"])
+            board_raw = row["board"]
+            board_str = str(board_raw) if board_raw is not None and not pd.isna(board_raw) else ""
+            if board_str == "bse" or inst.startswith("XBSE:"):
+                continue
+
+            list_date = _coerce_row_date(row["list_date"])
+            if self._is_within_ipo_grace(
+                list_date,
+                trade_date,
+                open_cal_dates=open_cal_dates,
+                trading_dates_union=trading_dates_union,
+                ipo_grace_sessions=ipo_grace_sessions,
+            ):
+                continue
+
+            close_curr_f = _to_finite_float(row["close_curr"])
+            close_prev_f = _to_finite_float(row["close_prev"])
+            if (
+                close_curr_f is None
+                or close_prev_f is None
+                or close_curr_f <= 0
+                or close_prev_f <= 0
+            ):
+                continue
+
+            adj_curr_f = _to_finite_float(row["adj_curr"])
+            adj_prev_f = _to_finite_float(row["adj_prev"])
+            has_adj_pair = (
+                adj_curr_f is not None
+                and adj_prev_f is not None
+                and adj_curr_f > 0.0
+                and adj_prev_f > 0.0
+            )
+            eff_adj_curr = adj_curr_f if (has_adj_pair and adj_curr_f is not None) else 1.0
+            eff_adj_prev = adj_prev_f if (has_adj_pair and adj_prev_f is not None) else 1.0
+
+            tr_curr = close_curr_f * eff_adj_curr
+            tr_prev = close_prev_f * eff_adj_prev
+            tr_return = (tr_curr / tr_prev) - 1.0
+
+            if abs(tr_return) > return_jump_threshold + _FLOAT_REL_EPS:
+                anomalies.append(
+                    {
+                        "trade_date": trade_date,
+                        "prev_date": _coerce_row_date(row["prev_date"]),
+                        "instrument_id": inst,
+                        "board": board_str or "unknown",
+                        "raw_close": close_curr_f,
+                        "prev_raw_close": close_prev_f,
+                        "adj_factor": adj_curr_f if has_adj_pair else None,
+                        "prev_adj_factor": adj_prev_f if has_adj_pair else None,
+                        "tr_return": tr_return,
+                    }
+                )
+
+        if not anomalies:
+            checks = [
+                QualityCheckItem(
+                    check_id="layer3_return_jump",
+                    layer="layer3",
+                    severity="pass",
+                    message=(
+                        f"no non-BSE/non-IPO backward-adjusted return jumps exceeding "
+                        f"|r| > {return_jump_threshold:.0%} on {trade_date.isoformat()}"
+                    ),
+                    affected_count=0,
+                )
+            ]
+            return self._build_report_and_persist(
+                trade_date=trade_date,
+                layer="layer3",
+                checks=checks,
+                report_uri=None,
+                persist_log=persist_log,
+            )
+
+        # Query fallback sources ONLY for the detected anomalous instruments.
+        source_names = self._resolve_layer3_sources(verify_sources)
+        fallback_cache = _Layer3FallbackCache()
+        close_tol = self.thresholds.spot_close_abs_tol_cny
+        adj_tol = self.thresholds.adj_ratio_rel_tol
+
+        review_rows: list[dict[str, Any]] = []
+        mismatch_count = 0
+
+        for item in anomalies:
+            inst = str(item["instrument_id"])
+            prev_d: date = item["prev_date"]
+            raw_close: float = item["raw_close"]
+            prev_raw_close: float = item["prev_raw_close"]
+            adj_curr_opt: float | None = item["adj_factor"]
+            adj_prev_opt: float | None = item["prev_adj_factor"]
+
+            close_src, verify_prev_close, verify_curr_close = self._lookup_fallback_closes(
+                instrument_id=inst,
+                prev_date=prev_d,
+                trade_date=trade_date,
+                source_names=source_names,
+                cache=fallback_cache,
+            )
+
+            close_abs_diff: float | None = (
+                abs(raw_close - verify_curr_close) if verify_curr_close is not None else None
+            )
+            prev_close_abs_diff: float | None = (
+                abs(prev_raw_close - verify_prev_close) if verify_prev_close is not None else None
+            )
+
+            close_status: Layer3CloseStatus
+            if verify_curr_close is None and verify_prev_close is None:
+                close_status = "fallback_unavailable"
+            else:
+                curr_bad = (
+                    close_abs_diff is not None and close_abs_diff > close_tol + _FLOAT_ABS_EPS
+                )
+                prev_bad = (
+                    prev_close_abs_diff is not None
+                    and prev_close_abs_diff > close_tol + _FLOAT_ABS_EPS
+                )
+                if curr_bad or prev_bad:
+                    close_status = "mismatch"
+                elif verify_curr_close is not None and verify_prev_close is not None:
+                    close_status = "consistent"
+                else:
+                    close_status = "fallback_unavailable"
+
+            primary_adj_ratio: float | None = (
+                (adj_curr_opt / adj_prev_opt)
+                if (adj_curr_opt is not None and adj_prev_opt is not None and adj_prev_opt > 0.0)
+                else None
+            )
+            verify_adj_ratio: float | None = None
+            adj_ratio_rel_diff: float | None = None
+            adj_src: str | None = None
+            adj_ratio_status: Layer3AdjRatioStatus
+
+            if primary_adj_ratio is None:
+                adj_ratio_status = "primary_adj_missing"
+            else:
+                assert adj_curr_opt is not None and adj_prev_opt is not None
+                adj_lookup = self._lookup_fallback_adj_pair(
+                    instrument_id=inst,
+                    prev_date=prev_d,
+                    trade_date=trade_date,
+                    source_names=source_names,
+                    cache=fallback_cache,
+                )
+                adj_src = adj_lookup.source
+                if adj_lookup.outcome == "unsupported":
+                    adj_ratio_status = "unsupported_by_fallback"
+                elif adj_lookup.outcome == "unavailable":
+                    adj_ratio_status = "fallback_unavailable"
+                elif (
+                    adj_lookup.outcome == "missing_symbol"
+                    or adj_lookup.adj_prev is None
+                    or adj_lookup.adj_curr is None
+                ):
+                    adj_ratio_status = "fallback_missing_symbol"
+                else:
+                    cmp = compare_adj_ratios(
+                        primary_adj_prev=adj_prev_opt,
+                        primary_adj_curr=adj_curr_opt,
+                        verify_adj_prev=adj_lookup.adj_prev,
+                        verify_adj_curr=adj_lookup.adj_curr,
+                        rel_tol=adj_tol,
+                    )
+                    verify_adj_ratio = cmp.verify_ratio
+                    adj_ratio_rel_diff = cmp.rel_diff
+                    adj_ratio_status = "consistent" if cmp.is_consistent else "mismatch"
+
+            review_conclusion: Layer3Conclusion
+            if close_status == "mismatch" or adj_ratio_status == "mismatch":
+                review_conclusion = "mismatch_detected"
+                mismatch_count += 1
+            elif close_status == "consistent" and adj_ratio_status == "consistent":
+                review_conclusion = "verified_consistent"
+            else:
+                review_conclusion = "needs_manual_review"
+
+            review_rows.append(
+                {
+                    "trade_date": trade_date.isoformat(),
+                    "prev_date": prev_d.isoformat(),
+                    "instrument_id": inst,
+                    "board": item["board"],
+                    "raw_close": raw_close,
+                    "prev_raw_close": prev_raw_close,
+                    "adj_factor": adj_curr_opt,
+                    "prev_adj_factor": adj_prev_opt,
+                    "tr_return": round(float(item["tr_return"]), 6),
+                    "verify_source": close_src or adj_src,
+                    "verify_close": verify_curr_close,
+                    "close_abs_diff": (
+                        round(close_abs_diff, 6) if close_abs_diff is not None else None
+                    ),
+                    "verify_prev_close": verify_prev_close,
+                    "prev_close_abs_diff": (
+                        round(prev_close_abs_diff, 6) if prev_close_abs_diff is not None else None
+                    ),
+                    "close_status": close_status,
+                    "primary_adj_ratio": (
+                        round(primary_adj_ratio, 8) if primary_adj_ratio is not None else None
+                    ),
+                    "verify_adj_ratio": (
+                        round(verify_adj_ratio, 8) if verify_adj_ratio is not None else None
+                    ),
+                    "adj_ratio_rel_diff": (
+                        round(adj_ratio_rel_diff, 8) if adj_ratio_rel_diff is not None else None
+                    ),
+                    "adj_ratio_status": adj_ratio_status,
+                    "review_conclusion": review_conclusion,
+                }
+            )
+
+        csv_path = _atomic_write_csv(
+            pd.DataFrame(review_rows),
+            self.artifacts_dir / f"layer3_review_{trade_date.strftime('%Y%m%d')}.csv",
+        )
+
+        checks = [
+            QualityCheckItem(
+                check_id="layer3_return_jump",
+                layer="layer3",
+                severity="warning",
+                message=(
+                    f"{len(review_rows)} non-BSE/non-IPO instrument(s) had backward-adjusted "
+                    f"return jump |r| > {return_jump_threshold:.0%} on {trade_date.isoformat()} "
+                    f"(fallback mismatches={mismatch_count})"
+                ),
+                affected_count=len(review_rows),
+                sample_uri=str(csv_path),
+            )
+        ]
+        if mismatch_count > 0:
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer3_fallback_mismatch",
+                    layer="layer3",
+                    severity="warning",
+                    message=(
+                        f"{mismatch_count} anomalous instrument(s) disagreed with fallback source "
+                        f"on raw close or adj[t]/adj[t-1] ratio on {trade_date.isoformat()}"
+                    ),
+                    affected_count=mismatch_count,
+                    sample_uri=str(csv_path),
+                )
+            )
+
+        return self._build_report_and_persist(
+            trade_date=trade_date,
+            layer="layer3",
+            checks=checks,
+            report_uri=str(csv_path),
+            persist_log=persist_log,
+        )
+
+    def check_date(
+        self,
+        trade_date: date,
+        *,
+        run_layer2: bool = True,
+        run_layer3: bool = False,
+        raise_on_blocker: bool = False,
+        raise_on_mismatch: bool = False,
+        persist_log: bool = True,
+    ) -> list[QualityReport]:
+        """Run configured quality layers for ``trade_date`` in sequence."""
+        reports: list[QualityReport] = [
+            self.run_layer1(
+                trade_date,
+                raise_on_blocker=raise_on_blocker,
+                persist_log=persist_log,
+            )
+        ]
+        if run_layer2:
+            reports.append(
+                self.run_layer2(
+                    trade_date,
+                    raise_on_mismatch=raise_on_mismatch,
+                    persist_log=persist_log,
+                )
+            )
+        if run_layer3:
+            reports.append(
+                self.run_layer3(
+                    trade_date,
+                    persist_log=persist_log,
+                )
+            )
+        return reports
+
+
+def run_layer1(
+    store: DataStore,
+    trade_date: date,
+    *,
+    sources_config: SourcesConfig | None = None,
+    artifacts_dir: Path | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    raise_on_blocker: bool = False,
+    persist_log: bool = True,
+) -> QualityReport:
+    """Convenience wrapper around ``DataQualityChecker.run_layer1()``."""
+    checker = DataQualityChecker(
+        store,
+        sources_config=sources_config,
+        artifacts_dir=artifacts_dir,
+        now_fn=now_fn,
+    )
+    return checker.run_layer1(
+        trade_date,
+        raise_on_blocker=raise_on_blocker,
+        persist_log=persist_log,
+    )
+
+
+def run_layer2(
+    store: DataStore,
+    trade_date: date,
+    *,
+    sources: Mapping[str, DataSource] | None = None,
+    sources_config: SourcesConfig | None = None,
+    artifacts_dir: Path | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    raise_on_mismatch: bool = False,
+    persist_log: bool = True,
+) -> QualityReport:
+    """Convenience wrapper around ``DataQualityChecker.run_layer2()``."""
+    checker = DataQualityChecker(
+        store,
+        sources=sources,
+        sources_config=sources_config,
+        artifacts_dir=artifacts_dir,
+        now_fn=now_fn,
+    )
+    return checker.run_layer2(
+        trade_date,
+        raise_on_mismatch=raise_on_mismatch,
+        persist_log=persist_log,
+    )
+
+
+def run_layer3(
+    store: DataStore,
+    trade_date: date,
+    *,
+    sources: Mapping[str, DataSource] | None = None,
+    sources_config: SourcesConfig | None = None,
+    artifacts_dir: Path | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    return_jump_threshold: float = 0.25,
+    ipo_grace_sessions: int = 5,
+    verify_sources: Sequence[str] | None = None,
+    persist_log: bool = True,
+) -> QualityReport:
+    """Convenience wrapper around ``DataQualityChecker.run_layer3()``."""
+    checker = DataQualityChecker(
+        store,
+        sources=sources,
+        sources_config=sources_config,
+        artifacts_dir=artifacts_dir,
+        now_fn=now_fn,
+    )
+    return checker.run_layer3(
+        trade_date,
+        return_jump_threshold=return_jump_threshold,
+        ipo_grace_sessions=ipo_grace_sessions,
+        verify_sources=verify_sources,
+        persist_log=persist_log,
+    )
+
+
+__all__ = [
+    "AdjRatioComparison",
+    "CheckSeverity",
+    "DataQualityChecker",
+    "Layer3AdjRatioStatus",
+    "Layer3CloseStatus",
+    "Layer3Conclusion",
+    "compare_adj_ratios",
+    "compute_availability",
+    "run_layer1",
+    "run_layer2",
+    "run_layer3",
+]
