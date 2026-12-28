@@ -1,0 +1,9 @@
+{
+  "Y": [
+    {"ts_code": "600000.SH", "l1_name": "银行", "in_date": "20140221", "out_date": null},
+    {"ts_code": "300750.SZ", "l1_name": "电力设备", "in_date": "20200701", "out_date": null}
+  ],
+  "N": [
+    {"ts_code": "300750.SZ", "l1_name": "汽车", "in_date": "20180611", "out_date": "20200630"}
+  ]
+}
