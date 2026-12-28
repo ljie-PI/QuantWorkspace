@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -118,23 +119,70 @@ def _parse_date(raw: str) -> date:
     )
 
 
-def _parse_float(raw: str | None, *, field_name: str, allow_empty: bool = False) -> float | None:
+def _parse_and_check_trade_date(
+    raw_date: str,
+    *,
+    expected_date: date | None,
+    source_file: str,
+) -> date:
+    row_date = _parse_date(raw_date)
+    if expected_date is not None and row_date != expected_date:
+        raise QuantError(
+            code=DATA_QUALITY_BLOCKER,
+            message=(
+                f"trade_date mismatch in {source_file}: "
+                f"expected {expected_date}, got {row_date}"
+            ),
+            details={
+                "source_file": source_file,
+                "expected_date": str(expected_date),
+                "actual_date": str(row_date),
+            },
+        )
+    return row_date
+
+
+def _parse_tick_trade_date(ts_str: str, *, fallback_date: date) -> date:
+    text = ts_str.strip()
+    if not text:
+        return fallback_date
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return _parse_date(text)
+    if dt.tzinfo is not None:
+        return dt.astimezone(SHANGHAI_TZ).date()
+    return dt.date()
+
+
+def _parse_required_float(raw: str | None, *, field_name: str) -> float:
     if raw is None or raw.strip() == "":
-        if allow_empty:
-            return None
         raise QuantError(
             code=DATA_QUALITY_BLOCKER,
             message=f"missing required numeric field {field_name!r} in QMT CSV",
             details={"field": field_name},
         )
     try:
-        return float(raw.strip())
+        val = float(raw.strip())
     except ValueError as exc:
         raise QuantError(
             code=DATA_QUALITY_BLOCKER,
             message=f"invalid numeric value for {field_name!r}: {raw!r}",
             details={"field": field_name, "value": raw},
         ) from exc
+    if not math.isfinite(val):
+        raise QuantError(
+            code=DATA_QUALITY_BLOCKER,
+            message=f"non-finite numeric value for {field_name!r}: {raw!r}",
+            details={"field": field_name, "value": raw},
+        )
+    return val
+
+
+def _parse_optional_float(raw: str | None, *, field_name: str) -> float | None:
+    if raw is None or raw.strip() == "":
+        return None
+    return _parse_required_float(raw, field_name=field_name)
 
 
 def _parse_bool(raw: str | None) -> bool:
@@ -318,7 +366,7 @@ class QmtExportDataSource:
             details={"source": self.name, "endpoint": endpoint},
         )
 
-    def _convert_volume_and_validate_avg_price(
+    def _validate_volume_and_avg_price(
         self,
         records: list[dict[str, Any]],
         *,
@@ -402,6 +450,48 @@ class QmtExportDataSource:
                 details={"source_file": source_file, "qmt_code": raw_code},
             ) from exc
 
+    def _build_bar_dataframe(
+        self,
+        raw_rows: list[dict[str, str]],
+        *,
+        source_file: str,
+        close_field: str,
+        row_date_fn: Callable[[dict[str, str]], date],
+    ) -> pd.DataFrame:
+        multiplier = self._volume_multiplier
+        records: list[dict[str, Any]] = []
+        for row in raw_rows:
+            row_date = row_date_fn(row)
+            open_p = _parse_required_float(row.get("open"), field_name="open")
+            high_p = _parse_required_float(row.get("high"), field_name="high")
+            low_p = _parse_required_float(row.get("low"), field_name="low")
+            close_p = _parse_required_float(row.get(close_field), field_name=close_field)
+            pre_close_p = _parse_optional_float(row.get("pre_close"), field_name="pre_close")
+            raw_vol = _parse_required_float(row.get("volume"), field_name="volume")
+            amount = _parse_required_float(row.get("amount"), field_name="amount")
+
+            records.append(
+                {
+                    "trade_date": row_date,
+                    "instrument_id": self._normalize_instrument(
+                        row["qmt_code"], source_file=source_file
+                    ),
+                    "open": open_p,
+                    "high": high_p,
+                    "low": low_p,
+                    "close": close_p,
+                    "pre_close": pre_close_p,
+                    "volume_shares": round(raw_vol * multiplier),
+                    "turnover_cny": amount,
+                    "source": self.name,
+                }
+            )
+
+        self._validate_volume_and_avg_price(records, source_file=source_file)
+        if not records:
+            return _empty_df(DAILY_COLUMNS)
+        return pd.DataFrame(records, columns=list(DAILY_COLUMNS))
+
     def _load_daily_csv(
         self,
         daily_path: Path,
@@ -426,61 +516,14 @@ class QmtExportDataSource:
         if parsed is None:
             return None
         raw_rows, _fin = parsed
-
-        multiplier = self._volume_multiplier
-        records: list[dict[str, Any]] = []
-        for row in raw_rows:
-            row_date = _parse_date(row["trade_date"])
-            if expected_date is not None and row_date != expected_date:
-                raise QuantError(
-                    code=DATA_QUALITY_BLOCKER,
-                    message=(
-                        f"trade_date mismatch in {daily_path.name}: "
-                        f"expected {expected_date}, got {row_date}"
-                    ),
-                    details={
-                        "source_file": daily_path.name,
-                        "expected_date": str(expected_date),
-                        "actual_date": str(row_date),
-                    },
-                )
-            open_p = _parse_float(row["open"], field_name="open")
-            high_p = _parse_float(row["high"], field_name="high")
-            low_p = _parse_float(row["low"], field_name="low")
-            close_p = _parse_float(row["close"], field_name="close")
-            pre_close_p = _parse_float(
-                row.get("pre_close"), field_name="pre_close", allow_empty=True
-            )
-            raw_vol = _parse_float(row["volume"], field_name="volume")
-            amount = _parse_float(row["amount"], field_name="amount")
-            assert open_p is not None
-            assert high_p is not None
-            assert low_p is not None
-            assert close_p is not None
-            assert raw_vol is not None
-            assert amount is not None
-
-            records.append(
-                {
-                    "trade_date": row_date,
-                    "instrument_id": self._normalize_instrument(
-                        row["qmt_code"], source_file=daily_path.name
-                    ),
-                    "open": open_p,
-                    "high": high_p,
-                    "low": low_p,
-                    "close": close_p,
-                    "pre_close": pre_close_p,
-                    "volume_shares": round(raw_vol * multiplier),
-                    "turnover_cny": amount,
-                    "source": self.name,
-                }
-            )
-
-        self._convert_volume_and_validate_avg_price(records, source_file=daily_path.name)
-        if not records:
-            return _empty_df(DAILY_COLUMNS)
-        return pd.DataFrame(records, columns=list(DAILY_COLUMNS))
+        return self._build_bar_dataframe(
+            raw_rows,
+            source_file=daily_path.name,
+            close_field="close",
+            row_date_fn=lambda r: _parse_and_check_trade_date(
+                r["trade_date"], expected_date=expected_date, source_file=daily_path.name
+            ),
+        )
 
     def _load_tick_snapshot_csv(self, tick_path: Path) -> pd.DataFrame | None:
         parsed = _read_verified_csv(
@@ -525,49 +568,36 @@ class QmtExportDataSource:
                 },
             )
 
-        multiplier = self._volume_multiplier
         fallback_date = snapshot_ts.astimezone(SHANGHAI_TZ).date()
-        records: list[dict[str, Any]] = []
-        for row in raw_rows:
-            ts_str = row.get("ts", "").strip()
-            row_date = _parse_date(ts_str) if ts_str else fallback_date
-            open_p = _parse_float(row["open"], field_name="open")
-            high_p = _parse_float(row["high"], field_name="high")
-            low_p = _parse_float(row["low"], field_name="low")
-            last_p = _parse_float(row["last_price"], field_name="last_price")
-            pre_close_p = _parse_float(
-                row.get("pre_close"), field_name="pre_close", allow_empty=True
-            )
-            raw_vol = _parse_float(row["volume"], field_name="volume")
-            amount = _parse_float(row["amount"], field_name="amount")
-            assert open_p is not None
-            assert high_p is not None
-            assert low_p is not None
-            assert last_p is not None
-            assert raw_vol is not None
-            assert amount is not None
+        return self._build_bar_dataframe(
+            raw_rows,
+            source_file=tick_path.name,
+            close_field="last_price",
+            row_date_fn=lambda r: _parse_tick_trade_date(
+                r.get("ts", ""), fallback_date=fallback_date
+            ),
+        )
 
-            records.append(
-                {
-                    "trade_date": row_date,
-                    "instrument_id": self._normalize_instrument(
-                        row["qmt_code"], source_file=tick_path.name
-                    ),
-                    "open": open_p,
-                    "high": high_p,
-                    "low": low_p,
-                    "close": last_p,
-                    "pre_close": pre_close_p,
-                    "volume_shares": round(raw_vol * multiplier),
-                    "turnover_cny": amount,
-                    "source": self.name,
-                }
-            )
+    def _load_market_spot_with_source(
+        self,
+        *,
+        now: datetime,
+    ) -> tuple[pd.DataFrame, str] | None:
+        if self.export_dir is None or not self.export_dir.is_dir():
+            return None
 
-        self._convert_volume_and_validate_avg_price(records, source_file=tick_path.name)
-        if not records:
-            return _empty_df(DAILY_COLUMNS)
-        return pd.DataFrame(records, columns=list(DAILY_COLUMNS))
+        today = now.astimezone(SHANGHAI_TZ).date()
+        today_daily_path = self.export_dir / f"qmt_daily_{today.strftime('%Y%m%d')}.csv"
+        today_daily = self._load_daily_csv(today_daily_path, expected_date=today)
+        if today_daily is not None:
+            return today_daily, f"today_daily={today_daily_path.name}"
+
+        tick_path = self.export_dir / "qmt_tick_snapshot.csv"
+        tick_df = self._load_tick_snapshot_csv(tick_path)
+        if tick_df is not None:
+            return tick_df, f"tick_snapshot={tick_path.name}"
+
+        return None
 
     def _find_latest_export(
         self,
@@ -583,18 +613,99 @@ class QmtExportDataSource:
             if self.config.require_fin_marker:
                 match = fin_pattern.match(entry.name)
                 if match:
-                    d = _parse_date(match.group(1))
+                    try:
+                        d = _parse_date(match.group(1))
+                    except QuantError:
+                        continue
                     csv_path = self.export_dir / entry.name[:-4]
                     candidates.append((d, csv_path))
             else:
                 match = csv_pattern.match(entry.name)
                 if match:
-                    d = _parse_date(match.group(1))
+                    try:
+                        d = _parse_date(match.group(1))
+                    except QuantError:
+                        continue
                     candidates.append((d, entry))
         if not candidates:
             return None
         candidates.sort(key=lambda item: item[0], reverse=True)
         return candidates[0]
+
+    def _probe_stk_limit_file(
+        self,
+        csv_path: Path,
+        *,
+        label: str,
+        now: datetime,
+        meta_note: str,
+    ) -> EndpointCapability:
+        try:
+            parsed = _read_verified_csv(
+                csv_path,
+                required_columns=("qmt_code", "trade_date", "up_limit", "down_limit"),
+                require_fin_marker=self.config.require_fin_marker,
+            )
+            if parsed is None:
+                return EndpointCapability(
+                    status="unavailable",
+                    note=f"no finalized {csv_path.name} ({meta_note})",
+                )
+            rows = parsed[0]
+            valid_limit_rows = 0
+            for row in rows:
+                up = _parse_optional_float(row.get("up_limit"), field_name="up_limit")
+                down = _parse_optional_float(row.get("down_limit"), field_name="down_limit")
+                if up is not None and down is not None:
+                    valid_limit_rows += 1
+            if valid_limit_rows == 0:
+                return EndpointCapability(
+                    status="unavailable",
+                    note=(
+                        f"{label}={csv_path.name} has no non-empty up_limit/down_limit values "
+                        f"({meta_note})"
+                    ),
+                )
+            return EndpointCapability(
+                status="verified",
+                verified_at=now,
+                note=f"{label}={csv_path.name} ({valid_limit_rows} limit rows; {meta_note})",
+            )
+        except QuantError as exc:
+            return EndpointCapability(
+                status="unavailable",
+                note=f"stk_limit verification failed ({csv_path.name}): {exc.message}",
+            )
+
+    def _probe_suspend_file(
+        self,
+        csv_path: Path,
+        *,
+        label: str,
+        now: datetime,
+        meta_note: str,
+    ) -> EndpointCapability:
+        try:
+            parsed = _read_verified_csv(
+                csv_path,
+                required_columns=("qmt_code", "trade_date", "is_suspended"),
+                require_fin_marker=self.config.require_fin_marker,
+            )
+            if parsed is None:
+                return EndpointCapability(
+                    status="unavailable",
+                    note=f"no finalized {csv_path.name} ({meta_note})",
+                )
+            return EndpointCapability(
+                status="verified",
+                verified_at=now,
+                note=f"{label}={csv_path.name} ({len(parsed[0])} rows; {meta_note})",
+            )
+        except QuantError as exc:
+            return EndpointCapability(
+                status="unavailable",
+                note=f"suspend verification failed ({csv_path.name}): {exc.message}",
+            )
 
     def probe(self) -> dict[str, EndpointCapability]:
         """Inspect QMT export directory, ``qmt_meta.json`` heartbeat, and latest ``.fin`` files."""
@@ -663,42 +774,31 @@ class QmtExportDataSource:
                     note=f"daily verification failed ({daily_path.name}): {exc.message}",
                 )
 
-        # 2. Verify latest preopen export (or fallback to valid daily) for stk_limit & suspend
-        preopen_cap = EndpointCapability(
+        # 2. Verify stk_limit and suspend independently (prefer preopen, fallback to valid daily)
+        stk_limit_cap = EndpointCapability(
+            status="unavailable",
+            note=f"no finalized qmt_preopen_*.csv or qmt_daily_*.csv ({meta_note})",
+        )
+        suspend_cap = EndpointCapability(
             status="unavailable",
             note=f"no finalized qmt_preopen_*.csv or qmt_daily_*.csv ({meta_note})",
         )
         latest_preopen = self._find_latest_export(_PREOPEN_FIN_RE, _PREOPEN_CSV_RE)
         if latest_preopen is not None:
             _pre_date, preopen_path = latest_preopen
-            try:
-                parsed_pre = _read_verified_csv(
-                    preopen_path,
-                    required_columns=(
-                        "qmt_code",
-                        "trade_date",
-                        "up_limit",
-                        "down_limit",
-                        "is_suspended",
-                    ),
-                    require_fin_marker=self.config.require_fin_marker,
-                )
-                if parsed_pre is not None:
-                    preopen_cap = EndpointCapability(
-                        status="verified",
-                        verified_at=now,
-                        note=f"latest={preopen_path.name} ({len(parsed_pre[0])} rows; {meta_note})",
-                    )
-            except QuantError as exc:
-                preopen_cap = EndpointCapability(
-                    status="unavailable",
-                    note=f"preopen verification failed ({preopen_path.name}): {exc.message}",
-                )
+            stk_limit_cap = self._probe_stk_limit_file(
+                preopen_path, label="latest", now=now, meta_note=meta_note
+            )
+            suspend_cap = self._probe_suspend_file(
+                preopen_path, label="latest", now=now, meta_note=meta_note
+            )
         elif daily_valid and latest_daily is not None:
-            preopen_cap = EndpointCapability(
-                status="verified",
-                verified_at=now,
-                note=f"fallback={latest_daily[1].name} ({meta_note})",
+            daily_fallback_path = latest_daily[1]
+            stk_limit_cap = self._probe_stk_limit_file(
+                daily_fallback_path, label="fallback", now=now, meta_note=meta_note
+            )
+            suspend_cap = self._probe_suspend_file(
+                daily_fallback_path, label="fallback", now=now, meta_note=meta_note
             )
 
         # 3. Verify market_spot (today's daily or fresh intraday tick snapshot)
@@ -707,27 +807,14 @@ class QmtExportDataSource:
             note=f"no today daily or fresh tick snapshot ({meta_note})",
         )
         try:
-            today = now.astimezone(SHANGHAI_TZ).date()
-            today_daily_path = self.export_dir / f"qmt_daily_{today.strftime('%Y%m%d')}.csv"
-            today_daily = self._load_daily_csv(today_daily_path, expected_date=today)
-            if today_daily is not None:
+            spot_loaded = self._load_market_spot_with_source(now=now)
+            if spot_loaded is not None:
+                spot_df, spot_label = spot_loaded
                 spot_cap = EndpointCapability(
                     status="verified",
                     verified_at=now,
-                    note=(
-                        f"today_daily={today_daily_path.name} "
-                        f"({len(today_daily)} rows; {meta_note})"
-                    ),
+                    note=f"{spot_label} ({len(spot_df)} rows; {meta_note})",
                 )
-            else:
-                tick_path = self.export_dir / "qmt_tick_snapshot.csv"
-                tick_df = self._load_tick_snapshot_csv(tick_path)
-                if tick_df is not None:
-                    spot_cap = EndpointCapability(
-                        status="verified",
-                        verified_at=now,
-                        note=f"tick_snapshot={tick_path.name} ({len(tick_df)} rows; {meta_note})",
-                    )
         except QuantError as exc:
             spot_cap = EndpointCapability(
                 status="unavailable",
@@ -736,8 +823,8 @@ class QmtExportDataSource:
 
         return {
             "daily": daily_cap,
-            "stk_limit": preopen_cap,
-            "suspend": preopen_cap.model_copy(),
+            "stk_limit": stk_limit_cap,
+            "suspend": suspend_cap,
             "market_spot": spot_cap,
         }
 
@@ -788,20 +875,11 @@ class QmtExportDataSource:
 
         records: list[dict[str, Any]] = []
         for row in raw_rows:
-            row_date = _parse_date(row["trade_date"])
-            if row_date != trade_date:
-                raise QuantError(
-                    code=DATA_QUALITY_BLOCKER,
-                    message=(
-                        f"trade_date mismatch in {source_file}: "
-                        f"expected {trade_date}, got {row_date}"
-                    ),
-                    details={"source_file": source_file},
-                )
-            up_limit = _parse_float(row.get("up_limit"), field_name="up_limit", allow_empty=True)
-            down_limit = _parse_float(
-                row.get("down_limit"), field_name="down_limit", allow_empty=True
+            row_date = _parse_and_check_trade_date(
+                row["trade_date"], expected_date=trade_date, source_file=source_file
             )
+            up_limit = _parse_optional_float(row.get("up_limit"), field_name="up_limit")
+            down_limit = _parse_optional_float(row.get("down_limit"), field_name="down_limit")
             if up_limit is None or down_limit is None:
                 continue
             records.append(
@@ -830,16 +908,9 @@ class QmtExportDataSource:
 
         records: list[dict[str, Any]] = []
         for row in raw_rows:
-            row_date = _parse_date(row["trade_date"])
-            if row_date != trade_date:
-                raise QuantError(
-                    code=DATA_QUALITY_BLOCKER,
-                    message=(
-                        f"trade_date mismatch in {source_file}: "
-                        f"expected {trade_date}, got {row_date}"
-                    ),
-                    details={"source_file": source_file},
-                )
+            row_date = _parse_and_check_trade_date(
+                row["trade_date"], expected_date=trade_date, source_file=source_file
+            )
             if not _parse_bool(row.get("is_suspended")):
                 continue
             records.append(
@@ -857,21 +928,10 @@ class QmtExportDataSource:
         return pd.DataFrame(records, columns=list(SUSPEND_COLUMNS))
 
     def fetch_market_spot_snapshot(self) -> pd.DataFrame:
-        if self.export_dir is None or not self.export_dir.is_dir():
+        loaded = self._load_market_spot_with_source(now=self._clock())
+        if loaded is None:
             return _empty_df(DAILY_COLUMNS)
-
-        today = self._clock().astimezone(SHANGHAI_TZ).date()
-        today_daily_path = self.export_dir / f"qmt_daily_{today.strftime('%Y%m%d')}.csv"
-        today_daily = self._load_daily_csv(today_daily_path, expected_date=today)
-        if today_daily is not None:
-            return today_daily
-
-        tick_path = self.export_dir / "qmt_tick_snapshot.csv"
-        tick_df = self._load_tick_snapshot_csv(tick_path)
-        if tick_df is not None:
-            return tick_df
-
-        return _empty_df(DAILY_COLUMNS)
+        return loaded[0]
 
     # -- Unsupported DataSource endpoints (strictly SOURCE_UNSUPPORTED) ------
 

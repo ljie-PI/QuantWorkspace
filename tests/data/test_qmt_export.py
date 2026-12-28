@@ -6,6 +6,7 @@ import ast
 import csv
 import hashlib
 import json
+import os
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -365,7 +366,19 @@ def test_exporter_init_registers_timers_writes_meta_and_handlebar_is_noop(
 ) -> None:
     from qw.data.sources import qmt_exporter_script as exporter
 
-    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(tmp_path))
+    isolated_home = tmp_path / "isolated_home"
+    isolated_script = tmp_path / "isolated_script"
+    out_dir = tmp_path / "env_out"
+    isolated_home.mkdir()
+    isolated_script.mkdir()
+
+    monkeypatch.setattr(os.path, "expanduser", lambda p: str(isolated_home))
+    monkeypatch.setattr(
+        exporter,
+        "_resolve_script_dir",
+        lambda script_dir=None: str(isolated_script) if script_dir is None else script_dir,
+    )
+    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(out_dir))
     ctx = _make_sample_context()
 
     exporter.init(ctx)
@@ -376,7 +389,7 @@ def test_exporter_init_registers_timers_writes_meta_and_handlebar_is_noop(
     assert "export_daily_callback" in timer_funcs
     assert "export_tick_snapshot_callback" not in timer_funcs
 
-    meta_path = tmp_path / "qmt_meta.json"
+    meta_path = out_dir / "qmt_meta.json"
     _assert_valid_fin(meta_path, expected_rows=None)
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     assert meta["python_version"] == sys.version
@@ -1020,3 +1033,312 @@ def test_exporter_callbacks_and_adapter_env_resolution(tmp_path: Path) -> None:
     caps_bad_meta = source.probe()
     for cap in caps_bad_meta.values():
         assert cap.status == "unavailable"
+
+
+def test_exporter_nan_inf_fallback_whitespace_sectors_epoch_ts_and_non_int_status(
+    tmp_path: Path,
+) -> None:
+    from qw.data.sources import qmt_exporter_script as exporter
+
+    # C4: whitespace-only sectors list falls back to DEFAULT_SECTORS
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "qmt_bridge_config.json").write_text(
+        json.dumps({"export_dir": str(tmp_path), "sectors": ["  ", ""]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    loaded_cfg = exporter.load_bridge_config(script_dir=str(cfg_dir), home_dir=str(cfg_dir), env={})
+    assert loaded_cfg["sectors"] == ["沪深A股"]
+
+    # HV-2/C1: DataFrame with NaN/Inf in preClose falls back to detail["pre_close"]
+    # JC-8: non-integer InstrumentStatus ("SUSPENDED") falls back to _parse_bool_flag
+    # JC-8: all-digit epoch string in tick timetag formats to +08:00 ISO-8601
+    df_with_nan = pd.DataFrame(
+        [
+            {
+                "open": 10.0,
+                "high": 10.5,
+                "low": 9.8,
+                "close": 10.2,
+                "volume": 1000,
+                "amount": 1_015_000.0,
+                "preClose": float("nan"),
+            }
+        ],
+        index=["20260706"],
+    )
+    ctx = FakeContextInfo(
+        sector_stocks={"沪深A股": ["600000.SH", "000001.SZ"]},
+        instrument_details={
+            "600000.SH": {
+                "PreClose": 9.9,
+                "UpStopPrice": 10.89,
+                "DownStopPrice": 8.91,
+                "InstrumentStatus": 0,
+            },
+            "000001.SZ": {
+                "PreClose": float("inf"),
+                "UpStopPrice": 22.0,
+                "DownStopPrice": 18.0,
+                "InstrumentStatus": "SUSPENDED",
+            },
+        },
+        market_data={"600000.SH": df_with_nan},
+        full_ticks={
+            "600000.SH": {
+                "timetag": "1783304100000",  # epoch ms as all-digit string
+                "lastPrice": 10.18,
+                "open": 10.0,
+                "high": 10.3,
+                "low": 9.95,
+                "lastClose": 9.9,
+                "volume": 500,
+                "amount": 507_500.0,
+                "bidPrice": [float("nan")],
+                "askPrice": [10.18],
+                "stockStatus": 0,
+            }
+        },
+    )
+    cfg = {
+        "export_dir": str(tmp_path),
+        "sectors": ["沪深A股"],
+        "volume_unit": "lot",
+        "enable_intraday_tick": True,
+        "terminal_version": "QMT-3.6.test",
+    }
+
+    preopen_path = Path(exporter.export_preopen(ctx, trade_date="20260706", config=cfg))
+    with preopen_path.open("r", encoding="utf-8", newline="") as fh:
+        preopen_by_code = {r["qmt_code"]: r for r in csv.DictReader(fh)}
+    assert preopen_by_code["000001.SZ"]["pre_close"] == ""
+    assert preopen_by_code["000001.SZ"]["is_suspended"] == "true"
+
+    daily_path = Path(exporter.export_daily(ctx, trade_date="20260706", config=cfg))
+    with daily_path.open("r", encoding="utf-8", newline="") as fh:
+        daily_rows = list(csv.DictReader(fh))
+    assert daily_rows[0]["pre_close"] == "9.9"
+
+    tick_path = Path(exporter.export_tick_snapshot(ctx, config=cfg))
+    with tick_path.open("r", encoding="utf-8", newline="") as fh:
+        tick_rows = list(csv.DictReader(fh))
+    assert tick_rows[0]["ts"].endswith("+08:00")
+    assert tick_rows[0]["ts"].startswith("2026-07-06T")
+    assert tick_rows[0]["bid1"] == ""
+    assert float(tick_rows[0]["ask1"]) == pytest.approx(10.18)
+
+
+@pytest.mark.parametrize("bad_value", ["nan", "NaN", "inf", "-inf", "Infinity"])
+def test_adapter_rejects_non_finite_floats_in_daily_and_optional_fields(
+    tmp_path: Path, bad_value: str
+) -> None:
+    from qw.data.sources import qmt_exporter_script as exporter
+    from qw.data.sources.qmt_export import QmtExportDataSource
+
+    # 1. Non-finite required field (close) in daily CSV
+    daily_csv = (
+        "qmt_code,trade_date,open,high,low,close,pre_close,volume,amount,"
+        "up_limit,down_limit,is_suspended\n"
+        f"600000.SH,20260706,10.0,10.5,9.8,{bad_value},9.9,1000,1015000.0,10.89,8.91,false\n"
+    ).encode()
+    exporter.write_atomic_with_fin(
+        str(tmp_path / "qmt_daily_20260706.csv"),
+        daily_csv,
+        rows=1,
+    )
+    source = QmtExportDataSource(export_dir=tmp_path)
+    with pytest.raises(QuantError) as exc_req:
+        source.fetch_daily_by_date(date(2026, 7, 6))
+    assert exc_req.value.code == DATA_QUALITY_BLOCKER
+    assert "non-finite" in exc_req.value.message.lower()
+
+    # 2. Non-finite optional field (pre_close) in daily CSV
+    daily_opt_csv = (
+        "qmt_code,trade_date,open,high,low,close,pre_close,volume,amount,"
+        "up_limit,down_limit,is_suspended\n"
+        f"600000.SH,20260707,10.0,10.5,9.8,10.2,{bad_value},1000,1015000.0,10.89,8.91,false\n"
+    ).encode()
+    exporter.write_atomic_with_fin(
+        str(tmp_path / "qmt_daily_20260707.csv"),
+        daily_opt_csv,
+        rows=1,
+    )
+    with pytest.raises(QuantError) as exc_opt:
+        source.fetch_daily_by_date(date(2026, 7, 7))
+    assert exc_opt.value.code == DATA_QUALITY_BLOCKER
+    assert "non-finite" in exc_opt.value.message.lower()
+
+    # 3. Non-finite optional field (up_limit) in preopen CSV
+    preopen_csv = (
+        "qmt_code,trade_date,pre_close,up_limit,down_limit,instrument_status,is_suspended\n"
+        f"600000.SH,20260706,9.9,{bad_value},8.91,0,false\n"
+    ).encode()
+    exporter.write_atomic_with_fin(
+        str(tmp_path / "qmt_preopen_20260706.csv"),
+        preopen_csv,
+        rows=1,
+    )
+    with pytest.raises(QuantError) as exc_limit:
+        source.fetch_stk_limit_by_date(date(2026, 7, 6))
+    assert exc_limit.value.code == DATA_QUALITY_BLOCKER
+    assert "non-finite" in exc_limit.value.message.lower()
+
+
+def test_adapter_probe_skips_malformed_date_filenames_without_crashing(tmp_path: Path) -> None:
+    from qw.data.sources import qmt_exporter_script as exporter
+    from qw.data.sources.qmt_export import QmtExportDataSource
+
+    cfg = {
+        "export_dir": str(tmp_path),
+        "sectors": ["沪深A股"],
+        "volume_unit": "lot",
+        "enable_intraday_tick": False,
+        "terminal_version": "QMT-3.6.test",
+    }
+    ctx = _make_sample_context()
+    exporter.export_daily(ctx, trade_date="20260706", config=cfg)
+    exporter.export_preopen(ctx, trade_date="20260706", config=cfg)
+
+    # Stray invalid calendar dates that look newer lexically than 20260706
+    (tmp_path / "qmt_daily_20260230.csv.fin").write_text("{}", encoding="utf-8")
+    (tmp_path / "qmt_preopen_20269999.csv.fin").write_text("{}", encoding="utf-8")
+
+    fixed_now = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
+    source = QmtExportDataSource(export_dir=tmp_path, clock=lambda: fixed_now)
+    caps = source.probe()
+    assert caps["daily"].status == "verified"
+    assert caps["stk_limit"].status == "verified"
+    assert caps["suspend"].status == "verified"
+
+
+def test_adapter_probe_daily_fallback_checks_stk_limit_and_suspend_columns_independently(
+    tmp_path: Path,
+) -> None:
+    from qw.data.sources import qmt_exporter_script as exporter
+    from qw.data.sources.qmt_export import QmtExportDataSource
+
+    # Case 1: export_daily_history produces daily CSV with empty up_limit/down_limit
+    hist_dir = tmp_path / "history_only"
+    ctx_hist = FakeContextInfo(
+        sector_stocks={"沪深A股": ["600000.SH"]},
+        instrument_details={},
+        market_data={
+            "600000.SH": {
+                "20260706": {
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.8,
+                    "close": 10.2,
+                    "volume": 1000,
+                    "amount": 1_015_000.0,
+                    "preClose": 9.9,
+                }
+            }
+        },
+    )
+    exporter.export_daily_history(
+        ctx_hist,
+        start_time="20260706",
+        end_time="20260706",
+        count=1,
+        config={
+            "export_dir": str(hist_dir),
+            "sectors": ["沪深A股"],
+            "volume_unit": "lot",
+            "enable_intraday_tick": False,
+            "terminal_version": "QMT-3.6.test",
+        },
+    )
+    fixed_now = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
+    hist_caps = QmtExportDataSource(export_dir=hist_dir, clock=lambda: fixed_now).probe()
+    assert hist_caps["daily"].status == "verified"
+    assert hist_caps["stk_limit"].status == "unavailable"
+    assert hist_caps["suspend"].status == "verified"
+
+    # Case 2: daily CSV missing up_limit/down_limit AND is_suspended columns completely
+    minimal_dir = tmp_path / "minimal_daily"
+    minimal_csv = (
+        b"qmt_code,trade_date,open,high,low,close,pre_close,volume,amount\n"
+        b"600000.SH,20260706,10.0,10.5,9.8,10.2,9.9,1000,1015000.0\n"
+    )
+    exporter.write_atomic_with_fin(
+        str(minimal_dir / "qmt_daily_20260706.csv"),
+        minimal_csv,
+        rows=1,
+    )
+    minimal_caps = QmtExportDataSource(export_dir=minimal_dir, clock=lambda: fixed_now).probe()
+    assert minimal_caps["daily"].status == "verified"
+    assert minimal_caps["stk_limit"].status == "unavailable"
+    assert minimal_caps["suspend"].status == "unavailable"
+
+
+def test_exporter_atomic_write_sequence_fsync_replace_and_tmp_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qw.data.sources import qmt_exporter_script as exporter
+
+    events: list[tuple[str, str]] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def spy_fsync(fd: int) -> None:
+        events.append(("fsync", str(fd)))
+        real_fsync(fd)
+
+    def spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        src_name = Path(src).name
+        dst_name = Path(dst).name
+        events.append(("replace", f"{src_name}->{dst_name}"))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    monkeypatch.setattr(os, "replace", spy_replace)
+
+    target = tmp_path / "sample.csv"
+    exporter.write_atomic_with_fin(str(target), b"a,b\n1,2\n", rows=1)
+
+    assert len(events) == 4
+    assert events[0][0] == "fsync"
+    assert events[1] == ("replace", ".tmp-sample.csv->sample.csv")
+    assert events[2][0] == "fsync"
+    assert events[3] == ("replace", ".tmp-sample.csv.fin->sample.csv.fin")
+
+    # Failure during replace cleans up .tmp-* file
+    def failing_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    fail_target = tmp_path / "fail.csv"
+    with pytest.raises(OSError, match="simulated replace failure"):
+        exporter.atomic_write_bytes(str(fail_target), b"partial")
+    assert not (tmp_path / ".tmp-fail.csv").exists()
+    assert not fail_target.exists()
+
+
+def test_adapter_tick_snapshot_converts_non_shanghai_iso_offset_to_shanghai_date(
+    tmp_path: Path,
+) -> None:
+    from qw.data.sources import qmt_exporter_script as exporter
+    from qw.data.sources.qmt_export import QmtExportDataSource
+
+    # 2026-07-05T18:30:00+00:00 is 2026-07-06T02:30:00+08:00 in Asia/Shanghai!
+    tick_csv = (
+        b"qmt_code,ts,last_price,open,high,low,pre_close,volume,amount,bid1,ask1,stock_status\n"
+        b"600000.SH,2026-07-05T18:30:00+00:00,10.18,10.0,10.3,9.95,9.9,500,507500.0,"
+        b"10.17,10.18,0\n"
+    )
+    exported_at = datetime(2026, 7, 6, 2, 30, 10, tzinfo=SHANGHAI_TZ)
+    exporter.write_atomic_with_fin(
+        str(tmp_path / "qmt_tick_snapshot.csv"),
+        tick_csv,
+        rows=1,
+        exported_at=exported_at.isoformat(),
+    )
+
+    source = QmtExportDataSource(
+        export_dir=tmp_path,
+        clock=lambda: exported_at + timedelta(seconds=15),
+    )
+    spot = source.fetch_market_spot_snapshot()
+    assert len(spot) == 1
+    assert spot.iloc[0]["trade_date"] == date(2026, 7, 6)

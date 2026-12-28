@@ -151,6 +151,8 @@ def load_bridge_config(script_dir=None, home_dir=None, env=None):
     raw_sectors = sidecar_data.get("sectors")
     if isinstance(raw_sectors, list) and raw_sectors:
         sectors = [str(item).strip() for item in raw_sectors if str(item).strip()]
+        if not sectors:
+            sectors = list(DEFAULT_SECTORS)
     else:
         sectors = list(DEFAULT_SECTORS)
 
@@ -250,9 +252,27 @@ def _get_active_config(ContextInfo, config=None):
     loaded = load_bridge_config()
     try:
         ContextInfo._qw_bridge_config = loaded
-    except Exception:
+    except (AttributeError, TypeError):
         pass
     return loaded
+
+
+def _write_csv_export_and_meta(ContextInfo, cfg, filename, columns, rows):
+    """Atomically write CSV + ``.fin`` marker and update ``qmt_meta.json`` heartbeat."""
+    target_path = os.path.join(cfg["export_dir"], filename)
+    now_iso = _format_iso(_now_shanghai())
+    terminal_version = _resolve_terminal_version(ContextInfo, cfg)
+    raw_bytes = _encode_csv(columns, rows)
+    write_atomic_with_fin(
+        target_path,
+        raw_bytes,
+        rows=len(rows),
+        producer=PRODUCER,
+        terminal_version=terminal_version,
+        exported_at=now_iso,
+    )
+    write_qmt_meta(ContextInfo, config=cfg, exported_at=now_iso)
+    return target_path
 
 
 def write_qmt_meta(ContextInfo, config=None, exported_at=None):
@@ -294,9 +314,29 @@ def get_sector_codes(ContextInfo, sectors):
     return codes
 
 
+def _is_missing_value(val):
+    if val is None:
+        return True
+    try:
+        if val != val:
+            return True
+    except (TypeError, ValueError):
+        return True
+    if isinstance(val, float) and (val == float("inf") or val == float("-inf")):
+        return True
+    if not isinstance(val, (str, bytes, bool, int, list, tuple, dict, set)):
+        try:
+            fval = float(val)
+            if fval != fval or fval == float("inf") or fval == float("-inf"):
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
 def _first_present(mapping, keys, default=""):
     for key in keys:
-        if key in mapping and mapping[key] is not None:
+        if key in mapping and not _is_missing_value(mapping[key]):
             return mapping[key]
     return default
 
@@ -305,9 +345,9 @@ def _parse_bool_flag(value):
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
-        return value != 0
+        return not _is_missing_value(value) and value != 0
     text = str(value).strip().lower()
-    return text in ("1", "true", "yes", "y", "s", "suspended")
+    return text in ("1", "true", "yes", "y", "s", "suspended", "halted", "停牌")
 
 
 def _extract_instrument_detail(detail):
@@ -327,7 +367,7 @@ def _extract_instrument_detail(detail):
         try:
             is_suspended = int(instrument_status) != 0
         except (TypeError, ValueError):
-            is_suspended = False
+            is_suspended = _parse_bool_flag(instrument_status)
 
     return {
         "pre_close": pre_close,
@@ -364,25 +404,29 @@ def _iter_code_bars(bar_table):
 
 
 def _extract_first_book_price(tick, list_key, scalar_key):
-    if scalar_key in tick and tick[scalar_key] is not None:
+    if scalar_key in tick and not _is_missing_value(tick[scalar_key]):
         return tick[scalar_key]
     levels = tick.get(list_key)
-    if isinstance(levels, (list, tuple)) and levels:
+    if isinstance(levels, (list, tuple)) and levels and not _is_missing_value(levels[0]):
         return levels[0]
     return ""
 
 
+def _epoch_to_iso(ts_val):
+    if ts_val > 1e12:
+        ts_val = ts_val / 1000.0
+    dt = datetime.datetime.fromtimestamp(ts_val, tz=SHANGHAI_TZ)
+    return _format_iso(dt)
+
+
 def _format_tick_ts(raw_ts):
-    if raw_ts is None or raw_ts == "":
+    if _is_missing_value(raw_ts) or raw_ts == "":
         return _format_iso(_now_shanghai())
     if isinstance(raw_ts, (int, float)):
-        ts_val = float(raw_ts)
-        # QMT timetag is often epoch milliseconds
-        if ts_val > 1e12:
-            ts_val = ts_val / 1000.0
-        dt = datetime.datetime.fromtimestamp(ts_val, tz=SHANGHAI_TZ)
-        return _format_iso(dt)
+        return _epoch_to_iso(float(raw_ts))
     text = str(raw_ts).strip()
+    if text.isdigit() and len(text) >= 10:
+        return _epoch_to_iso(float(text))
     for fmt in ("%Y%m%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
             dt = datetime.datetime.strptime(text, fmt).replace(tzinfo=SHANGHAI_TZ)
@@ -413,20 +457,13 @@ def export_preopen(ContextInfo, trade_date=None, config=None):
             }
         )
 
-    target_path = os.path.join(cfg["export_dir"], "qmt_preopen_{}.csv".format(date_str))
-    now_iso = _format_iso(_now_shanghai())
-    terminal_version = _resolve_terminal_version(ContextInfo, cfg)
-    raw_bytes = _encode_csv(PREOPEN_COLUMNS, rows)
-    write_atomic_with_fin(
-        target_path,
-        raw_bytes,
-        rows=len(rows),
-        producer=PRODUCER,
-        terminal_version=terminal_version,
-        exported_at=now_iso,
+    return _write_csv_export_and_meta(
+        ContextInfo,
+        cfg,
+        "qmt_preopen_{}.csv".format(date_str),
+        PREOPEN_COLUMNS,
+        rows,
     )
-    write_qmt_meta(ContextInfo, config=cfg, exported_at=now_iso)
-    return target_path
 
 
 def export_daily(ContextInfo, trade_date=None, config=None):
@@ -475,20 +512,13 @@ def export_daily(ContextInfo, trade_date=None, config=None):
             }
         )
 
-    target_path = os.path.join(cfg["export_dir"], "qmt_daily_{}.csv".format(date_str))
-    now_iso = _format_iso(_now_shanghai())
-    terminal_version = _resolve_terminal_version(ContextInfo, cfg)
-    raw_bytes = _encode_csv(DAILY_COLUMNS, rows)
-    write_atomic_with_fin(
-        target_path,
-        raw_bytes,
-        rows=len(rows),
-        producer=PRODUCER,
-        terminal_version=terminal_version,
-        exported_at=now_iso,
+    return _write_csv_export_and_meta(
+        ContextInfo,
+        cfg,
+        "qmt_daily_{}.csv".format(date_str),
+        DAILY_COLUMNS,
+        rows,
     )
-    write_qmt_meta(ContextInfo, config=cfg, exported_at=now_iso)
-    return target_path
 
 
 def export_daily_history(ContextInfo, start_time="", end_time="", count=-1, config=None):
@@ -585,20 +615,13 @@ def export_tick_snapshot(ContextInfo, config=None):
             }
         )
 
-    target_path = os.path.join(cfg["export_dir"], "qmt_tick_snapshot.csv")
-    now_iso = _format_iso(_now_shanghai())
-    terminal_version = _resolve_terminal_version(ContextInfo, cfg)
-    raw_bytes = _encode_csv(TICK_COLUMNS, rows)
-    write_atomic_with_fin(
-        target_path,
-        raw_bytes,
-        rows=len(rows),
-        producer=PRODUCER,
-        terminal_version=terminal_version,
-        exported_at=now_iso,
+    return _write_csv_export_and_meta(
+        ContextInfo,
+        cfg,
+        "qmt_tick_snapshot.csv",
+        TICK_COLUMNS,
+        rows,
     )
-    write_qmt_meta(ContextInfo, config=cfg, exported_at=now_iso)
-    return target_path
 
 
 def export_preopen_callback(ContextInfo):
@@ -621,7 +644,7 @@ def init(ContextInfo, config=None):
     cfg = load_bridge_config() if config is None else config
     try:
         ContextInfo._qw_bridge_config = cfg
-    except Exception:
+    except (AttributeError, TypeError):
         pass
 
     write_qmt_meta(ContextInfo, config=cfg)
