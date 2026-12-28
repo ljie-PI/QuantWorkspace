@@ -145,6 +145,7 @@ class TushareSource:
         dividend_page_size: int = 2000,
         namechange_page_size: int = 5000,
         industry_page_size: int = 2000,
+        max_pages: int = 200,
         backoff_base_sec: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -178,9 +179,16 @@ class TushareSource:
                     message=f"{label} must be > 0, got {size}",
                 )
 
+        if max_pages <= 0:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"max_pages must be > 0, got {max_pages}",
+            )
+
         self.dividend_page_size: int = dividend_page_size
         self.namechange_page_size: int = namechange_page_size
         self.industry_page_size: int = industry_page_size
+        self.max_pages: int = max_pages
         self._backoff_base_sec: float = backoff_base_sec
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
@@ -358,16 +366,68 @@ class TushareSource:
         endpoint: str,
         *,
         page_size: int,
+        max_pages: int | None = None,
         **kwargs: Any,
     ) -> pd.DataFrame:
+        effective_max_pages = self.max_pages if max_pages is None else max_pages
+        if effective_max_pages <= 0:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"max_pages must be > 0, got {effective_max_pages}",
+            )
+
         offset = 0
+        page_num = 0
+        prev_page: pd.DataFrame | None = None
         pages: list[pd.DataFrame] = []
         while True:
             page = self._call_api(endpoint, limit=page_size, offset=offset, **kwargs)
+            page_num += 1
+            if (
+                prev_page is not None
+                and not page.empty
+                and page.reset_index(drop=True).equals(prev_page.reset_index(drop=True))
+            ):
+                raise QuantError(
+                    code=SOURCE_UNSUPPORTED,
+                    message=(
+                        f"tushare pagination on {endpoint} returned duplicate adjacent page "
+                        f"at offset={offset} (page {page_num})"
+                    ),
+                    details={
+                        "provider": self.name,
+                        "endpoint": endpoint,
+                        "reason": "pagination_duplicate_page",
+                        "page_size": page_size,
+                        "offset": offset,
+                        "pages_fetched": page_num,
+                        "max_pages": effective_max_pages,
+                        "hint": "upstream endpoint may ignore limit/offset pagination",
+                    },
+                )
             if not page.empty:
                 pages.append(page)
+            prev_page = page
             if len(page) < page_size:
                 break
+            if page_num >= effective_max_pages:
+                raise QuantError(
+                    code=SOURCE_UNSUPPORTED,
+                    message=(
+                        f"tushare pagination on {endpoint} exceeded max_pages="
+                        f"{effective_max_pages} at offset={offset}"
+                    ),
+                    details={
+                        "provider": self.name,
+                        "endpoint": endpoint,
+                        "reason": "pagination_max_pages_exceeded",
+                        "page_size": page_size,
+                        "offset": offset,
+                        "pages_fetched": page_num,
+                        "max_pages": effective_max_pages,
+                        "hint": "upstream endpoint may ignore limit/offset pagination",
+                    },
+                )
             offset += page_size
         if not pages:
             return pd.DataFrame()
