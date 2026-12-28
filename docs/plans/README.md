@@ -43,11 +43,33 @@ Phase 1 (数据 + Qlib 导出) → Phase 2 (信号防坑 + 组合构建) → Pha
 
 | 依赖组 | 包含依赖 | 首次引入阶段 |
 |---|---|---|
-| 核心（`dependencies`） | `pydantic>=2`、`pyyaml`、`numpy`、`pandas`、`pyarrow`、`duckdb`、`scipy` | Phase 1 |
+| 核心（`dependencies`） | `pydantic>=2`、`pyyaml`、`numpy`、`pandas`、`pyarrow`、`duckdb`、`scipy`、`psutil` | Phase 1 |
 | `dev` | `pytest`、`pytest-cov`、`ruff`、`mypy` | Phase 1 |
 | `sources` | `tushare`、`akshare`（仅数据采集与在线集成测试使用，离线测试不导入外网） | Phase 1 |
 | `research` | `statsmodels`、`scikit-learn`、`lightgbm`（统计检验与可选离线建模） | Phase 2 |
 | `optimize` | `cvxpy`、`clarabel`、`osqp`（可选轻量优化器） | Phase 2（按需） |
+
+**代码质量工具基线（`T1.1` 写入 `pyproject.toml`，DoD 要求零报错）**：
+
+```toml
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+disallow_untyped_defs = true
+check_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["tushare.*", "akshare.*", "duckdb.*", "pyarrow.*", "scipy.*", "statsmodels.*", "cvxpy.*", "psutil.*"]
+ignore_missing_imports = true
+```
 
 ### 3.2 仓库目录约定
 
@@ -139,11 +161,12 @@ uv run python -m quant live paper-run --date 2026-12-29
 3. 本文件 `docs/plans/README.md`（工程基线、CLI 约定、统一错误码与 DoD）；
 4. 对应阶段实施方案（`docs/plans/p1`–`p4`）与 GitHub Issue 全文及评论。
 
-### 4.2 并行分发与依赖纪律
+### 4.2 分支、PR 与并行分发纪律
 
+- **前置合并与分支策略**：所有代码实施任务卡均在文档重构 PR（#36）合入 `main` 后基于 `main` 开工；严格遵循 **1 任务卡 = 1 独立分支（如 `feat/t1-1-core-skeleton`）= 1 PR → 合入 `main`**，PR 描述中附 `Closes #<issue_no>`，禁止多个 Agent 在同一分支上直接提交。
 - **基础契约任务卡必须先串行合入，再并行扇出**：
   - Phase 1 必须先完成并合并 **T1.1**（`pyproject.toml` + `src/quant/core/` 模型与错误码冻结），再并行分发 `T1.2` / `T1.3`，避免并行 Agent 各自发明不兼容的列类型、模型字段或错误码；
-  - Phase 2–4 同理，严格遵守各阶段任务卡表的 `依赖` 列与 GitHub Issue 的阻塞说明。
+  - 存在明确产物依赖的卡改为串行（如 `T1.5` 依赖 `T1.4` 写入 `quality_log.parquet`），严格遵守各阶段任务卡表的 `依赖` 列与 GitHub 原生 `blocked-by` 依赖。
 - **单卡自包含交付**：每张任务卡交付物必须同时包含实现代码、类型注解、离线 Fixture 与 `pytest` 用例；不接受“只写业务代码不写测试”或“测试依赖外网/token”。
 
 ### 4.3 环境变量约定

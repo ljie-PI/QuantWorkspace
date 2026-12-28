@@ -186,7 +186,7 @@ src/quant/
 - 回测撮合与实盘记账全程使用 `P_raw` + `dividend` 表（记录股权登记日、除权除息日、派息到账日、每股现金股息 `cash_div`、送转比例 `bonus_ratio`）。
 - 持有期开盘到开盘研究标签（`h >= 1` 个交易日）：
   $$y_{i,t,h} = \frac{P^{TR}_{i,t+1+h,\text{open}}}{P^{TR}_{i,t+1,\text{open}}} - 1$$
-  每条标签显式附带 `entry_date`、`exit_date` 与 `label_available_time`（`exit_date` 行情质检落库时刻）。持有期内退市或长期停牌按终值政策给出确定值或标记 `unavailable`，严禁填 0 或直接删除亏损样本。
+  每条标签显式附带 `entry_date`、`exit_date` 与 `label_available_time`（读取 `quality_log.parquet` 的 `available_at`：当日增量取实测质检通过时间 `observed`，历史补拉取保守盘后时间 `exit_date 16:30+08:00` 标 `estimated`）。持有期内退市或长期停牌按终值政策给出确定值或标记 `unavailable`，严禁填 0 或直接删除亏损样本。
 
 ### 3.4 三层实用数据质检（`data/quality.py`）
 
@@ -286,7 +286,7 @@ src/quant/
 ### 6.2 未复权事件溯源账本（`ledger.py`）
 
 - 仅通过不可变事件更新状态：`FillEvent`、`CorporateActionEvent`（股息登记/除权/到账、送转股）、`DayEndRollEvent`、`CashTransferEvent`。
-- 严格区分**股权登记日收盘持仓**（享有分红/送转）与**除权日开盘新买持仓**（不享有当次分红）；除权日立即增加送转股数并记入 `dividend_receivable`（按规则版本决定到账日转入可用现金），绝不因除权跳空产生虚假亏损。
+- 严格区分**股权登记日收盘持仓**（享有分红/送转）与**除权日开盘新买持仓**（不享有当次分红）；除权日立即增加送转股数并记入 `dividend_receivable`（按规则版本决定到账日转入可用现金；首期按税前口径入账，提供可配 `dividend_tax_rate` 默认 `0.0`），绝不因除权跳空产生虚假亏损。
 - 每日收盘强断言会计恒等式：`NAV == cash + dividend_receivable + Σ(shares × raw_close)`，误差超过 `0.01 CNY` 立即报错中止。
 
 ### 6.3 无前视保守日 bar 撮合器与原生回测引擎（`matcher.py`, `engine.py`）
@@ -376,7 +376,7 @@ content_sha256: "<canonical payload sha256>"
 | 类别 | 选型 | 说明 |
 |---|---|---|
 | 语言与包管理 | Python `>=3.12` + `uv` + `hatchling` | 核心包不锁 3.12；上游 Qlib 如有需要放独立 `.venv-qlib`（3.12） |
-| 核心依赖 | `pydantic>=2`、`pyyaml`、`numpy`、`pandas`、`pyarrow`、`duckdb`、`scipy` | 极简核心，秒级安装 |
+| 核心依赖 | `pydantic>=2`、`pyyaml`、`numpy`、`pandas`、`pyarrow`、`duckdb`、`scipy`、`psutil` | 极简核心，秒级安装（`psutil` 用于跨平台峰值内存记录） |
 | 可选 extras | `[sources]`(`tushare`,`akshare`)、`[research]`(`statsmodels`,`scikit-learn`,`lightgbm`)、`[optimize]`(`cvxpy`,`clarabel`,`osqp`)、`[dev]`(`pytest`,`ruff`,`mypy`) | 按需安装，离线测试零外网依赖 |
 | 存储 | Parquet + DuckDB（行情/因子/信号）；SQLite WAL（实盘状态/账本/防重） | 单机零运维 |
 

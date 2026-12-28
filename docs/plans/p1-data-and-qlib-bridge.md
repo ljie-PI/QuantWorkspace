@@ -62,7 +62,11 @@ src/quant/
     qlib_export.py               # 单向导出 Qlib 数据目录
     cli.py                       # quant data <probe|sync|update|check|export-qlib>
 tests/
-  fixtures/data/                 # 脱敏 Tushare/AKShare 样本（含重叠、退市、ST 改名、除权分红）
+  fixtures/
+    core/trade_cal.parquet       # 20 个交易日合成日历（供 T1.1 离线单测）
+    data/                        # 脱敏 Tushare/AKShare/QMT 样本（含重叠、退市、ST 改名、除权分红）
+  core/
+    test_core_contracts.py
   data/
     test_sources_and_mapping.py
     test_qmt_export.py
@@ -77,6 +81,166 @@ tests/
 
 ## 2. 核心契约与数据表设计
 
+### 2.0 `core/` 冻结领域契约（T1.1 精确落地，下游只引用不自造）
+
+#### 1. 证券 ID、板块枚举与推导规则（`core/models.py`）
+- **`InstrumentId`**：格式 `^(XSHG|XSHE|XBSE):[0-9]{6}$`，提供 `normalize_instrument_id(raw: str) -> str`（支持 `600000.SH` / `SH600000` / `sh600000` / `XSHG:600000` 等标准互转）与 `to_qlib_symbol(instrument_id: str) -> tuple[str, str]`（返回 `(大写清单名, 小写目录名)`，如 `("SH600000", "sh600000")`）。
+- **`Board = Literal["main", "chinext", "star", "bse"]`** 与 `derive_board(exchange: str, symbol: str, tushare_market: str | None = None) -> Board`：
+  1. 若提供 `tushare_market`：`"主板"` / `"中小板"` → `"main"`，`"创业板"` → `"chinext"`，`"科创板"` → `"star"`，`"北交所"` → `"bse"`；
+  2. 以 `(exchange, symbol 前缀)` 交叉校验（未提供 `tushare_market` 时直接按前缀推导）：
+     - `exchange == "XBSE"` 或前缀 `43`/`83`/`87`/`88`/`92` → `"bse"`；
+     - `exchange == "XSHG"` 且前缀 `688`/`689`（含科创板 CDR）→ `"star"`；
+     - `exchange == "XSHE"` 且前缀 `300`/`301` → `"chinext"`；
+     - `exchange == "XSHG"` 且前缀 `600`/`601`/`603`/`605`，或 `exchange == "XSHE"` 且前缀 `000`/`001`/`002`/`003` → `"main"`；
+  3. 无法识别或 `tushare_market` 与代码前缀明显冲突 → 抛 `QuantError(code="CFG_INVALID")`，禁止静默回落默认值。
+
+#### 2. 核心 Pydantic v2 模型（`core/models.py`）
+
+```python
+Exchange = Literal["XSHG", "XSHE", "XBSE"]
+Board = Literal["main", "chinext", "star", "bse"]
+AvailabilityBasis = Literal["observed", "estimated"]
+QualityLayer = Literal["layer1", "layer2", "layer3"]
+QualityStatus = Literal["pass", "warning", "blocked"]
+
+class BarRecord(BaseModel):
+    trade_date: date
+    instrument_id: str                  # 已校验 InstrumentId
+    open: float                         # 未复权原价，CNY
+    high: float
+    low: float
+    close: float
+    pre_close: float | None = None
+    volume_shares: int                  # 股
+    turnover_cny: float                 # 元
+    source: str                         # "tushare" | "qmt_export" | "akshare"
+
+class DividendEvent(BaseModel):
+    instrument_id: str
+    ann_date: date | None = None
+    record_date: date | None = None
+    ex_date: date                       # 除权除息日（必填）
+    pay_date: date | None = None        # 缺失时账本按配置回退 ex_date
+    cash_div_per_share: Decimal         # 每股税前现金股息（CNY/股）
+    bonus_ratio: Decimal                # 每股送转总比例 = 送股 + 转增（如 10送2转3 → Decimal("0.5")）
+    source: str
+
+class QualityCheckItem(BaseModel):
+    check_id: str
+    layer: QualityLayer
+    severity: Literal["blocker", "warning", "pass"]
+    message: str
+    affected_count: int = 0
+    sample_uri: str | None = None
+
+class QualityReport(BaseModel):
+    trade_date: date
+    layer: QualityLayer
+    status: QualityStatus
+    checked_at: AwareDatetime           # 真实系统质检完成时间
+    available_at: AwareDatetime         # 有效可用时间（见 §3.1 observed/estimated 规则）
+    availability_basis: AvailabilityBasis
+    checks: list[QualityCheckItem]
+    blocker_count: int
+    warning_count: int
+
+class QualityLogRecord(BaseModel):
+    trade_date: date
+    layer: QualityLayer
+    status: QualityStatus
+    blocker_count: int
+    warning_count: int
+    checked_at: AwareDatetime
+    available_at: AwareDatetime
+    availability_basis: AvailabilityBasis
+    report_uri: str | None = None
+
+class EndpointCapability(BaseModel):
+    status: Literal["verified", "denied", "unavailable", "untested"] = "untested"
+    rate_limit_per_min: int | None = None
+    verified_at: AwareDatetime | None = None
+    note: str = ""
+
+class ProviderCapabilities(BaseModel):
+    provider: str
+    sdk_version: str | None = None
+    datasets: dict[str, EndpointCapability] = Field(default_factory=dict)
+
+class CapabilitiesManifest(BaseModel):
+    updated_at: AwareDatetime | None = None
+    providers: dict[str, ProviderCapabilities] = Field(default_factory=dict)
+
+class RunMeta(BaseModel):
+    run_id: str
+    command: str
+    started_at: AwareDatetime
+    finished_at: AwareDatetime
+    wall_time_ms: int
+    peak_rss_mb: float | None = None    # 通过 psutil 跨平台采集（Windows peak_wset / fallback rss）
+    status: Literal["success", "failed", "blocked"]
+    params: dict[str, Any] = Field(default_factory=dict)
+    error_code: str | None = None
+    artifacts: list[str] = Field(default_factory=list)
+```
+
+#### 3. 分红字段口径（`T1.2` 采集与 `T1.4`/`T1.5`/Phase 3 统一遵守）
+- **`cash_div_per_share`**：**每股税前现金股息（CNY/股）**。
+  - Tushare `dividend` 接口：**严格过滤 `div_proc == '实施'` 且 `ex_date` 非空**（排除未实施的“预案/股东大会通过”行，防止重复记账），取 `cash_div_tax`（本身已是每股税前元）；
+  - AKShare 对应分红接口若给的是“每 10 股派 X 元”，必须在 `sources/akshare.py` 边界除以 `10` 转为每股税前元。
+- **`bonus_ratio`**：**每股送股与转增合并总比例**。
+  - Tushare 取 `stk_div`（若为空则取 `coalesce(stk_bo_rate, 0) + coalesce(stk_co_rate, 0)`，如 10 送 2 转 3 存 `0.5`）；
+  - AKShare 若按“每 10 股送/转”返回，同样在边界合并后除以 `10`。
+- **红利税处理**：`dividend.parquet` 始终存税前股息（保证与除权参考价和复权因子严格闭合）；Phase 3 账本提供可配参数 `dividend_tax_rate`（默认 `0.0` 税前口径，首期不做逐笔持股天数阶梯扣税）。
+
+#### 4. `TradingCalendar` 独立构造契约（`core/calendar.py`）
+不依赖 `data/store.py`，提供纯内存构造与 Parquet 加载两种方式：
+```python
+class TradingCalendar:
+    def __init__(self, trading_dates: Sequence[date]) -> None: ...   # 去重升序校验
+    @classmethod
+    def from_parquet(cls, path: Path) -> "TradingCalendar": ...      # 读取 is_open == True 行
+    def is_open(self, d: date) -> bool: ...
+    def shift(self, d: date, n: int) -> date: ...                    # 偏移 n 个交易日，越界抛 QuantError(code="CFG_INVALID")
+    def range(self, start: date, end: date) -> list[date]: ...
+```
+`T1.1` 自带 20 个交易日（跨周末与节假日）的离线样本 `tests/fixtures/core/trade_cal.parquet` 完成自测。
+
+#### 5. `config/capabilities.yaml` 默认模板（`T1.1` 落盘，`T1.2` `probe` 覆盖更新）
+```yaml
+updated_at: null
+providers:
+  tushare:
+    sdk_version: null
+    datasets:
+      trade_cal: {status: untested}
+      stock_basic: {status: untested}
+      namechange: {status: untested}
+      daily: {status: untested}
+      adj_factor: {status: untested}
+      daily_basic: {status: untested}
+      stk_limit: {status: untested}
+      suspend: {status: untested}
+      dividend: {status: untested}
+      index_daily: {status: untested}
+      industry_map: {status: untested}
+  qmt_export:
+    sdk_version: null
+    datasets:
+      daily: {status: untested}
+      stk_limit: {status: untested}
+      suspend: {status: untested}
+      market_spot: {status: untested}
+  akshare:
+    sdk_version: null
+    datasets:
+      trade_cal: {status: untested}
+      daily: {status: untested}
+      dividend: {status: untested}
+      index_daily: {status: untested}
+      industry_map: {status: untested}
+      market_spot: {status: untested}
+```
+
 ### 2.1 `DataSource` 统一协议（`data/sources/base.py`）
 
 所有数据源适配器在边界完成字段重命名、代码规范化（`XSHG:600000`）与单位统一（**元 / 股 / 小数**），向上层只返回规范 DataFrame + 原始载荷元数据：
@@ -87,7 +251,7 @@ class DataSource(Protocol):
 
     def probe(self) -> dict[str, EndpointCapability]: ...
     def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame: ...
-    def fetch_stock_basic(self) -> pd.DataFrame: ...                  # 必含 L/D/P 三类状态
+    def fetch_stock_basic(self) -> pd.DataFrame: ...                  # 必含 L/D/P 三类状态与 board 列
     def fetch_namechange(self) -> pd.DataFrame: ...                   # 重建历史 ST 区间
     def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame: ...
     def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame: ...
@@ -100,7 +264,7 @@ class DataSource(Protocol):
     def fetch_market_spot_snapshot(self) -> pd.DataFrame: ...         # QMT 导出或 AKShare 全市场快照
 ```
 
-不支持的接口抛出 `SourceCapabilityError(code="SOURCE_UNSUPPORTED")`，由路由层按 `config/sources.yaml` 自动处理，禁止静默返回空表。
+不支持的接口统一抛出 `QuantError(code="SOURCE_UNSUPPORTED", ...)`，由路由层按 `config/sources.yaml` 自动处理，禁止静默返回空表。
 
 ### 2.2 本地 Parquet 分区与规范表 Schema（`data_store/`）
 
@@ -118,7 +282,9 @@ data_store/
 │   ├── suspend/year=YYYY/part.parquet     # trade_date, instrument_id, suspend_type, source
 │   ├── dividend.parquet                # instrument_id, ann_date, record_date, ex_date, pay_date, cash_div_per_share, bonus_ratio, source
 │   ├── index_daily.parquet             # trade_date, index_id, open, high, low, close, source
-│   └── industry_map.parquet            # instrument_id, industry_l1, effective_from, effective_to, pit_quality, source
+│   ├── industry_map.parquet            # instrument_id, industry_l1, effective_from, effective_to, pit_quality, source
+│   ├── quality_log.parquet             # trade_date, layer, status, blocker_count, warning_count, checked_at, available_at, availability_basis, report_uri
+│   └── revisions_log.parquet           # logged_at, dataset, instrument_id, trade_date, field, old_value, new_value, source
 └── quant.duckdb                        # DuckDB 视图与同步断点表 sync_checkpoints
 ```
 
@@ -199,6 +365,14 @@ quality:
 | **Layer 2：盘后快照轻对账** | 每日 15:30 后 `quant data check --date <T>` | **优先读 QMT 当日导出快照**（零反爬、与实盘柜台一致），QMT 不可用时回退 **AKShare 1 次全市场批量快照**，比对 Tushare 当日未复权 `close`（容差 `<= 0.01 CNY`）与 `turnover_cny`（`<= 0.1%` 或 `<= 1,000 CNY`） | 差异行超阈值则告警并输出 `diff_report.csv`；盘前实盘风控据此决策 |
 | **Layer 3：异常标的按需复核** | 历史回填或触发异常跳变（单日后复权收益 `|r| > 25%` 且非无涨跌幅新股/北交所） | 仅针对异常标的调备源复核原价与相邻日复权比值 `adj[t]/adj[t-1]` | 生成人工复核报告 |
 
+**质检结果落库与 `available_at` 规则（写入 `canonical/quality_log.parquet`）**：
+每次运行 Layer 1/2/3 均写入 `QualityLogRecord`：
+- `checked_at`：真实系统质检完成时刻（带时区 UTC/Asia/Shanghai）；
+- `available_at` 与 `availability_basis`：
+  - **当日实盘增量**（`checked_at` 本地日期 `== trade_date`）：`available_at = max(checked_at, trade_date 15:00:00+08:00)`，`availability_basis = "observed"`；
+  - **历史批量回填**（`checked_at` 本地日期 `> trade_date`）：`available_at = trade_date 16:30:00+08:00`（保守盘后可用时点），`availability_basis = "estimated"`。
+  - 若 `status == "blocked"`，当日行情不得标记为可用，下游标签与盘前风控必须拦截。
+
 ### 3.2 历史 PIT 股票池（`data/universe.py`）
 
 对任意决策交易日 `T`，`build_universe(trade_date=T, policy=...)` 输出所有在市标的的明细表（`instrument_id, in_research, in_tradable, exclude_reasons`）：
@@ -217,15 +391,19 @@ quality:
   - `entry_date = calendar.shift(decision_date, +1)`；
   - `exit_date = calendar.shift(decision_date, +1 + h)`；
   - `gross_return = tr_open(exit_date) / tr_open(entry_date) - 1`；
-  - `label_available_time` = `exit_date` 行情通过 Layer 1 质检的时间戳；
+  - `label_available_time` 与 `availability_basis`：从 `canonical/quality_log.parquet` 查询 `exit_date` 对应的 `layer="layer1"` 且 `status in ("pass", "warning")` 记录的 `available_at`（若 `exit_date` 无通过记录或为 `blocked`，则该标签 `status="unavailable"`、`unavailable_reason="exit_date_not_qa_passed"`）；
   - 若持有期内标的退市：取退市整理期最后交易日收盘价（标记 `status="delisted_early"`）；若退出日长期停牌（连续 `>= 20` 日无成交）：按最后可得价估值并标记 `status="stale_suspended"`；无可靠终值标记 `status="unavailable"`（**禁止填 0 或静默删除**）。
 
 ### 3.4 Qlib 单向导出（`data/qlib_export.py`）
 
 `quant data export-qlib --output <dir> --start ... --end ...` 导出标准 Qlib 数据结构（兼容 `qlib.init(provider_uri=<dir>)`）：
+- **代码前缀与目录大小写映射（严格遵循 Qlib 惯例）**：
+  - `XSHG:600000` → `instruments/*.txt` 写**大写** `SH600000`，`features/` 子目录名用**小写** `sh600000/`；
+  - `XSHE:000001` → `instruments/*.txt` 写**大写** `SZ000001`，`features/` 子目录名用**小写** `sz000001/`；
+  - `XBSE:430047` → `instruments/*.txt` 写**大写** `BJ430047`，`features/` 子目录名用**小写** `bj430047/`。
 - `calendars/day.txt`：A 股真实交易日历；
-- `instruments/all.txt` 与 `instruments/cn_tradable.txt`：全历史（含退市）与按规则过滤后的股票起止区间（如 Qlib 要求格式 `SH600000\t2016-01-04\t2026-12-28`）；
-- `features/<symbol>/*.day.bin`（float32 小端，前 4 字节为日历起始索引）：导出 `open, high, low, close`（均乘 `adj_factor` 的后复权价）、`volume`（后复权等效量 `volume_shares / adj_factor` 保证量价乘积等于真实成交额）、`factor`（即 `adj_factor`，使 Qlib `price / factor` 精确还原未复权原价）、`vwap`（`turnover_cny / volume_shares * adj_factor`）、`turn`（换手率小数）、`circ_mv`（流通市值元）；
+- `instruments/all.txt` 与 `instruments/cn_tradable.txt`：全历史（含退市）与按规则过滤后的股票起止区间（Tab 分隔：`SH600000\t2016-01-04\t2026-12-28`）；
+- `features/<symbol_lower>/*.day.bin`（float32 小端，前 4 字节为日历起始索引）：导出 `open, high, low, close`（均乘 `adj_factor` 的后复权价）、`volume`（后复权等效量 `volume_shares / adj_factor` 保证量价乘积等于真实成交额）、`factor`（即 `adj_factor`，使 Qlib `price / factor` 精确还原未复权原价）、`vwap`（`turnover_cny / volume_shares * adj_factor`）、`turn`（换手率小数）、`circ_mv`（流通市值元）；
 - 同时写一份 `export_manifest.json`（记录导出时间、快照日期范围、标的数量、字段口径说明）。
 
 ---
@@ -248,10 +426,10 @@ quality:
 
 | 任务卡 | 内容 | 依赖 | 可并行 |
 |---|---|---|---|
-| **T1.1** | 初始化 `pyproject.toml`、`uv.lock`、`.gitignore`、`config/sources.yaml`、`src/quant/core/`（模型/配置/日历/冻结错误码见 `docs/plans/README.md` §4.4/运行日志）与 CLI 骨架（**须先串行合入，冻结契约后再并行分发 T1.2/T1.3**） | 无 | 否 |
-| **T1.2** | 实现 `DataSource` 协议、`sources/tushare.py`（按 `trade_date` 批量、限流退避、单位换算）、`sources/akshare.py`（快照+行业/指数+复核）与 `sources/probe.py` + 离线测试 | T1.1 | 与 T1.3 并行 |
+| **T1.1** | 初始化 `pyproject.toml`（含 `psutil` 与 `ruff`/`mypy` 严格度基线）、`uv.lock`、`.gitignore`、`config/sources.yaml`、`config/capabilities.yaml` 默认模板、`src/quant/core/`（§2.0 全部冻结模型/`derive_board`/`TradingCalendar`/冻结错误码/`psutil` `RunMeta`）与 CLI 骨架（**须先串行合入，冻结契约后再并行分发 T1.2/T1.3**） | 无 | 否 |
+| **T1.2** | 实现 `DataSource` 协议、`sources/tushare.py`（按 `trade_date` 批量、限流退避、单位换算、`board` 推导、分红仅取 `div_proc=='实施'` 的税前 `cash_div_tax` 与 `stk_div`）、`sources/akshare.py`（快照+行业/指数+分红 `÷10` 换算+复核）与 `sources/probe.py` + 离线测试 | T1.1 | 与 T1.3 并行 |
 | **T1.7** | 实现 QMT 内置数据导出模块：`sources/qmt_exporter_script.py`（零三方依赖客户端薄脚本：盘前涨跌停/停牌、盘后 `dividend_type='none'` 未复权日线、盘中快照与 `.fin` 原子落盘）+ `sources/qmt_export.py`（`DataSource` 适配器、`.fin`/`sha256` 校验、手/股单位自检）+ `test_qmt_export.py` | T1.2 | 与 T1.3/T1.4/T1.5 并行 |
-| **T1.3** | 实现 `data/store.py`（Parquet 分区存储、DuckDB 视图、断点表、禁混复权因子校验）与 `data/sync.py`（回填与每日增量）+ 测试 | T1.1 | 与 T1.2 并行 |
-| **T1.4** | 实现 `data/quality.py`（Layer 1 硬质检 + Layer 2 盘后快照轻对账〔优先 `qmt_export`、回退 `akshare`〕+ Layer 3 异常复核）+ 测试 | T1.2, T1.3 | 与 T1.5/T1.7 并行 |
-| **T1.5** | 实现 `data/universe.py`（退市/ST/停牌/次新/ADV/行业）与 `data/adjust.py`（本地 PIT 后复权与持有期标签）+ 测试 | T1.3 | 与 T1.4/T1.7 并行 |
-| **T1.6** | 实现 `data/qlib_export.py` 与 `quant data` 完整 CLI（含 `qmt_export` 探针与校验接入）；补充小样本端到端测试；用真实 2,000 积分 token 与 QMT 导出目录执行在线验收 | T1.4, T1.5, T1.7 | 否 |
+| **T1.3** | 实现 `data/store.py`（Parquet 分区存储、DuckDB 视图、断点表、`quality_log.parquet` 与 `revisions_log.parquet` 读写、禁混复权因子校验）与 `data/sync.py`（回填与每日增量）+ 测试 | T1.1 | 与 T1.2 并行 |
+| **T1.4** | 实现 `data/quality.py`（Layer 1 硬质检 + Layer 2 盘后快照轻对账〔优先 `qmt_export`、回退 `akshare`〕+ Layer 3 异常复核，并将 `checked_at`/`available_at`/`availability_basis` 写入 `quality_log.parquet`）+ 测试 | T1.2, T1.3 | 与 T1.7 并行 |
+| **T1.5** | 实现 `data/universe.py`（退市/ST/停牌/次新/ADV/行业）与 `data/adjust.py`（本地 PIT 后复权与持有期标签，从 `quality_log.parquet` 读取 `available_at` 作为 `label_available_time`）+ 测试 | T1.3, T1.4 | 与 T1.7 并行（串行于 T1.4 之后） |
+| **T1.6** | 实现 `data/qlib_export.py`（大写 `instruments` / 小写 `features/` 目录）与 `quant data` 完整 CLI（含 `qmt_export` 探针与校验接入）；补充小样本端到端测试；用真实 2,000 积分 token 与 QMT 导出目录执行在线验收 | T1.4, T1.5, T1.7 | 否 |
