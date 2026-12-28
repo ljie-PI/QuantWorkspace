@@ -91,7 +91,7 @@ flowchart LR
 ```text
 src/quant/
 ├── __init__.py
-├── __main__.py                  # python -m quant <group> <cmd>
+├── __main__.py                  # CLI 入口（[project.scripts] qw = "quant.__main__:main"）
 ├── core/                        # 轻量共享模型、配置、交易日历、错误码、run_meta 日志
 │   ├── models.py
 │   ├── config.py
@@ -140,8 +140,9 @@ src/quant/
         └── ptrade/              # PTrade 云端目标跟随适配器 + 沙箱薄脚本
 ```
 
-**包依赖方向（单向无环）**：
-`core` ← `data` ← `research` / `portfolio` / `backtest` ← `live`；`portfolio` 与 `live` 可复用 `backtest` 的 `rules`/`cost`/`ledger`。
+**包依赖方向（严格单向无环）**：
+`core` ← `data` ← `research` / `portfolio` ← `backtest` ← `live`。
+- 跨阶段交易数据模型（`TargetPortfolio`/`AccountSnapshot`/`OrderIntent`/`FillEvent` 等）与 `RuleChecker`/`CostCalculator` 协议定义在 `core/`，因此 `portfolio/` 只依赖 `core/`（绝不反向导入 `backtest/`），由 `backtest/engine.py` 与 `live/` 注入具体的规则与成本实现。
 
 ---
 
@@ -162,7 +163,7 @@ src/quant/
 
 ### 3.2 Tushare 2,000 积分 + QMT 内置导出 + AKShare 多源分工与合并规则
 
-1. **权限与目录探针先行（`quant data probe`）**：实测计划使用的全部 Tushare/AKShare 接口及 QMT 导出目录（`QUANT_QMT_EXPORT_DIR`）可用性，输出 `config/capabilities.yaml`，标明每个数据源的 `verified / denied / rate_limit`。
+1. **权限与目录探针先行（`qw data probe`）**：实测计划使用的全部 Tushare/AKShare 接口及 QMT 导出目录（`QUANT_QMT_EXPORT_DIR`）可用性，输出 `config/capabilities.yaml`，标明每个数据源的 `verified / denied / rate_limit`。
 2. **Tushare 2,000 积分按 `trade_date` 批量拉取（历史全量研究主库）**：`daily`、`adj_factor`、`daily_basic`、`stk_limit`、`suspend_d` 一律按交易日维度批量拉取（1 天 1 次请求覆盖全市场 ~5,000 股，10 年历史仅 ~2,430 次请求；支持断点续传与限流退避；之后每日盘后增量只需 ~5 次请求）。
 3. **QMT 内置行情导出（`qmt_export`，高可信当日/盘前/实时源，零 `xtquant` 依赖）**：
    - QMT 客户端运行极薄的零第三方依赖内置脚本（`qmt_exporter_script.py`，仅用标准库 + 原生 `get_market_data_ex(dividend_type='none')`、`get_full_tick`、`get_instrumentdetail`、`run_time`），按原子 `.tmp → fsync → os.replace → .fin` 协议导出：
@@ -209,7 +210,7 @@ src/quant/
 
 ### 3.6 Qlib 单向导出（`data/qlib_export.py`）
 
-`quant data export-qlib --output <qlib_dir>` 将质检通过的本地 DuckDB 数据按 Qlib 目录结构导出（交易日历、历史股票池成分、后复权 OHLCV 与 `factor`、市值/换手等辅助字段），供独立 Qlib 环境直接 `qlib.init(provider_uri=<qlib_dir>)` 使用。
+`qw data export-qlib --output <qlib_dir>` 将质检通过的本地 DuckDB 数据按 Qlib 目录结构导出（交易日历、历史股票池成分、后复权 OHLCV 与 `factor`、市值/换手等辅助字段），供独立 Qlib 环境直接 `qlib.init(provider_uri=<qlib_dir>)` 使用。
 
 ---
 
@@ -348,17 +349,17 @@ content_sha256: "<canonical payload sha256>"
 ### 7.2 个人实盘日常闭环（半自动守护模式）
 
 ```text
-[T 日 15:40 盘后]  quant live prepare
+[T 日 15:40 盘后]  qw live prepare
   ├─ 拉取当日 Tushare 数据 → Layer1 硬质检 + Layer2 AKShare 快照对账
   ├─ 加载当日 signals.parquet → 结合当前真实持仓生成 TargetPortfolio 与预估调仓单
   └─ 推送调仓预览到微信/钉钉/飞书（含调出/调入明细、预计费用、跳过的高价/停牌股、任何警告）
 
-[T+1 日 09:00–09:15 盘前]  quant live emit [--confirm]
+[T+1 日 09:00–09:15 盘前]  qw live emit [--confirm]
   ├─ pretrade.py 校验：Kill Switch 未激活、数据新鲜且质检通过、目标未过期、仓位/单票限额合规
   ├─ SQLite 记录 package_id（已发过则幂等拒绝，防重单）
   └─ 原子写入 TargetFilePackage + .fin（初期默认 manual_confirm 人工确认，稳定后可切 auto_guarded）
 
-[T+1 日 盘中 & 15:20 盘后]  quant live reconcile
+[T+1 日 盘中 & 15:20 盘后]  qw live reconcile
   ├─ 读取券商端导出的全量 account/orders/fills 快照（不单靠异步回调流水）
   ├─ 按 exec_id 去重入本地 ledger，核对现金与每股持仓
   └─ 若差额超容差（> 0.05 CNY 或股数不符）或发现未知委托 → 告警并自动开启 Kill Switch

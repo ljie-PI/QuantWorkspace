@@ -39,7 +39,7 @@ Phase 1 (数据 + Qlib 导出) → Phase 2 (信号防坑 + 组合构建) → Pha
 ### 3.1 Python 与依赖分组（`pyproject.toml`）
 
 - **Python 版本**：`requires-python = ">=3.12"`（兼容本机 3.12 / 3.14；上游 Qlib 研究环境如需使用，另建独立 `.venv-qlib` 绑定 Python 3.12）。
-- **包管理与构建**：`uv` + `hatchling`，`src/` 布局，包名 `quant`，提交 `uv.lock`。
+- **包管理与构建**：`uv` + `hatchling`，`src/` 布局，Python 包名为 `quant`，CLI 命令入口注册为 **`qw`**（`[project.scripts] qw = "quant.__main__:main"`），提交 `uv.lock`。
 
 | 依赖组 | 包含依赖 | 首次引入阶段 |
 |---|---|---|
@@ -96,7 +96,7 @@ check_untyped_defs = false
 ├── config/                      # 版本化配置（市场规则、数据源路由、策略参数模板；不含密钥）
 │   ├── cn_market_rules.yaml
 │   ├── sources.yaml
-│   └── capabilities.yaml        # 由 quant data probe 生成（可按环境覆盖）
+│   └── capabilities.yaml        # 由 qw data probe 生成（可按环境覆盖）
 ├── src/quant/
 │   ├── __init__.py
 │   ├── __main__.py
@@ -125,28 +125,28 @@ check_untyped_defs = false
 
 ### 3.3 统一 CLI 约定
 
-所有核心流程均提供 `python -m quant <group> <cmd>` 入口及等价 Python 函数：
+所有核心流程均通过短命令 **`qw <group> <cmd>`**（`pyproject.toml` 注册 `[project.scripts] qw = "quant.__main__:main"`，同时兼容 `python -m quant`）及等价 Python 函数暴露：
 
 ```bash
 # Phase 1: 数据
-uv run python -m quant data probe
-uv run python -m quant data sync --start 2016-01-01 --end 2026-12-28
-uv run python -m quant data update --date 2026-12-28
-uv run python -m quant data check --date 2026-12-28
-uv run python -m quant data export-qlib --output ./qlib_data/cn_pit
+uv run qw data probe
+uv run qw data sync --start 2016-01-01 --end 2026-12-28
+uv run qw data update --date 2026-12-28
+uv run qw data check --date 2026-12-28
+uv run qw data export-qlib --output ./qlib_data/cn_pit
 
 # Phase 2: 研究校验与组合
-uv run python -m quant research validate --signals signals.parquet --holding 20
-uv run python -m quant portfolio build --signals signals.parquet --date 2026-12-28 --capital 200000
+uv run qw research validate --signals signals.parquet --holding 20
+uv run qw portfolio build --signals signals.parquet --date 2026-12-28 --capital 200000
 
 # Phase 3: 原生 A 股回测
-uv run python -m quant backtest run --signals signals.parquet --config config/backtest_200k.yaml
+uv run qw backtest run --signals signals.parquet --config config/backtest_200k.yaml
 
 # Phase 4: 模拟盘与实盘
-uv run python -m quant live prepare --date 2026-12-28 --signals signals.parquet
-uv run python -m quant live emit --date 2026-12-29 --confirm
-uv run python -m quant live reconcile --date 2026-12-29
-uv run python -m quant live paper-run --date 2026-12-29
+uv run qw live prepare --date 2026-12-28 --signals signals.parquet
+uv run qw live emit --date 2026-12-29 --confirm
+uv run qw live reconcile --date 2026-12-29
+uv run qw live paper-run --date 2026-12-29
 ```
 
 ### 3.4 统一数据精度、错误与安全约定
@@ -181,8 +181,8 @@ uv run python -m quant live paper-run --date 2026-12-29
 
 - **前置合并与分支策略**：所有代码实施任务卡均在文档重构 PR（#36）合入 `main` 后基于 `main` 开工；严格遵循 **1 任务卡 = 1 独立分支（如 `feat/t1-1-core-skeleton`）= 1 PR → 合入 `main`**，PR 描述中附 `Closes #<issue_no>`，禁止多个 Agent 在同一分支上直接提交。
 - **基础契约任务卡必须先串行合入，再并行扇出**：
-  - Phase 1 必须先完成并合并 **T1.1**（`pyproject.toml` + `src/quant/core/` 模型与错误码冻结），再并行分发 `T1.2` / `T1.3`，避免并行 Agent 各自发明不兼容的列类型、模型字段或错误码；
-  - 存在明确产物依赖的卡改为串行（如 `T1.5` 依赖 `T1.4` 写入 `quality_log.parquet`），严格遵守各阶段任务卡表的 `依赖` 列与 GitHub 原生 `blocked-by` 依赖。
+  - Phase 1 必须先完成并合并 **T1.1**（`pyproject.toml` + `src/quant/core/` 模型与错误码 + `src/quant/data/sources/base.py` `DataSource` Protocol 冻结），再并行分发 `T1.2` / `T1.3` / `T1.7`，彻底消除并行分支间的源码契约依赖；
+  - Phase 2–4 在拆出子卡前，先以每阶段首卡（或在 `core/` 中）冻结跨模块共享模型与 Protocol，再并行扇出；存在明确产物依赖的卡改为串行（如 `T1.5` 依赖 `T1.4` 写入 `quality_log.parquet`），严格遵守各阶段任务卡表的 `依赖` 列与 GitHub 原生 `blocked-by` 依赖。
 - **单卡自包含交付**：每张任务卡交付物必须同时包含实现代码、类型注解、离线 Fixture 与 `pytest` 用例；不接受“只写业务代码不写测试”或“测试依赖外网/token”。
 
 ### 4.3 环境变量约定

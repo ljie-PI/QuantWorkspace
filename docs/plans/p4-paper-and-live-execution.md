@@ -32,7 +32,7 @@
    - 重复推送同一 `exec_id` 成交回报 → 账本仅记账一次；
    - 缺失增量回调流水 + 程序重启 → 仅靠全量 `account/orders/fills` 快照完整恢复状态；
    - 注入 `1.00 CNY` 现金差异或 `100` 股持仓差异 → 盘后对账报警并自动激活 Kill Switch，拦截下一次目标下发；
-3. **模拟盘验收（上线前）**：连续运行至少 2 周（覆盖至少 2 次调仓），回测 vs 模拟盘成交偏差均在阈值内且可解释；
+3. **模拟盘验收（上线前，客观数值阈值）**：连续运行至少 2 周（覆盖至少 2 次调仓），每日 `drift_report` 满足默认阈值（可在配置覆盖）：成交价相对回测开盘基准加权偏离 **`<= 30 bps`**、非预期未成交笔数占比 **`<= 5%`**、单日费用差 **`<= max(5.00 CNY, 10 bps × 当日成交额)`**；任何超阈项须有明确原因记录。
 4. **实盘前置人工核验**：已在目标券商开通对应权限并完成程序化交易报备（如有要求），已用 100 股小单实测目标包下发、先卖后买、`orderRemark` 透传长度与全量快照导出。
 
 ---
@@ -52,7 +52,7 @@ src/quant/live/
   paper.py                       # 模拟盘运行器（复用 backtest rules/ledger + AKShare 行情）与偏差日报
   notify.py                      # Webhook 告警与调仓预览推送（钉钉/飞书/企业微信/Server酱/Console）
   runner.py                      # prepare / emit / reconcile / paper-run 高层编排
-  cli.py                         # quant live <prepare|emit|reconcile|paper-run|kill-switch>
+  cli.py                         # qw live <prepare|emit|reconcile|paper-run|kill-switch>
   brokers/
     base.py                      # BrokerChannel Protocol 与 BrokerSnapshot 模型
     qmt_builtin/
@@ -109,6 +109,11 @@ class TargetFilePackage(BaseModel):
     content_sha256: str                     # 排除本字段后的 canonical JSON sha256
 ```
 
+**Canonical JSON 与 `package_id` 短摘要规范（跨进程零歧义，QMT / PTrade / 主系统严格一致）**：
+- **Canonical JSON**（计算 `content_sha256` 前）：UTF-8 无 BOM、`json.dumps(payload_without_sha256, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`；`Decimal` 统一格式化为固定 4 位小数字符串（如 `"10.2500"`）；`AwareDatetime` 统一输出 `+08:00` ISO-8601 字符串；`positions` 数组按 `instrument_id` 字典序升序排列后再序列化计算 `sha256`。
+- **`package_id` 柜台备注短摘要（`remark_tag`）**：`"QW:" + sha256(package_id.encode("utf-8")).hexdigest()[:12]`（固定 15 字符纯 ASCII，兼容常见券商 16–32 字节备注长度上限）；在 SQLite `emitted_packages` 表建 `remark_tag UNIQUE` 约束防哈希碰撞，碰撞立即报错拒发。
+- **Phase 4 开工前契约冻结**：在 Phase 3 完成后、拆出 `T4.1–T4.4` 子卡前，须结合真机实测结果在 `src/quant/core/` 一次性冻结 `ack`、`heartbeat` 与 `account/orders/fills` 快照的完整 Pydantic Schema。
+
 **原子写入协议**（主系统写目标包与客户端写快照均严格遵守，与 Phase 1 `p1 §2.5` 共用同一 `.fin` JSON Schema）：
 1. 序列化 canonical JSON 写入同目录隐藏文件 `.tmp-<name>.json`；
 2. 执行 `f.flush()` + `os.fsync(f.fileno())`；
@@ -127,7 +132,7 @@ class TargetFilePackage(BaseModel):
 3. `ledger_events(event_id PK, event_type, occurred_at, payload_json)`
    - 复用 Phase 3 `backtest/ledger.py` 的事件格式，随时可从头重放重建账户状态。
 4. `kill_switch(id PK, active, reason, triggered_at, cleared_at, cleared_by)`
-   - `active=1` 时，`pretrade.py` 强制拒绝一切 `emit` 操作，直到人工运行 `quant live kill-switch --clear --reason "..."`。
+   - `active=1` 时，`pretrade.py` 强制拒绝一切 `emit` 操作，直到人工运行 `qw live kill-switch --clear --reason "..."`。
 
 ### 2.3 QMT 内置策略与 PTrade 薄脚本规范
 
@@ -142,7 +147,10 @@ class TargetFilePackage(BaseModel):
   5. 定时（如每 10 秒及 15:10 盘后）原子导出 `account_snapshot.json`、`orders_snapshot.json`、`fills_snapshot.json`。
 
 #### PTrade（`brokers/ptrade/ptrade_target_follower.py`）
-- 共用同一 `TargetFilePackage` JSON 结构与哈希/时效/`package_id` 校验规则；
+- 共用同一 `TargetFilePackage` JSON 结构、Canonical SHA-256 与哈希/时效/`package_id` 校验规则；
+- **云端沙箱传输机制（按券商权限二选一，写入 `capabilities.yaml`）**：
+  1. `synced_dir`：券商 PTrade 客户端支持本地目录挂载/研究目录同步时，主系统直接原子写入同步目录并拉回导出快照；
+  2. `manual_upload`（通用兜底）：云端沙箱完全隔离本地文件系统时，主系统将目标包 + `.fin` 输出到待上传目录并推送 Webhook 提醒，人工在盘前上传至 PTrade 研究目录、收盘后下载对账快照供 `qw live reconcile` 核对（此模式强制锁定 `automation_level: manual_confirm`）；
 - 遵守平台库白名单，在 `before_trading_start` 加载并校验目标包，`handle_data` 先卖后买下单，`after_trading_end` 导出委托/成交/持仓对账文件；
 - 若券商 PTrade 环境无法提供盘中实时查询或完整备注透传，`capabilities.yaml` 自动将 `automation_level` 锁定为 `manual_confirm`（每次发单必须人工加 `--confirm`）。
 
@@ -160,7 +168,7 @@ class TargetFilePackage(BaseModel):
   3. 任一项不平 → 写出差异明细报告、推送高优告警、**自动触发 Kill Switch**。
 - **模拟盘与偏差日报（`paper.py`）**：
   - 模拟盘优先消费 Phase 1 `qmt_export` 导出的盘前涨跌停与实时快照（QMT 未开机时平滑回退 AKShare 实时快照），复用 `backtest` 同一套规则/账本运行每日全流程；
-  - 收盘后用真实当日日线跑一遍 Phase 3 `backtest` 单日回放，对比模拟盘成交，输出 `drift_report_<date>.md`（逐笔列出价格偏离 bps、因盘中波动导致的未成交差、费用差），确保“回测可信度”持续可观测。
+  - 收盘后用真实当日日线跑一遍 Phase 3 `backtest` 单日回放，对比模拟盘成交，输出 `drift_report_<date>.md`（逐笔列出价格偏离 bps、因盘中波动导致的未成交差、费用差），任一项超过 §0.3 预设阈值（价格 `> 30 bps`、非预期未成交 `> 5%`、费用差 `> max(5 CNY, 10 bps)`）即自动标红告警。
 
 ---
 

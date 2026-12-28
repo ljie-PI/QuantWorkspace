@@ -10,7 +10,7 @@ Qlib 官方 A 股数据长期断更，且个人实盘常面临单一免费/低�
 
 1. **统一 `DataSource` 协议与三源互补路由**：
    - `data/sources/` 提供插件式适配器（首期实现 `tushare.py`、`qmt_export.py`、`akshare.py`），原始响应按来源隔离归档于 `raw/{provider}/{dataset}/`，规范化边界统一代码格式（`XSHG:600000`）与标准单位（元、股、小数）。
-   - 提供 `quant data probe` 权限与目录探针，实测当前 token/网络/QMT 导出目录可用性并生成 `capabilities.yaml`；通过 `sources.yaml` 按数据集配置主源与备源。
+   - 提供 `qw data probe` 权限与目录探针，实测当前 token/网络/QMT 导出目录可用性并生成 `capabilities.yaml`；通过 `sources.yaml` 按数据集配置主源与备源。
    - **Tushare 2,000 积分（历史全量研究主库）**：`daily`、`adj_factor`、`daily_basic`、`stk_limit`、`suspend_d` 等全部按 `trade_date` 维度批量拉取（禁止按 5,000 只股票循环），带限流退避与断点续传；用 `stock_basic(L/D/P)` 覆盖全量退市股；用 `namechange` 重建历史 ST/风险警示区间；若新版申万历史行业需 5,000 积分不可用，先以 AKShare 行业分类过渡并显式标记 `industry_pit_quality: current_snapshot_approx`。
    - **QMT 内置导出（`qmt_export`，盘前/盘中/盘后高可信补充与对账源）**：通过零第三方依赖的 QMT 客户端内置脚本（`qmt_exporter_script.py`，仅用标准库 + 原生 `get_market_data_ex(dividend_type='none')`、`get_full_tick`、`get_instrumentdetail`、`run_time`，**不引入 `xtquant`**）按原子 `.tmp → fsync → os.replace → .fin` 协议导出当日全市场未复权 OHLCV、涨跌停价、停牌状态与实时快照到本地目录（`QUANT_QMT_EXPORT_DIR`）；主系统 `qmt_export.py` 仅在 `.fin` 与 `sha256` 校验通过后读取。仅限本人本机自用，禁止对外转发。
    - **AKShare（免费补充与离线备选校验源）**：补充 Tushare 2,000 积分缺口（如行业分类/部分指数），并在 QMT 终端未开机时作为盘后全市场快照校验与模拟盘行情备选。

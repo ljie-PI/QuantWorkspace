@@ -10,11 +10,11 @@
 ### 0.1 目标
 1. 建立干净的 Python 项目骨架（`pyproject.toml`、`core/`、`config/`、`tests/`）。
 2. 实现可插拔的 `DataSource` 协议及首批三个适配器：**Tushare Pro（2,000 积分专项优化）**、**QMT 内置行情导出（`qmt_export` + 零三方依赖客户端薄脚本，不含 `xtquant`）** 与 **AKShare**。
-3. 提供权限与目录探针（`quant data probe`），实测当前 token/网络/QMT 导出目录可用性并生成 `config/capabilities.yaml`。
+3. 提供权限与目录探针（`qw data probe`），实测当前 token/网络/QMT 导出目录可用性并生成 `config/capabilities.yaml`。
 4. 建立 **Parquet 原始/规范分层归档 + DuckDB 统一查询视图**，确保**只存未复权原价 + `adj_factor` + `dividend` 明细**，绝不存供应商（含 QMT/AKShare）算好的前复权价。
 5. 实现三层实用数据质检（DuckDB 全市场硬质检、优先 QMT / 回退 AKShare 的盘后全市场快照轻对账、异常标的按需精准复核）。
 6. 实现历史 **PIT 股票池**（含退市股、`namechange` 重建历史 ST 区间、双重停牌判定、次新与 ADV 过滤、行业映射）与**本地 PIT 后复权/持有期标签**。
-7. 实现 `quant data export-qlib`，一键导出干净数据供上游独立 Qlib 环境使用。
+7. 实现 `qw data export-qlib`，一键导出干净数据供上游独立 Qlib 环境使用。
 
 ### 0.2 明确不做（Non-goals）
 - 不在本阶段实现因子计算引擎、模型训练或 Qlib 运行时调用；
@@ -25,7 +25,7 @@
 1. `uv run pytest tests/data` 在无网络、无 token 下 100% 通过（使用录制 Fixture 与合成数据）；
 2. 质检拦截测试通过：单位错乱（手/股、千元/元）、OHLC 倒挂、当日股票覆盖骤降、主备收盘价超 1 分钱、复权因子跨源混拼均能稳定拦截报错；
 3. PIT 测试通过：已退市股票在退市前仍入选历史股票池；历史上曾 ST 后摘帽的股票只在 ST 区间内被剔除；篡改 `T` 日之后的复权因子或价格不改变 `T` 日的 PIT 后复权序列；
-4. 在线与真机验收（人工执行）：① 用真实 2,000 积分 token 跑通 `quant data probe`、增量拉取最近 10 个交易日全市场数据、跑通 `quant data check` 与 `quant data export-qlib`；② 在本地真实 QMT 终端运行一次 `qmt_exporter_script.py` 盘前与盘后导出，核验 `qmt_meta.json` 中的 `python_version`/`terminal_version`/`volume_unit`、`get_instrumentdetail`/`get_full_tick` 实际字段映射与 `qmt_export.py` `.fin`/`sha256` 校验全通过。
+4. 在线与真机验收（人工执行）：① 用真实 2,000 积分 token 跑通 `qw data probe`、增量拉取最近 10 个交易日全市场数据、跑通 `qw data check` 与 `qw data export-qlib`；② 在本地真实 QMT 终端运行一次 `qmt_exporter_script.py` 盘前与盘后导出，核验 `qmt_meta.json` 中的 `python_version`/`terminal_version`/`volume_unit`、`get_instrumentdetail`/`get_full_tick` 实际字段映射与 `qmt_export.py` `.fin`/`sha256` 校验全通过。
 
 ---
 
@@ -60,7 +60,7 @@ src/quant/
     universe.py                  # 历史 PIT 股票池构建（退市/ST/停牌/次新/ADV/行业）
     adjust.py                    # 本地 PIT 后复权全收益序列 + 开盘到开盘持有期标签
     qlib_export.py               # 单向导出 Qlib 数据目录
-    cli.py                       # quant data <probe|sync|update|check|export-qlib>
+    cli.py                       # qw data <probe|sync|update|check|export-qlib>
 tests/
   fixtures/
     core/trade_cal.parquet       # 20 个交易日合成日历（供 T1.1 离线单测）
@@ -392,7 +392,7 @@ quality:
 | 层级 | 执行时机 | 检查项 | 失败处理 |
 |---|---|---|---|
 | **Layer 1：单源全市场硬质检** | 每次 `sync`/`update` 后自动运行（DuckDB SQL，秒级） | ① `high >= max(open,close) >= min(open,close) >= low > 0`；② `volume_shares > 0` 时均价 `turnover_cny / volume_shares ∈ [low*0.99, high*1.01]`（抓单位换算错误）；③ 股票数相对前 5 交易日均值跌幅 `<= 5%`；④ 主键无重复；⑤ 除权日 `adj[t]/adj[t-1]` 与 `dividend` 理论乘数 `(prev_close * (1 + bonus_ratio)) / (prev_close - cash_div)` 偏差在容差内 | `blocker`：阻断当日数据标记为 `ready`，输出异常样本 CSV |
-| **Layer 2：盘后快照轻对账** | 每日 15:30 后 `quant data check --date <T>` | **优先读 QMT 当日导出快照**（零反爬、与实盘柜台一致），QMT 不可用时回退 **AKShare 1 次全市场批量快照**，比对 Tushare 当日未复权 `close`（容差 `<= 0.01 CNY`）与 `turnover_cny`（`<= 0.1%` 或 `<= 1,000 CNY`） | 差异行超阈值则告警并输出 `diff_report.csv`；盘前实盘风控据此决策 |
+| **Layer 2：盘后快照轻对账** | 每日 15:30 后 `qw data check --date <T>` | **优先读 QMT 当日导出快照**（零反爬、与实盘柜台一致），QMT 不可用时回退 **AKShare 1 次全市场批量快照**，比对 Tushare 当日未复权 `close`（容差 `<= 0.01 CNY`）与 `turnover_cny`（`<= 0.1%` 或 `<= 1,000 CNY`） | 差异行超阈值则告警并输出 `diff_report.csv`；盘前实盘风控据此决策 |
 | **Layer 3：异常标的按需复核** | 历史回填或触发异常跳变（单日后复权收益 `|r| > 25%` 且非无涨跌幅新股/北交所） | 仅针对异常标的调备源复核原价与相邻日复权比值 `adj[t]/adj[t-1]` | 生成人工复核报告 |
 
 **质检结果落库与 `available_at` 规则（写入 `canonical/quality_log.parquet`）**：
@@ -426,7 +426,7 @@ quality:
 
 ### 3.4 Qlib 单向导出（`data/qlib_export.py`）
 
-`quant data export-qlib --output <dir> --start ... --end ...` 导出标准 Qlib 数据结构（兼容 `qlib.init(provider_uri=<dir>)`）：
+`qw data export-qlib --output <dir> --start ... --end ...` 导出标准 Qlib 数据结构（兼容 `qlib.init(provider_uri=<dir>)`）：
 - **代码前缀与目录大小写映射（严格遵循 Qlib 惯例）**：
   - `XSHG:600000` → `instruments/*.txt` 写**大写** `SH600000`，`features/` 子目录名用**小写** `sh600000/`；
   - `XSHE:000001` → `instruments/*.txt` 写**大写** `SZ000001`，`features/` 子目录名用**小写** `sz000001/`；
@@ -456,10 +456,10 @@ quality:
 
 | 任务卡 | 内容 | 依赖 | 可并行 |
 |---|---|---|---|
-| **T1.1** | 初始化 `pyproject.toml`（含 `psutil` 与 `ruff`/`mypy` 严格度基线）、`uv.lock`、`.gitignore`、`config/sources.yaml`、`config/capabilities.yaml` 默认模板、`src/quant/core/`（§2.0 全部冻结模型/`derive_board`/`TradingCalendar`/冻结错误码/`psutil` `RunMeta`）与 CLI 骨架（**须先串行合入，冻结契约后再并行分发 T1.2/T1.3**） | 无 | 否 |
-| **T1.2** | 实现 `DataSource` 协议、`sources/tushare.py`（按 `trade_date` 批量、限流退避、单位换算、`board` 推导、分红仅取 `div_proc=='实施'` 的税前 `cash_div_tax` 与 `stk_div`）、`sources/akshare.py`（快照+行业/指数+分红 `÷10` 换算+复核）与 `sources/probe.py` + 离线测试 | T1.1 | 与 T1.3 并行 |
-| **T1.7** | 实现 QMT 内置数据导出模块：`sources/qmt_exporter_script.py`（零三方依赖客户端薄脚本：盘前涨跌停/停牌、盘后 `dividend_type='none'` 未复权日线、盘中快照与 `.fin` 原子落盘）+ `sources/qmt_export.py`（`DataSource` 适配器、`.fin`/`sha256` 校验、手/股单位自检）+ `test_qmt_export.py` | T1.2 | 与 T1.3/T1.4/T1.5 并行 |
-| **T1.3** | 实现 `data/store.py`（Parquet 分区存储、DuckDB 视图、断点表、`quality_log.parquet` 与 `revisions_log.parquet` 读写、禁混复权因子校验）与 `data/sync.py`（回填与每日增量）+ 测试 | T1.1 | 与 T1.2 并行 |
+| **T1.1** | 初始化 `pyproject.toml`（含 `[project.scripts] qw = "quant.__main__:main"`、`psutil` 与 `ruff`/`mypy` 严格度基线）、`uv.lock`、`.gitignore`、`config/sources.yaml`、`config/capabilities.yaml` 默认模板、`src/quant/core/`（§2.0 全部冻结模型/`derive_board`/`TradingCalendar`/冻结错误码/`psutil` `RunMeta`）、**`src/quant/data/sources/base.py`（冻结 `DataSource` Protocol，彻底消除 T1.2/T1.3/T1.7 并行源码依赖）** 与 CLI 骨架（**须先串行合入 `main`**） | 无 | 否 |
+| **T1.2** | 基于已冻结的 `DataSource` Protocol 实现 `sources/tushare.py`（按 `trade_date` 批量、限流退避、单位换算、过滤 B 股与 `board` 推导、分红 2,000 行分页+仅取 `div_proc=='实施'` 税前 `cash_div_tax` 与 `stk_div`）、`sources/akshare.py`（快照+行业/指数+分红 `÷10` 换算+复核）与 `sources/probe.py` + 离线测试 | T1.1 | 与 T1.3 / T1.7 并行 |
+| **T1.7** | 基于已冻结的 `DataSource` Protocol 实现 QMT 内置数据导出模块：`sources/qmt_exporter_script.py`（Python 3.6+ 零三方依赖薄脚本 + 旁路配置 + 共用 `.fin` JSON 协议）+ `sources/qmt_export.py`（`DataSource` 适配器、`.fin`/`sha256` 校验、手/股单位自检）+ `test_qmt_export.py` | T1.1 | 与 T1.2 / T1.3 / T1.4 / T1.5 并行 |
+| **T1.3** | 基于已冻结的 `DataSource` Protocol 实现 `data/store.py`（Parquet 分区存储、DuckDB 视图、断点表、`quality_log.parquet` 与 `revisions_log.parquet` 读写、禁混复权因子校验）与 `data/sync.py`（回填与每日增量）+ 测试 | T1.1 | 与 T1.2 / T1.7 并行 |
 | **T1.4** | 实现 `data/quality.py`（Layer 1 硬质检 + Layer 2 盘后快照轻对账〔优先 `qmt_export`、回退 `akshare`〕+ Layer 3 异常复核，并将 `checked_at`/`available_at`/`availability_basis` 写入 `quality_log.parquet`）+ 测试 | T1.2, T1.3 | 与 T1.7 并行 |
 | **T1.5** | 实现 `data/universe.py`（退市/ST/停牌/次新/ADV/行业）与 `data/adjust.py`（本地 PIT 后复权与持有期标签，从 `quality_log.parquet` 读取 `available_at` 作为 `label_available_time`）+ 测试 | T1.3, T1.4 | 与 T1.7 并行（串行于 T1.4 之后） |
-| **T1.6** | 实现 `data/qlib_export.py`（大写 `instruments` / 小写 `features/` 目录）与 `quant data` 完整 CLI（含 `qmt_export` 探针与校验接入）；补充小样本端到端测试；用真实 2,000 积分 token 与 QMT 导出目录执行在线验收 | T1.4, T1.5, T1.7 | 否 |
+| **T1.6** | 实现 `data/qlib_export.py`（大写 `instruments` / 小写 `features/` 目录）与 `qw data` 完整 CLI（含 `qmt_export` 探针与校验接入）；补充小样本端到端测试；用真实 2,000 积分 token 与 QMT 导出目录执行在线验收 | T1.4, T1.5, T1.7 | 否 |

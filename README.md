@@ -16,7 +16,7 @@ QuantWorkspace 与 Qlib 采用**上游单向文件契约解耦**：
 ```text
 [QuantWorkspace data/] Tushare(2000积分) + QMT 内置导出 + AKShare → Parquet/DuckDB (唯一真相源)
         │
-        ├── quant data export-qlib ──▶ [独立 Qlib 研究环境：因子 / 模型训练]
+        ├── qw data export-qlib ──▶ [独立 Qlib 研究环境：因子 / 模型训练]
         │                                             │
         │                                  输出标准 signals.parquet
         ▼                                             ▼

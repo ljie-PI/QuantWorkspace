@@ -13,7 +13,7 @@ v2.2 设计通过 `adapters/qlib` 在运行时把本地 DuckDB/Parquet PIT 视�
 
 1. **核心包 `quant` 不安装、不导入 `pyqlib`**，Python 版本要求放宽为 `>=3.12`（兼容 3.12/3.13/3.14）。
 2. Qlib 作为**独立的外部上游研究环境**（如独立 `.venv-qlib` 使用 Python 3.12）：
-   - 下游到上游：`quant data export-qlib` 将经过质检与 PIT 整理的本地数据一键导出到 Qlib 数据目录；
+   - 下游到上游：`qw data export-qlib` 将经过质检与 PIT 整理的本地数据一键导出到 Qlib 数据目录；
    - 上游到下游：Qlib（或任何自定义 Polars/LightGBM 研究脚本）训练并推理后，只需输出一份标准 `signals.parquet`（`decision_date, instrument_id, score, model_version, signal_id`）。
 3. 本仓库 `research/` 模块仅提供三类补齐 Qlib 研究短板的轻量工具：信号契约校验、多日标签 Purged+Embargo 切分校验、HAC 稳健统计与 5 元最低佣金资金敏感性诊断，外加可直接套用的原生 Qlib 配置模板。
 

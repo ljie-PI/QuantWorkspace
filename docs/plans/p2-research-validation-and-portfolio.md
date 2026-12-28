@@ -43,7 +43,7 @@ src/quant/
     signals.py                   # signals.parquet 加载、Schema/覆盖/异常值校验
     splits.py                    # Purged + Embargo 滚动切分与 label_available_time 校验
     diagnostics.py               # RankIC/ICIR、HAC(Newey-West)、分组收益、资金与 5 元最低佣金敏感性
-    cli.py                       # quant research validate
+    cli.py                       # qw research validate
     templates/
       README.md                  # 如何在独立 .venv-qlib 中使用本系统导出的数据跑 Alpha158 + LightGBM
       qlib_alpha158_lgb.yaml     # 原生 Qlib workflow 配置模板（含 Purge 边界）
@@ -53,7 +53,7 @@ src/quant/
     builder.py                   # 规则化可交易 Top-K（缓冲带、停牌锁仓、行业/单票上限、百股可买性）
     optimizer.py                 # 可选轻量 CVXPY 凸优化（[optimize] extra，默认关闭）
     position_diff.py             # TargetPortfolio + AccountSnapshot → 先卖后买、整手与 5 元最低佣金差额
-    cli.py                       # quant portfolio build
+    cli.py                       # qw portfolio build
 tests/
   research/
     test_signals_contract.py
@@ -89,27 +89,29 @@ tests/
 ```python
 class SplitSpec(BaseModel):
     train_start: date
-    train_end: date               # 决策日上限
+    train_end: date               # 训练集标签退出日上限
+    fit_cutoff: AwareDatetime     # 模型拟合截止时刻（所有训练标签必须已在此前通过质检成熟）
     valid_start: date
     valid_end: date
     holding_sessions: int         # 多日持有期 h >= 1
-    embargo_sessions: int = 1     # 额外隔离交易日数
+    embargo_sessions: int = 1     # train_end 与 valid_start 之间的隔离交易日数（>= 1）
 ```
 
-- **硬校验规则**：对训练集中的每一条样本 `(decision_date, entry_date, exit_date, label_available_time)`，必须同时满足：
-  1. `exit_date <= train_end`（或更严格：`exit_date < valid_start`）；
+- **硬校验规则（三条全部满足，无二选一歧义）**：对训练集中的每一条样本 `(decision_date, entry_date, exit_date, label_available_time)`，必须同时满足：
+  1. `exit_date <= train_end`（严格禁止任何在训练截止日后才退出的标签进入拟合）；
   2. `label_available_time <= fit_cutoff`；
-  3. 验证/滚动测试窗起始日与训练集最后一个有效 `exit_date` 之间至少相隔 `embargo_sessions` 个交易日。
-- 违反任一条直接抛 `PIT_LABEL_NOT_MATURED`，列出泄漏样本数与最晚泄漏 `exit_date`。
+  3. 交易日历上 `train_end` 与 `valid_start` 之间至少间隔 `embargo_sessions` 个交易日（当 `embargo_sessions >= 1` 时自然保证 `exit_date < valid_start`）。
+- 违反任一条直接抛 `QuantError(code="PIT_LABEL_NOT_MATURED")`，列出泄漏样本数与最晚泄漏 `exit_date`。
 - 提供 `make_rolling_splits(calendar, start, end, train_sessions, test_sessions, holding_sessions, embargo_sessions)` 生成器，可直接把安全日期段写进 Qlib workflow YAML。
 
 ### 2.3 稳健统计诊断与最低佣金敏感性（`research/diagnostics.py`）
 
 `validate_signals(signals, labels, universe, capital_grid=[50_000, 200_000, 500_000, 1_000_000], top_k_grid=[10, 20, 30, 50])` 输出 `SignalValidationReport`（JSON + Markdown）：
 1. **覆盖与截面健康**：每期候选池覆盖率、缺失原因、常量截面计数。
-2. **IC / RankIC 与 HAC 检验**：
+2. **IC / RankIC 与 HAC 检验（精确统计口径）**：
    - 逐日横截面 Pearson IC 与 Spearman RankIC（并列按平均秩）；
-   - 普通 `t_stat` 与 **Newey-West HAC 稳健 `t_stat_hac` / `p_value_hac`**（默认滞后阶数 `maxlags = max(holding_sessions - 1, int(4 * (T / 100) ** (2 / 9)))`），同时给出非重叠步长抽样（每隔 `holding_sessions` 天取一期）的均值与 t 值作对照。
+   - 普通 `t_stat` 按样本标准差 `ddof=1` 计算（`mean / (std(ddof=1) / sqrt(T))`）；
+   - **Newey-West HAC 稳健 `t_stat_hac` / 双侧 `p_value_hac`**：统一调用 `statsmodels.api.OLS(ic_series, ones).fit(cov_type="HAC", cov_kwds={"maxlags": maxlags, "use_correction": True})`（Bartlett 核、有限样本自由度校正），默认滞后阶数 `maxlags = max(holding_sessions - 1, int(4 * (T / 100) ** (2 / 9)))`，直接取 `fit().tvalues[0]` 与 `fit().pvalues[0]`；同时给出非重叠步长抽样对照。单测须验证：`maxlags=0` 时与经典样本 `ddof=1` t 检验精确一致（误差 `< 1e-10`），且固定种子 AR(1) 序列的 HAC 结果与 `statsmodels` 参考值一致。
 3. **分组收益与衰减**：5/10 组等权收益与单调性（组 1 到组 N Spearman 相关），支持对比 1/5/10/20 日持有期衰减。
 4. **个人资金 × 5 元最低佣金敏感性矩阵**：
    - 对每个 `(capital, top_k)` 组合估算单票平均调仓额 `trade_amt = capital / top_k`，计算**实际有效双边佣金率** `max(5.0, trade_amt * comm_rate) / trade_amt`、加上卖出印花税（`0.05%`）与过户费后的单次换手总摩擦，以及**1 手价格超过 `max_single_weight × capital` 的候选股占比**。
@@ -149,7 +151,9 @@ class TopKConfig(BaseModel):
 
 ### 3.2 先卖后买持仓差额（`portfolio/position_diff.py`）
 
-输入：`TargetPortfolio`、`AccountSnapshot`（真实 `cash`、每股 `total_shares` 与 `sellable_shares`）、执行时点参考价 `prices`、以及 `backtest/rules.py` 与 `backtest/cost.py`（Phase 2 可先通过轻量接口定义，Phase 3 接入完整实现）。
+> **无循环依赖约束**：跨模块共享交易模型（`TargetPortfolio`、`TargetPosition`、`AccountSnapshot`、`Position`、`OrderIntent`、`FeeBreakdown`、`RuleDecision`）与 `LotRuleProvider` / `CostCalculator` Protocol 统一定义于 `src/quant/core/`（在拆出 Phase 2 子卡前先行冻结）。`portfolio/` **只依赖 `core/`，绝不导入 `backtest/`**；Phase 3 的 `backtest/engine.py` 实现这些 Protocol 并注入 `build_position_diff(...)`。
+
+输入：`TargetPortfolio`、`AccountSnapshot`（真实 `cash`、每股 `total_shares` 与 `sellable_shares`）、执行时点参考价 `prices`、以及注入的 `lot_rules: LotRuleProvider` 与 `cost_calc: CostCalculator`。
 
 **核心逻辑**：
 1. **生成卖单队列（优先）**：
