@@ -202,7 +202,7 @@ uv run qw live paper-run --date 2026-12-29
 | 错误码 | 触发模块 | 含义 |
 |---|---|---|
 | `CFG_INVALID` | `core` | 配置文件缺失、Schema 校验失败或能力不支持 |
-| `SOURCE_UNSUPPORTED` / `SOURCE_AUTH_FAILED` / `SOURCE_RATE_LIMITED` | `data/sources` | 数据源不支持该接口 / 权限不足 / 限流重试耗尽 |
+| `SOURCE_UNSUPPORTED` / `SOURCE_AUTH_FAILED` / `SOURCE_RATE_LIMITED` / `SOURCE_DATA_NOT_READY` | `data/sources` | 数据源不支持该接口 / 权限不足 / 限流重试耗尽 / 导出文件缺失或未就绪 |
 | `DATA_ADJ_SOURCE_MIXED` | `data/store` | 同一标的 `adj_factor` 试图混写不同数据源 |
 | `DATA_QUALITY_BLOCKER` / `DATA_SPOT_MISMATCH` | `data/quality` | Layer 1 硬质检阻断 / Layer 2 盘后快照超差 |
 | `SIGNAL_CONTRACT_INVALID` | `research/signals` | `signals.parquet` 缺列、非交易日、重复键、含 `NaN`/`inf` 或量纲异常 |
