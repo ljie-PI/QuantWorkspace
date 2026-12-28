@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import math
 import os
 import re
 import time
@@ -13,6 +14,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from qw.core.config import TushareSourceConfig
@@ -129,6 +131,58 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return any(kw in msg for kw in _RATE_LIMIT_KEYWORDS) or bool(_RATE_LIMIT_STATUS_RE.search(msg))
 
 
+def _is_scalar_na(val: Any) -> bool:
+    if val is None or val is pd.NA or val is pd.NaT:
+        return True
+    if isinstance(val, (float, np.floating)):
+        return math.isnan(float(val))
+    if isinstance(val, (int, str, bytes, bool, np.bool_, np.integer, date, datetime, Decimal)):
+        return False
+    try:
+        res = pd.isna(val)
+        return bool(res) if isinstance(res, (bool, np.bool_)) else False
+    except (TypeError, ValueError):
+        return False
+
+
+def _cells_equal(a: Any, b: Any) -> bool:
+    a_na = _is_scalar_na(a)
+    b_na = _is_scalar_na(b)
+    if a_na or b_na:
+        return a_na and b_na
+    if isinstance(a, (bool, np.bool_)) != isinstance(b, (bool, np.bool_)):
+        return False
+    try:
+        return bool(a == b)
+    except (TypeError, ValueError):
+        return False
+
+
+def _series_values_equal(left: pd.Series, right: pd.Series) -> bool:
+    if left.dtype == right.dtype and left.dtype != object:
+        return bool(left.reset_index(drop=True).equals(right.reset_index(drop=True)))
+    return all(_cells_equal(a, b) for a, b in zip(left.tolist(), right.tolist(), strict=True))
+
+
+def _pages_equal(left: pd.DataFrame, right: pd.DataFrame) -> bool:
+    if left.shape != right.shape:
+        return False
+    left_order = sorted(
+        range(len(left.columns)),
+        key=lambda i: (type(left.columns[i]).__qualname__, str(left.columns[i])),
+    )
+    right_order = sorted(
+        range(len(right.columns)),
+        key=lambda i: (type(right.columns[i]).__qualname__, str(right.columns[i])),
+    )
+    if [left.columns[i] for i in left_order] != [right.columns[i] for i in right_order]:
+        return False
+    return all(
+        _series_values_equal(left.iloc[:, li], right.iloc[:, ri])
+        for li, ri in zip(left_order, right_order, strict=True)
+    )
+
+
 class TushareSource:
     """Tushare Pro adapter strictly fetching raw unadjusted prices by ``trade_date``."""
 
@@ -145,6 +199,7 @@ class TushareSource:
         dividend_page_size: int = 2000,
         namechange_page_size: int = 5000,
         industry_page_size: int = 2000,
+        max_pages: int = 200,
         backoff_base_sec: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -178,9 +233,16 @@ class TushareSource:
                     message=f"{label} must be > 0, got {size}",
                 )
 
+        if max_pages <= 0:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"max_pages must be > 0, got {max_pages}",
+            )
+
         self.dividend_page_size: int = dividend_page_size
         self.namechange_page_size: int = namechange_page_size
         self.industry_page_size: int = industry_page_size
+        self.max_pages: int = max_pages
         self._backoff_base_sec: float = backoff_base_sec
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
@@ -353,6 +415,26 @@ class TushareSource:
             details={"provider": self.name, "endpoint": endpoint, "reason": "upstream_error"},
         )
 
+    def _pagination_error_details(
+        self,
+        *,
+        endpoint: str,
+        reason: str,
+        page_size: int,
+        offset: int,
+        pages_fetched: int,
+    ) -> dict[str, Any]:
+        return {
+            "provider": self.name,
+            "endpoint": endpoint,
+            "reason": reason,
+            "page_size": page_size,
+            "offset": offset,
+            "pages_fetched": pages_fetched,
+            "max_pages": self.max_pages,
+            "hint": "upstream endpoint may ignore limit/offset pagination",
+        }
+
     def _fetch_paginated(
         self,
         endpoint: str,
@@ -360,14 +442,59 @@ class TushareSource:
         page_size: int,
         **kwargs: Any,
     ) -> pd.DataFrame:
+        if page_size <= 0:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"page_size must be > 0, got {page_size}",
+            )
+        if self.max_pages <= 0:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"max_pages must be > 0, got {self.max_pages}",
+            )
+
         offset = 0
+        page_num = 0
+        prev_page: pd.DataFrame | None = None
         pages: list[pd.DataFrame] = []
         while True:
             page = self._call_api(endpoint, limit=page_size, offset=offset, **kwargs)
+            page_num += 1
+            if prev_page is not None and not page.empty and _pages_equal(page, prev_page):
+                raise QuantError(
+                    code=SOURCE_UNSUPPORTED,
+                    message=(
+                        f"tushare pagination on {endpoint} returned duplicate adjacent page "
+                        f"at offset={offset} (page {page_num})"
+                    ),
+                    details=self._pagination_error_details(
+                        endpoint=endpoint,
+                        reason="pagination_duplicate_page",
+                        page_size=page_size,
+                        offset=offset,
+                        pages_fetched=page_num,
+                    ),
+                )
             if not page.empty:
                 pages.append(page)
+            prev_page = page
             if len(page) < page_size:
                 break
+            if page_num >= self.max_pages:
+                raise QuantError(
+                    code=SOURCE_UNSUPPORTED,
+                    message=(
+                        f"tushare pagination on {endpoint} exceeded max_pages="
+                        f"{self.max_pages} at offset={offset}"
+                    ),
+                    details=self._pagination_error_details(
+                        endpoint=endpoint,
+                        reason="pagination_max_pages_exceeded",
+                        page_size=page_size,
+                        offset=offset,
+                        pages_fetched=page_num,
+                    ),
+                )
             offset += page_size
         if not pages:
             return pd.DataFrame()
