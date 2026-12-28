@@ -1,0 +1,7 @@
+[
+  {"exchange": "SSE", "cal_date": "20260703", "is_open": 1},
+  {"exchange": "SSE", "cal_date": "20260704", "is_open": 0},
+  {"exchange": "SSE", "cal_date": "20260705", "is_open": 0},
+  {"exchange": "SSE", "cal_date": "20260706", "is_open": 1},
+  {"exchange": "SSE", "cal_date": "20260707", "is_open": 1}
+]

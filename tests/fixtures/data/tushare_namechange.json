@@ -1,0 +1,32 @@
+[
+  {
+    "ts_code": "600000.SH",
+    "name": "示例银行",
+    "start_date": "19991110",
+    "end_date": null
+  },
+  {
+    "ts_code": "000018.SZ",
+    "name": "*ST示例",
+    "start_date": "20230504",
+    "end_date": "20240430"
+  },
+  {
+    "ts_code": "000018.SZ",
+    "name": "退市示例",
+    "start_date": "20240501",
+    "end_date": "20240620"
+  },
+  {
+    "ts_code": "002594.SZ",
+    "name": "ST制造",
+    "start_date": "20210420",
+    "end_date": "20220420"
+  },
+  {
+    "ts_code": "002594.SZ",
+    "name": "示例制造",
+    "start_date": "20220421",
+    "end_date": null
+  }
+]
