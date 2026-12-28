@@ -9,6 +9,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from qw.core.config import DatasetRouteConfig, SourcesConfig, load_sources_config
@@ -1882,3 +1884,158 @@ class TestDataSyncAndUpdate:
         assert store.is_checkpoint_completed("suspend", d1.isoformat())
         assert len(store.read_canonical("stk_limit")) == 2
         assert store.read_canonical("suspend")["instrument_id"].tolist() == ["XSHE:000001"]
+
+    @pytest.mark.parametrize(
+        "target_date",
+        [date(2026, 7, 5), date(2026, 7, 6)],
+        ids=["weekend_closed", "weekday_open"],
+    )
+    def test_update_raises_cfg_invalid_when_trade_cal_missing_and_no_route(
+        self,
+        tmp_path: Path,
+        target_date: date,
+    ) -> None:
+        cfg_no_cal = SourcesConfig(
+            datasets={"daily": DatasetRouteConfig(primary="tushare", fallback=[])}
+        )
+        store = DataStore(tmp_path / "store", sources_config=cfg_no_cal)
+        ts_source = _FakeDataSource(
+            "tushare",
+            daily_by_date={
+                target_date: _sample_daily_row(target_date, "XSHG:600000", 10.5, "tushare")
+            },
+        )
+
+        assert not store.canonical_path("trade_cal").exists()
+        with pytest.raises(QuantError) as exc_info:
+            update(store, {"tushare": ts_source}, cfg_no_cal, target_date, datasets=["daily"])
+
+        assert exc_info.value.code == CFG_INVALID
+        assert "trade_cal" in exc_info.value.message
+        assert exc_info.value.details.get("trade_date") == target_date.isoformat()
+        assert ts_source.calls == []
+        assert store.get_checkpoint("daily", target_date.isoformat()) is None
+        assert store.read_canonical("daily").empty
+
+    def test_update_raises_cfg_invalid_when_trade_cal_empty_and_no_route(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cfg_no_cal = SourcesConfig(
+            datasets={"daily": DatasetRouteConfig(primary="tushare", fallback=[])}
+        )
+        store = DataStore(tmp_path / "store", sources_config=cfg_no_cal)
+        cal_path = store.canonical_path("trade_cal")
+        cal_path.parent.mkdir(parents=True, exist_ok=True)
+        empty_tbl = pa.Table.from_pydict(
+            {"exchange": [], "trade_date": [], "is_open": []},
+            schema=store.get_spec("trade_cal").schema,
+        )
+        pq.write_table(empty_tbl, cal_path)
+        assert cal_path.is_file()
+        assert store.read_canonical("trade_cal").empty
+
+        weekend = date(2026, 7, 5)
+        ts_source = _FakeDataSource(
+            "tushare",
+            daily_by_date={weekend: _sample_daily_row(weekend, "XSHG:600000", 10.5, "tushare")},
+        )
+
+        with pytest.raises(QuantError) as exc_info:
+            update(store, {"tushare": ts_source}, cfg_no_cal, weekend, datasets=["daily"])
+
+        assert exc_info.value.code == CFG_INVALID
+        assert "trade_cal" in exc_info.value.message
+        assert exc_info.value.details.get("trade_date") == weekend.isoformat()
+        assert ts_source.calls == []
+        assert store.get_checkpoint("daily", weekend.isoformat()) is None
+        assert store.read_canonical("daily").empty
+
+    def test_update_auto_refreshes_missing_trade_cal_for_open_and_closed_days(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cfg = load_sources_config()
+
+        # Case A: Open trading day without local trade_cal.parquet -> auto-refresh then update
+        d_open = date(2026, 7, 6)
+        store_open = DataStore(tmp_path / "open_store", sources_config=cfg)
+        ts_open = _FakeDataSource(
+            "tushare",
+            trade_cal=_sample_trade_cal(),
+            daily_by_date={d_open: _sample_daily_row(d_open, "XSHG:600000", 10.5, "tushare")},
+        )
+        assert not store_open.canonical_path("trade_cal").exists()
+
+        report_open = update(store_open, {"tushare": ts_open}, cfg, d_open, datasets=["daily"])
+        assert report_open.is_trading_day is True
+        assert ts_open.calls == [("trade_cal", None), ("daily", d_open)]
+        assert store_open.is_checkpoint_completed("daily", d_open.isoformat())
+        daily_out = store_open.read_canonical("daily")
+        assert len(daily_out) == 1
+        assert daily_out.iloc[0]["close"] == pytest.approx(10.5)
+
+        # Case B: Closed non-trading day without local trade_cal.parquet -> auto-refresh then skip
+        d_closed = date(2026, 7, 5)
+        store_closed = DataStore(tmp_path / "closed_store", sources_config=cfg)
+        ts_closed = _FakeDataSource(
+            "tushare",
+            trade_cal=_sample_trade_cal(),
+            daily_by_date={d_closed: _sample_daily_row(d_closed, "XSHG:600000", 10.5, "tushare")},
+        )
+        assert not store_closed.canonical_path("trade_cal").exists()
+
+        report_closed = update(
+            store_closed,
+            {"tushare": ts_closed},
+            cfg,
+            d_closed,
+            datasets=["daily"],
+        )
+        assert report_closed.is_trading_day is False
+        assert ts_closed.calls == [("trade_cal", None)]
+        assert store_closed.get_checkpoint("daily", d_closed.isoformat()) is None
+        assert store_closed.read_canonical("daily").empty
+
+        # Case C: Explicit datasets=["trade_cal"] on closed day refreshes once and sets flag False
+        store_cal_only = DataStore(tmp_path / "cal_only_store", sources_config=cfg)
+        ts_cal_only = _FakeDataSource("tushare", trade_cal=_sample_trade_cal())
+        report_cal_only = update(
+            store_cal_only,
+            {"tushare": ts_cal_only},
+            cfg,
+            d_closed,
+            datasets=["trade_cal"],
+        )
+        assert report_cal_only.is_trading_day is False
+        assert ts_cal_only.calls == [("trade_cal", None)]
+
+    def test_update_raises_cfg_invalid_when_auto_refresh_fails_to_cover_target_date(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cfg = load_sources_config()
+        d1 = date(2026, 7, 6)
+        empty_cal = pd.DataFrame(columns=["exchange", "trade_date", "is_open"])
+
+        # Subcase A: datasets=["daily"] with empty calendar returned by auto-refresh
+        store_daily = DataStore(tmp_path / "empty_refresh_daily", sources_config=cfg)
+        ts_daily = _FakeDataSource(
+            "tushare",
+            trade_cal=empty_cal,
+            daily_by_date={d1: _sample_daily_row(d1, "XSHG:600000", 10.5, "tushare")},
+        )
+        with pytest.raises(QuantError) as exc_daily:
+            update(store_daily, {"tushare": ts_daily}, cfg, d1, datasets=["daily"])
+        assert exc_daily.value.code == CFG_INVALID
+        assert ts_daily.calls == [("trade_cal", None)]
+        assert store_daily.get_checkpoint("daily", d1.isoformat()) is None
+        assert store_daily.read_canonical("daily").empty
+
+        # Subcase B: datasets=["trade_cal"] with empty calendar returned refreshes once then raises
+        store_cal = DataStore(tmp_path / "empty_refresh_cal", sources_config=cfg)
+        ts_cal = _FakeDataSource("tushare", trade_cal=empty_cal)
+        with pytest.raises(QuantError) as exc_cal:
+            update(store_cal, {"tushare": ts_cal}, cfg, d1, datasets=["trade_cal"])
+        assert exc_cal.value.code == CFG_INVALID
+        assert ts_cal.calls == [("trade_cal", None)]

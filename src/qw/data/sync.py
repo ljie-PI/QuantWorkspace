@@ -642,7 +642,7 @@ class DataSyncer:
             trade_cal_refreshed = True
 
         cal_map = self._read_trade_cal_status()
-        if cal_map is not None and trade_date not in cal_map:
+        if cal_map is None or trade_date not in cal_map:
             if not trade_cal_refreshed and "trade_cal" in self.sources_config.datasets:
                 report.steps.append(
                     self._run_routed_step(
@@ -654,19 +654,32 @@ class DataSyncer:
                         fill_missing_from_fallback=fill_missing_from_fallback,
                     )
                 )
+                trade_cal_refreshed = True
                 cal_map = self._read_trade_cal_status()
 
             if cal_map is None or trade_date not in cal_map:
+                if not cal_map:
+                    message = (
+                        "canonical trade_cal.parquet not found or empty; "
+                        f"sync 'trade_cal' covering {trade_date.isoformat()} before running "
+                        "update()"
+                    )
+                else:
+                    message = (
+                        f"stored trade_cal.parquet does not cover {trade_date.isoformat()}; "
+                        "sync 'trade_cal' before running update()"
+                    )
                 raise QuantError(
                     code=CFG_INVALID,
-                    message=(
-                        f"stored trade_cal.parquet does not cover {trade_date.isoformat()} "
-                        "even after refreshing trade_cal"
-                    ),
-                    details={"trade_date": trade_date.isoformat()},
+                    message=message,
+                    details={
+                        "trade_date": trade_date.isoformat(),
+                        "trade_cal_refreshed": trade_cal_refreshed,
+                        "calendar_present": cal_map is not None,
+                    },
                 )
 
-        if cal_map is not None and not cal_map[trade_date]:
+        if not cal_map[trade_date]:
             logger.info(
                 "Skipping incremental update for closed non-trading date %s",
                 trade_date.isoformat(),
