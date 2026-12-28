@@ -46,8 +46,9 @@ Qlib 已经把**因子表达式（Alpha158/360）与机器学习建模（LightGB
 ```mermaid
 flowchart LR
     subgraph Sources["多数据源（可插拔）"]
-        TS["Tushare Pro (2000 积分主库)"]
-        AK["AKShare (快照/补充/核对)"]
+        TS["Tushare Pro (2000 积分历史主库)"]
+        QD["QMT 内置导出 (当日行情/涨跌停/实时快照)"]
+        AK["AKShare (补充/备选校验)"]
     end
 
     subgraph Core["QuantWorkspace 核心系统（5 个核心模块）"]
@@ -68,6 +69,7 @@ flowchart LR
     end
 
     TS --> Data
+    QD --> Data
     AK --> Data
     Data -- "export-qlib\n(PIT 后复权 + 股票池)" --> QE
     QE -- "signals.parquet\n(date, id, score)" --> Research
@@ -100,8 +102,10 @@ src/quant/
 │   ├── sources/
 │   │   ├── base.py              # DataSource Protocol
 │   │   ├── tushare.py           # Tushare Pro（按 trade_date 批量拉取、限流退避、断点续传）
-│   │   ├── akshare.py           # AKShare（盘后全市场快照、行业/指数补充、异常抽检）
-│   │   └── probe.py             # 权限探针 → config/capabilities.yaml
+│   │   ├── qmt_export.py        # QMT 内置导出读取适配器（校验 .fin/sha256、未复权行情/涨跌停/实时快照）
+│   │   ├── qmt_exporter_script.py # QMT 客户端零三方依赖行情导出薄脚本（不含 xtquant）
+│   │   ├── akshare.py           # AKShare（行业/指数补充、备选快照核对）
+│   │   └── probe.py             # 权限与目录探针 → config/capabilities.yaml
 │   ├── store.py                 # Parquet 分区归档 + DuckDB 统一视图
 │   ├── quality.py               # 三层实用质检（单源硬质检 / 盘后快照对账 / 异常复核）
 │   ├── universe.py              # 历史 PIT 股票池（退市/ST/停牌/次新/流动性/行业）
@@ -156,17 +160,24 @@ src/quant/
 | `circ_mv_cny` / `total_mv_cny` | **元**（CNY） | `daily_basic.circ_mv × 10,000`（万元） | 统一为元 |
 | `turnover_rate` | **小数**（`0.05` 表示 5%） | `daily_basic.turnover_rate ÷ 100` | 统一为小数 |
 
-### 3.2 Tushare 2,000 积分 + AKShare 多源分工与合并规则
+### 3.2 Tushare 2,000 积分 + QMT 内置导出 + AKShare 多源分工与合并规则
 
-1. **权限探针先行（`quant data probe`）**：使用真实 token 与网络对计划使用的全部 Tushare/AKShare 接口试调最小样本，输出 `config/capabilities.yaml`，标明每个接口的 `verified / denied / rate_limit`。
-2. **Tushare 2,000 积分按 `trade_date` 批量拉取**：`daily`、`adj_factor`、`daily_basic`、`stk_limit`、`suspend_d` 一律按交易日维度批量拉取（1 天 1 次请求覆盖全市场 ~5,000 股，10 年历史仅 ~2,430 次请求；支持断点续传与限流退避；之后每日盘后增量只需 ~5 次请求）。
-3. **数据集分工与兜底合并**：
+1. **权限与目录探针先行（`quant data probe`）**：实测计划使用的全部 Tushare/AKShare 接口及 QMT 导出目录（`QUANT_QMT_EXPORT_DIR`）可用性，输出 `config/capabilities.yaml`，标明每个数据源的 `verified / denied / rate_limit`。
+2. **Tushare 2,000 积分按 `trade_date` 批量拉取（历史全量研究主库）**：`daily`、`adj_factor`、`daily_basic`、`stk_limit`、`suspend_d` 一律按交易日维度批量拉取（1 天 1 次请求覆盖全市场 ~5,000 股，10 年历史仅 ~2,430 次请求；支持断点续传与限流退避；之后每日盘后增量只需 ~5 次请求）。
+3. **QMT 内置行情导出（`qmt_export`，高可信当日/盘前/实时源，零 `xtquant` 依赖）**：
+   - QMT 客户端运行极薄的零第三方依赖内置脚本（`qmt_exporter_script.py`，仅用标准库 + 原生 `get_market_data_ex(dividend_type='none')`、`get_full_tick`、`get_instrumentdetail`、`run_time`），按原子 `.tmp → fsync → os.replace → .fin` 协议导出：
+     - **盘前（08:50–09:10）**：全市场当日准确涨跌停价、前收与停牌状态（`qmt_preopen_<YYYYMMDD>.csv`）；
+     - **盘中/模拟盘按需**：目标池实时快照（`qmt_tick_snapshot.csv`）；
+     - **盘后（15:05）**：当日全市场**未复权** OHLCV + 涨跌停 + 停牌（`qmt_daily_<YYYYMMDD>.csv`）。
+   - 主系统 `qmt_export.py` 实现同一 `DataSource` 协议，仅在 `.fin` 与 `sha256` 校验通过后读取，自动核验终端 `volume` 单位（手/股）。数据仅限本人本机自用，严禁对外转发。
+4. **数据集分工与兜底合并**：
    - `raw/{provider}/{dataset}/` 按来源严格隔离存档，互不覆盖。
    - 通过 `config/sources.yaml` 为每个数据集声明 `primary`、`fallback`、`verify_with`：
-     - 主库（Tushare）：`trade_cal`、`stock_basic(L/D/P 全量含退市)`、`namechange(重建历史 ST 区间)`、`daily`、`adj_factor`、`dividend`、`daily_basic`、`stk_limit`、`suspend_d`、`index_daily`、`index_weight`；
-     - 补充/校验源（AKShare）：每日盘后 15:30 全市场实时快照（用于双源日度核对与模拟盘行情）、Tushare 2,000 积分受限接口的替代（如新版申万行业若需 5,000 积分，先以 AKShare 行业过渡并显式标记 `industry_pit_quality: current_snapshot_approx`）、以及抽样异常复核。
-   - **同表兜底合并**：主源当日缺行或故障时，仅用备源填充缺失的 `(instrument_id, trade_date)` 行，每行保留 `source` 标记并写降级日志；**绝不静默覆盖主源已有记录**。
-   - **复权因子禁混铁律**：同一只标的的 `adj_factor` 全历史必须来自单一数据源（默认 Tushare），严禁跨源拼接导致虚假跳空。
+     - 历史研究主库（Tushare）：`trade_cal`、`stock_basic(L/D/P 全量含退市)`、`namechange(重建历史 ST 区间)`、`daily`、`adj_factor`、`dividend`、`daily_basic`、`stk_limit`、`suspend_d`、`index_daily`、`index_weight`；
+     - 盘前状态 / 盘中实时 / 盘后当日校验首选（QMT `qmt_export`）：当日涨跌停与停牌校验、盘后当日未复权日线对账（零反爬、与实盘柜台一致）、模拟盘实时行情；
+     - 免费补充与离线备选源（AKShare）：Tushare 2,000 积分受限接口的替代（如行业分类，显式标记 `industry_pit_quality: current_snapshot_approx`），以及 QMT 未开机时的盘后快照对账与模拟盘行情备选。
+   - **同表兜底合并**：主源当日缺行或故障时，仅用备源（QMT 优先、AKShare 次之）填充缺失的 `(instrument_id, trade_date)` 行，每行保留 `source` 标记并写降级日志；**绝不静默覆盖主源已有记录**。
+   - **复权因子禁混铁律**：同一只标的的 `adj_factor` 全历史必须来自单一数据源（默认 Tushare），严禁将 QMT 或 AKShare 的复权因子与 Tushare 拼接。
 
 ### 3.3 原价与本地 PIT 复权（`data/adjust.py`）
 
@@ -184,8 +195,8 @@ src/quant/
    - **反单位错乱校验**：有成交时，成交均价 `turnover_cny / volume_shares` 必须落在 `[low * 0.99, high * 1.01]`（立即抓出手/股、千元/元换算错误）；
    - 覆盖完整度：对照交易日历检查缺失交易日与当日股票数骤降（如较前 5 日均值跌超 5% 阻断）；
    - 除权自洽：除权日 `adj_factor[t] / adj_factor[t-1]` 与 `dividend` 分红送转理论乘数一致性校验。
-2. **Layer 2：每日盘后轻量双源对账（不触发爬虫限流）**
-   - 15:30 后调用 AKShare **1 次全市场批量快照请求**核对 Tushare 当日 `daily`：未复权 `close` 绝对容差 `<= 0.01 CNY`，`turnover_cny` 相对容差 `<= 0.1%`（或 `<= 1,000 CNY` 以兼容 Tushare 千元取整）。异常行输出差异表并告警。
+2. **Layer 2：每日盘后轻量双源对账（优先 QMT、回退 AKShare）**
+   - 收盘后优先读取 **QMT 导出的当日全市场未复权快照**（15:05 落盘，零反爬且与实盘柜台口径一致），QMT 未开机时回退 **AKShare 1 次全市场批量快照请求**，核对 Tushare 当日 `daily`：未复权 `close` 绝对容差 `<= 0.01 CNY`，`turnover_cny` 相对容差 `<= 0.1%`（或 `<= 1,000 CNY` 以兼容 Tushare 千元取整）。异常行输出差异表并告警。
 3. **Layer 3：按需精准复核**
    - 历史回填或发现异常跳变（如单日复权收益 `|r| > 25%` 且非新股/北交所）时，仅对异常标的调用备源复核；复权因子核对比较基期无关的**相邻日比值** `adj[t] / adj[t-1]`。
 
@@ -354,7 +365,7 @@ content_sha256: "<canonical payload sha256>"
 ```
 
 - **超时安全规则**：下发目标包后未收到端内回执，批次置 `UNKNOWN`，**严禁生成新 `package_id` 自动重发**；必须先查全量委托/成交快照确认柜台无此批次委托、落盘 `NOT_FOUND_CONFIRMED` 且人工授权后才允许重发。
-- **模拟盘（`paper.py`）**：使用 AKShare 实时快照 + `backtest` 同一套规则/账本连续运行，每日输出 **回测 vs 模拟盘成交偏差日报**（价格偏离、未成交原因、费用差），作为进入小资金实盘前的准入证据。
+- **模拟盘（`paper.py`）**：优先使用 QMT 导出的盘前状态与实时快照（未开机时回退 AKShare 实时快照），配合 `backtest` 同一套规则/账本连续运行，每日输出 **回测 vs 模拟盘成交偏差日报**（价格偏离、未成交原因、费用差），作为进入小资金实盘前的准入证据。
 
 ---
 
