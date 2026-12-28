@@ -246,7 +246,7 @@ def _execute_with_run_log(
 
 def _format_quality_summary(report: QualityReport) -> str:
     return (
-        f"  {report.layer}: status={report.status} "
+        f"  {report.layer} [{report.scope}]: status={report.status} "
         f"(blockers={report.blocker_count}, warnings={report.warning_count}, "
         f"basis={report.availability_basis})"
     )
@@ -459,14 +459,26 @@ def _handle_check(
 ) -> int:
     runs_dir = _resolve_runs_dir(args, load_runtime_paths())
     layer_opt: str = str(args.layer)
+    scope_opt: str = str(getattr(args, "scope", "market"))
     params: dict[str, Any] = {
         "date": args.date,
         "layer": layer_opt,
+        "scope": scope_opt,
         "sources_config": str(Path(args.sources_config)),
     }
 
     def _run(add_artifact: ArtifactRegistrar) -> None:
         trade_d = _parse_iso_date(args.date, flag="--date")
+        if scope_opt == "financial_pit" and layer_opt not in ("all", "1"):
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    f"financial_pit scope only supports Layer 1 quality checks "
+                    f"(got --layer {layer_opt})"
+                ),
+                details={"scope": scope_opt, "layer": layer_opt},
+            )
+
         sources_cfg, store, sources = _bootstrap_store_and_sources(
             args,
             source_factory=source_factory,
@@ -480,24 +492,81 @@ def _handle_check(
         )
 
         reports: list[QualityReport] = []
-        if layer_opt in ("all", "1"):
+        if scope_opt == "financial_pit":
             reports.append(
-                checker.run_layer1(trade_d, raise_on_blocker=True, persist_log=True)
+                checker.check_financial_pit(trade_d, raise_on_blocker=True, persist_log=True)
             )
-        if layer_opt in ("all", "2"):
-            l2 = checker.run_layer2(trade_d, raise_on_mismatch=True, persist_log=True)
-            reports.append(l2)
-            if l2.status == "blocked":
-                raise QuantError(
-                    code=DATA_QUALITY_BLOCKER,
-                    message=(
-                        f"Layer 2 quality check blocked for {trade_d.isoformat()}: "
-                        f"{l2.blocker_count} blocker(s)"
-                    ),
-                    details={"trade_date": trade_d.isoformat(), "blocker_count": l2.blocker_count},
+        elif scope_opt == "market":
+            if layer_opt in ("all", "1"):
+                reports.append(
+                    checker.run_layer1(trade_d, raise_on_blocker=True, persist_log=True)
                 )
-        if layer_opt in ("all", "3"):
-            reports.append(checker.run_layer3(trade_d, persist_log=True))
+            if layer_opt in ("all", "2"):
+                l2 = checker.run_layer2(trade_d, raise_on_mismatch=True, persist_log=True)
+                reports.append(l2)
+                if l2.status == "blocked":
+                    raise QuantError(
+                        code=DATA_QUALITY_BLOCKER,
+                        message=(
+                            f"Layer 2 quality check blocked for {trade_d.isoformat()}: "
+                            f"{l2.blocker_count} blocker(s)"
+                        ),
+                        details={
+                            "trade_date": trade_d.isoformat(),
+                            "blocker_count": l2.blocker_count,
+                        },
+                    )
+            if layer_opt in ("all", "3"):
+                reports.append(checker.run_layer3(trade_d, persist_log=True))
+        else:
+            # scope == "all": run both market and financial_pit Layer 1 (when layer in all/1),
+            # persisting both scopes before raising on any blocker.
+            if layer_opt in ("all", "1"):
+                l1_market = checker.run_layer1(trade_d, raise_on_blocker=False, persist_log=True)
+                l1_fin = checker.check_financial_pit(
+                    trade_d, raise_on_blocker=False, persist_log=True
+                )
+                reports.extend([l1_market, l1_fin])
+                blocked_reports = [rep for rep in (l1_market, l1_fin) if rep.status == "blocked"]
+                if blocked_reports:
+                    last_uri: str | None = None
+                    for rep in blocked_reports:
+                        for chk in rep.checks:
+                            if chk.sample_uri:
+                                last_uri = chk.sample_uri
+                                add_artifact(chk.sample_uri)
+                    blocked_scopes = [rep.scope for rep in blocked_reports]
+                    total_blockers = sum(rep.blocker_count for rep in blocked_reports)
+                    raise QuantError(
+                        code=DATA_QUALITY_BLOCKER,
+                        message=(
+                            f"Layer 1 quality check blocked for {trade_d.isoformat()} "
+                            f"(scopes={', '.join(blocked_scopes)}, blockers={total_blockers})"
+                        ),
+                        details={
+                            "trade_date": trade_d.isoformat(),
+                            "blocked_scopes": blocked_scopes,
+                            "blocker_count": total_blockers,
+                            "report_uri": last_uri,
+                        },
+                    )
+            if layer_opt in ("all", "2"):
+                l2 = checker.run_layer2(trade_d, raise_on_mismatch=True, persist_log=True)
+                reports.append(l2)
+                if l2.status == "blocked":
+                    raise QuantError(
+                        code=DATA_QUALITY_BLOCKER,
+                        message=(
+                            f"Layer 2 quality check blocked for {trade_d.isoformat()}: "
+                            f"{l2.blocker_count} blocker(s)"
+                        ),
+                        details={
+                            "trade_date": trade_d.isoformat(),
+                            "blocker_count": l2.blocker_count,
+                        },
+                    )
+            if layer_opt in ("all", "3"):
+                reports.append(checker.run_layer3(trade_d, persist_log=True))
 
         qlog_path = store.canonical_path("quality_log")
         if qlog_path.is_file():
@@ -507,7 +576,7 @@ def _handle_check(
                 if chk.sample_uri:
                     add_artifact(chk.sample_uri)
 
-        print(f"qw data check: {trade_d.isoformat()} (layer={layer_opt})")
+        print(f"qw data check: {trade_d.isoformat()} (layer={layer_opt}, scope={scope_opt})")
         for rep in reports:
             print(_format_quality_summary(rep))
 
@@ -719,6 +788,12 @@ def register_data_subcommands(
         choices=("all", "1", "2", "3"),
         default="all",
         help="Quality layer to execute (default: all)",
+    )
+    check_parser.add_argument(
+        "--scope",
+        choices=("market", "financial_pit", "all"),
+        default="market",
+        help="Quality scope to check: market, financial_pit, or all (default: market)",
     )
     _add_common_storage_args(check_parser, include_sources_config=True, include_data_dir=True)
     check_parser.set_defaults(

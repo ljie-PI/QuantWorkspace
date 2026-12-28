@@ -10,11 +10,13 @@ datasets:
   dividend:      {primary: tushare, fallback: [akshare]}
   index_daily:   {primary: tushare, fallback: [akshare]}
   industry_map:  {primary: tushare, fallback: [akshare]}  # 2000 积分若申万历史无权限则自动切 AKShare 并打标
+  financial_pit: {primary: tushare, fallback: [], forbid_cross_source_mix: true}
 
 tushare:
   max_calls_per_min: 180          # 保守限流，遇频控自动指数退避
   retry_times: 3
   batch_mode: by_trade_date       # 强制按交易日批量拉取
+  financial_batch_mode: auto      # auto | vip | by_symbol（5000 积分自动 VIP 批量，2000 积分自动逐股）
 
 qmt_export:
   export_dir_env: QUANT_QMT_EXPORT_DIR

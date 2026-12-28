@@ -15,7 +15,9 @@ Exchange = Literal["XSHG", "XSHE", "XBSE"]
 Board = Literal["main", "chinext", "star", "bse"]
 AvailabilityBasis = Literal["observed", "estimated"]
 QualityLayer = Literal["layer1", "layer2", "layer3"]
+QualityScope = Literal["market", "financial_pit"]
 QualityStatus = Literal["pass", "warning", "blocked"]
+FinancialMetricKind = Literal["flow_ytd", "stock_point", "ratio", "per_share_raw"]
 
 _CANONICAL_RE = re.compile(r"^(XSHG|XSHE|XBSE):([0-9]{6})$")
 _SUFFIX_RE = re.compile(r"^([0-9]{6})\.(SH|SZ|BJ|XSHG|XSHE|XBSE)$")
@@ -184,6 +186,7 @@ class QualityCheckItem(BaseModel):
 class _QualitySummaryBase(BaseModel):
     trade_date: date
     layer: QualityLayer
+    scope: QualityScope = "market"
     status: QualityStatus
     checked_at: AwareDatetime
     available_at: AwareDatetime
@@ -255,12 +258,14 @@ __all__ = [
     "DividendEvent",
     "EndpointCapability",
     "Exchange",
+    "FinancialMetricKind",
     "InstrumentId",
     "ProviderCapabilities",
     "QualityCheckItem",
     "QualityLayer",
     "QualityLogRecord",
     "QualityReport",
+    "QualityScope",
     "QualityStatus",
     "RunMeta",
     "derive_board",

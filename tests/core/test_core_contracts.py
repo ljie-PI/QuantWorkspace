@@ -17,7 +17,9 @@ from qw.__main__ import build_parser, main
 from qw.core import errors
 from qw.core.calendar import TradingCalendar
 from qw.core.config import (
+    FinancialBatchMode,
     SourcesConfig,
+    TushareSourceConfig,
     load_capabilities_manifest,
     load_runtime_paths,
     load_sources_config,
@@ -28,17 +30,20 @@ from qw.core.models import (
     CapabilitiesManifest,
     DividendEvent,
     EndpointCapability,
+    FinancialMetricKind,
     ProviderCapabilities,
     QualityCheckItem,
     QualityLogRecord,
     QualityReport,
+    QualityScope,
     RunMeta,
     derive_board,
     normalize_instrument_id,
     to_qlib_symbol,
 )
 from qw.core.run_log import RunLogger, get_peak_rss_mb, write_run_meta
-from qw.data.sources.base import DataSource
+from qw.data.sources import FinancialPitDataSource as ExportedFinancialPitDataSource
+from qw.data.sources.base import DataSource, FinancialPitDataSource
 
 
 def test_quant_error_carries_code_message_and_details() -> None:
@@ -661,6 +666,156 @@ def test_cli_help_and_data_subcommand_skeleton(capsys: pytest.CaptureFixture[str
     out_data = capsys.readouterr().out
     for sub in ("probe", "sync", "update", "check", "export-qlib"):
         assert sub in out_data
+
+
+def test_quality_scope_and_financial_metric_kind_contracts() -> None:
+    assert set(get_args(QualityScope)) == {"market", "financial_pit"}
+    assert set(get_args(FinancialMetricKind)) == {
+        "flow_ytd",
+        "stock_point",
+        "ratio",
+        "per_share_raw",
+    }
+
+    tz_sh = timezone(timedelta(hours=8))
+    checked = datetime(2026, 7, 6, 15, 20, 0, tzinfo=tz_sh)
+    available = datetime(2026, 7, 6, 16, 30, 0, tzinfo=tz_sh)
+
+    # Omitting scope defaults to "market" for backward compatibility
+    report_default = QualityReport(
+        trade_date=date(2026, 7, 6),
+        layer="layer1",
+        status="pass",
+        checked_at=checked,
+        available_at=available,
+        availability_basis="observed",
+        checks=[],
+        blocker_count=0,
+        warning_count=0,
+    )
+    assert report_default.scope == "market"
+
+    log_default = QualityLogRecord(
+        trade_date=date(2026, 7, 6),
+        layer="layer1",
+        status="pass",
+        blocker_count=0,
+        warning_count=0,
+        checked_at=checked,
+        available_at=available,
+        availability_basis="observed",
+    )
+    assert log_default.scope == "market"
+
+    # Explicit scope="financial_pit" works
+    report_fin = QualityReport(
+        trade_date=date(2026, 7, 6),
+        layer="layer1",
+        scope="financial_pit",
+        status="pass",
+        checked_at=checked,
+        available_at=available,
+        availability_basis="observed",
+        checks=[],
+        blocker_count=0,
+        warning_count=0,
+    )
+    assert report_fin.scope == "financial_pit"
+
+    log_fin = QualityLogRecord(
+        trade_date=date(2026, 7, 6),
+        layer="layer1",
+        scope="financial_pit",
+        status="pass",
+        blocker_count=0,
+        warning_count=0,
+        checked_at=checked,
+        available_at=available,
+        availability_basis="observed",
+    )
+    assert log_fin.scope == "financial_pit"
+
+    # Invalid scope is rejected
+    with pytest.raises(ValidationError):
+        QualityLogRecord(
+            trade_date=date(2026, 7, 6),
+            layer="layer1",
+            scope="invalid_scope",  # type: ignore[arg-type]
+            status="pass",
+            blocker_count=0,
+            warning_count=0,
+            checked_at=checked,
+            available_at=available,
+            availability_basis="observed",
+        )
+
+
+def test_financial_pit_config_and_capabilities_contracts(tmp_path: Path) -> None:
+    assert set(get_args(FinancialBatchMode)) == {"auto", "vip", "by_symbol"}
+    assert TushareSourceConfig().financial_batch_mode == "auto"
+    assert TushareSourceConfig(financial_batch_mode="vip").financial_batch_mode == "vip"
+    assert TushareSourceConfig(financial_batch_mode="by_symbol").financial_batch_mode == "by_symbol"
+
+    cfg = load_sources_config(Path("config/sources.yaml"))
+    assert "financial_pit" in cfg.datasets
+    assert cfg.datasets["financial_pit"].primary == "tushare"
+    assert cfg.datasets["financial_pit"].fallback == []
+    assert cfg.datasets["financial_pit"].forbid_cross_source_mix is True
+    assert cfg.tushare.financial_batch_mode == "auto"
+
+    manifest = load_capabilities_manifest(Path("config/capabilities.yaml"))
+    assert "financial_pit" in manifest.providers["tushare"].datasets
+    assert manifest.providers["tushare"].datasets["financial_pit"].status == "untested"
+
+    bad_mode_yaml = tmp_path / "bad_financial_mode.yaml"
+    bad_mode_yaml.write_text(
+        "datasets:\n"
+        "  financial_pit: {primary: tushare, fallback: [], forbid_cross_source_mix: true}\n"
+        "tushare:\n"
+        "  financial_batch_mode: invalid_mode\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(errors.QuantError) as exc_info:
+        load_yaml_config(bad_mode_yaml, SourcesConfig)
+    assert exc_info.value.code == errors.CFG_INVALID
+
+
+def test_financial_pit_data_source_optional_protocol_and_frozen_data_source_intact() -> None:
+    assert FinancialPitDataSource is ExportedFinancialPitDataSource
+
+    expected_fin_methods = {
+        "resolve_financial_batch_mode",
+        "fetch_financial_pit_by_period",
+        "fetch_financial_pit_by_ann_date",
+        "fetch_financial_pit_by_symbol",
+    }
+    for method_name in expected_fin_methods:
+        assert hasattr(FinancialPitDataSource, method_name)
+        assert not hasattr(DataSource, method_name)
+
+    class _FinancialCapableStub:
+        def resolve_financial_batch_mode(self) -> str:
+            return "vip"
+
+        def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_financial_pit_by_symbol(
+            self,
+            instrument_id: str,
+            start: date | None = None,
+            end: date | None = None,
+        ) -> pd.DataFrame:
+            return pd.DataFrame()
+
+    class _MarketOnlyStub:
+        name: str = "market_only"
+
+    assert isinstance(_FinancialCapableStub(), FinancialPitDataSource)
+    assert not isinstance(_MarketOnlyStub(), FinancialPitDataSource)
 
 
 

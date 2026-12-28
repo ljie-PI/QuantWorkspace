@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 import pandas as pd
 
@@ -37,4 +37,23 @@ class DataSource(Protocol):
     def fetch_market_spot_snapshot(self) -> pd.DataFrame: ...
 
 
-__all__ = ["DataSource"]
+@runtime_checkable
+class FinancialPitDataSource(Protocol):
+    """Optional runtime-checkable protocol for adapters supporting Financial PIT data.
+
+    Kept separate from the frozen ``DataSource`` protocol so market-only adapters
+    remain 100% compatible without implementing financial endpoints.
+    """
+
+    def resolve_financial_batch_mode(self) -> Literal["vip", "by_symbol"]: ...
+    def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame: ...
+    def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame: ...
+    def fetch_financial_pit_by_symbol(
+        self,
+        instrument_id: str,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame: ...
+
+
+__all__ = ["DataSource", "FinancialPitDataSource"]

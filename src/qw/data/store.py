@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import duckdb
 import pandas as pd
@@ -22,7 +22,7 @@ import pyarrow.parquet as pq
 
 from qw.core.config import SourcesConfig
 from qw.core.errors import CFG_INVALID, DATA_ADJ_SOURCE_MIXED, QuantError
-from qw.core.models import QualityLayer, QualityLogRecord
+from qw.core.models import QualityLayer, QualityLogRecord, QualityScope
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +31,10 @@ CheckpointStatus = Literal["completed", "skipped", "failed"]
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _COMPACT_DATE_RE = re.compile(r"^[0-9]{8}$")
 _YEAR_PARTITION_RE = re.compile(r"^year=([0-9]{4})$")
+_DEFAULT_FORBID_CROSS_SOURCE_MIX_DATASETS: frozenset[str] = frozenset(
+    {"adj_factor", "financial_pit"}
+)
+_VALID_QUALITY_SCOPES: frozenset[str] = frozenset(get_args(QualityScope))
 
 
 @dataclass(frozen=True)
@@ -321,12 +325,44 @@ CANONICAL_SPECS: dict[str, DatasetSpec] = {
         has_source=True,
         sort_columns=("instrument_id", "effective_from"),
     ),
+    "financial_pit": DatasetSpec(
+        name="financial_pit",
+        schema=pa.schema(
+            [
+                ("instrument_id", pa.string()),
+                ("report_period_end", pa.date32()),
+                ("report_period", pa.int32()),
+                ("ann_date", pa.date32()),
+                ("update_flag", pa.int8()),
+                ("report_type", pa.string()),
+                ("statement", pa.string()),
+                ("field", pa.string()),
+                ("metric_kind", pa.string()),
+                ("value", pa.float64()),
+                ("source", pa.string()),
+            ]
+        ),
+        key_columns=("instrument_id", "field", "report_period", "ann_date", "update_flag"),
+        partitioned_by_year=True,
+        date_column="report_period_end",
+        instrument_column="instrument_id",
+        has_source=True,
+        sort_columns=(
+            "report_period_end",
+            "instrument_id",
+            "field",
+            "report_period",
+            "ann_date",
+            "update_flag",
+        ),
+    ),
     "quality_log": DatasetSpec(
         name="quality_log",
         schema=pa.schema(
             [
                 ("trade_date", pa.date32()),
                 ("layer", pa.string()),
+                ("scope", pa.string()),
                 ("status", pa.string()),
                 ("blocker_count", pa.int64()),
                 ("warning_count", pa.int64()),
@@ -611,6 +647,10 @@ def _arrow_type_to_duckdb(dtype: pa.DataType) -> str:
         return "TIMESTAMPTZ"
     if pa.types.is_floating(dtype):
         return "DOUBLE"
+    if pa.types.is_int8(dtype):
+        return "TINYINT"
+    if pa.types.is_int32(dtype):
+        return "INTEGER"
     if pa.types.is_integer(dtype):
         return "BIGINT"
     if pa.types.is_boolean(dtype):
@@ -767,7 +807,22 @@ class DataStore:
                 f"SELECT * FROM read_parquet('{glob_expr}', hive_partitioning=false)"
             )
         else:
-            file_expr = _sql_quote_path(self.canonical_path(spec.name))
+            file_path = self.canonical_path(spec.name)
+            file_expr = _sql_quote_path(file_path)
+            if spec.name == "quality_log":
+                parquet_cols = set(pq.read_schema(file_path).names)
+                if "scope" not in parquet_cols:
+                    select_cols = ", ".join(
+                        "CAST('market' AS VARCHAR) AS scope"
+                        if fld.name == "scope"
+                        else fld.name
+                        for fld in spec.schema
+                    )
+                    con.execute(
+                        f"CREATE OR REPLACE VIEW {spec.name} AS "
+                        f"SELECT {select_cols} FROM read_parquet('{file_expr}')"
+                    )
+                    return
             con.execute(
                 f"CREATE OR REPLACE VIEW {spec.name} AS "
                 f"SELECT * FROM read_parquet('{file_expr}')"
@@ -1078,6 +1133,42 @@ class DataStore:
         if spec.has_source and "source" not in working.columns and clean_source is not None:
             working["source"] = clean_source
 
+        if spec.name == "financial_pit":
+            if "report_type" not in working.columns:
+                working["report_type"] = "1"
+            else:
+                working["report_type"] = [
+                    "1" if (_is_null(v) or not str(v).strip()) else str(v).strip()
+                    for v in working["report_type"].tolist()
+                ]
+        elif spec.name == "quality_log":
+            if "scope" not in working.columns:
+                working["scope"] = "market"
+            else:
+                normalized_scopes: list[str] = []
+                invalid_scopes: set[str] = set()
+                for v in working["scope"].tolist():
+                    if _is_null(v) or not str(v).strip():
+                        normalized_scopes.append("market")
+                    else:
+                        scope_val = str(v).strip()
+                        if scope_val not in _VALID_QUALITY_SCOPES:
+                            invalid_scopes.add(scope_val)
+                        normalized_scopes.append(scope_val)
+                if invalid_scopes:
+                    raise QuantError(
+                        code=CFG_INVALID,
+                        message=(
+                            f"invalid quality_log scope value(s): {sorted(invalid_scopes)}"
+                        ),
+                        details={
+                            "dataset": spec.name,
+                            "invalid_scopes": sorted(invalid_scopes),
+                            "valid_scopes": sorted(_VALID_QUALITY_SCOPES),
+                        },
+                    )
+                working["scope"] = normalized_scopes
+
         missing = [col for col in spec.columns if col not in working.columns]
         if missing:
             raise QuantError(
@@ -1133,7 +1224,7 @@ class DataStore:
         spec: DatasetSpec,
         forbid_cross_source_mix: bool,
     ) -> bool:
-        if spec.name == "adj_factor" or forbid_cross_source_mix:
+        if spec.name in _DEFAULT_FORBID_CROSS_SOURCE_MIX_DATASETS or forbid_cross_source_mix:
             return True
         if self._sources_config is not None and spec.name in self._sources_config.datasets:
             return self._sources_config.datasets[spec.name].forbid_cross_source_mix
@@ -1559,6 +1650,15 @@ class DataStore:
         combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
         df = _arrow_to_df(combined)
 
+        if spec.name == "quality_log":
+            if "scope" not in df.columns:
+                df["scope"] = "market"
+            else:
+                df["scope"] = [
+                    "market" if (_is_null(v) or not str(v).strip()) else str(v).strip()
+                    for v in df["scope"].tolist()
+                ]
+
         if spec.date_column is not None and (start_date is not None or end_date is not None):
             col = df[spec.date_column]
             mask = pd.Series(True, index=df.index)
@@ -1587,7 +1687,18 @@ class DataStore:
         prepared, _ = self._prepare_canonical_df(spec, incoming_df)
         if target.is_file():
             existing = _arrow_to_df(pq.read_table(target))
-            combined = pd.concat([existing, prepared], ignore_index=True)
+            if spec.name == "quality_log":
+                if "scope" not in existing.columns:
+                    existing["scope"] = "market"
+                else:
+                    existing["scope"] = [
+                        "market" if (_is_null(v) or not str(v).strip()) else str(v).strip()
+                        for v in existing["scope"].tolist()
+                    ]
+            combined = pd.concat(
+                [existing[spec.columns], prepared[spec.columns]],
+                ignore_index=True,
+            )
         else:
             combined = prepared
 
@@ -1617,9 +1728,14 @@ class DataStore:
         *,
         trade_date: date | None = None,
         layer: QualityLayer | None = None,
+        scope: QualityScope | None = "market",
         latest_only: bool = False,
     ) -> pd.DataFrame:
-        """Read ``canonical/quality_log.parquet`` with optional filters."""
+        """Read ``canonical/quality_log.parquet`` with optional filters.
+
+        Defaults to ``scope="market"`` so market-data callers are isolated from
+        ``financial_pit`` quality records. Pass ``scope=None`` to read all scopes.
+        """
         df = self.read_canonical(
             "quality_log",
             start_date=trade_date,
@@ -1627,10 +1743,15 @@ class DataStore:
         )
         if layer is not None and not df.empty:
             df = df.loc[df["layer"] == layer]
+        if scope is not None and not df.empty:
+            df = df.loc[df["scope"] == scope]
         if latest_only and not df.empty:
             df = (
-                df.sort_values(by=["trade_date", "layer", "checked_at"], kind="mergesort")
-                .drop_duplicates(subset=["trade_date", "layer"], keep="last")
+                df.sort_values(
+                    by=["trade_date", "layer", "scope", "checked_at"],
+                    kind="mergesort",
+                )
+                .drop_duplicates(subset=["trade_date", "layer", "scope"], keep="last")
                 .reset_index(drop=True)
             )
         return df.reset_index(drop=True)
@@ -1640,12 +1761,14 @@ class DataStore:
         *,
         trade_date: date | None = None,
         layer: QualityLayer | None = None,
+        scope: QualityScope | None = "market",
         latest_only: bool = False,
     ) -> list[QualityLogRecord]:
         """Read ``canonical/quality_log.parquet`` as validated ``QualityLogRecord`` objects."""
         df = self.read_quality_log(
             trade_date=trade_date,
             layer=layer,
+            scope=scope,
             latest_only=latest_only,
         )
         if df.empty:

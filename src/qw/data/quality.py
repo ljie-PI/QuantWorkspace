@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import duckdb
 import pandas as pd
@@ -29,10 +29,12 @@ from qw.core.errors import (
 )
 from qw.core.models import (
     AvailabilityBasis,
+    FinancialMetricKind,
     QualityCheckItem,
     QualityLayer,
     QualityLogRecord,
     QualityReport,
+    QualityScope,
     QualityStatus,
     normalize_instrument_id,
 )
@@ -44,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 _FLOAT_REL_EPS = 1e-12
 _FLOAT_ABS_EPS = 1e-9
+_BALANCE_SHEET_IDENTITY_REL_TOL = 0.01
+_VALID_FINANCIAL_METRIC_KINDS: tuple[str, ...] = tuple(get_args(FinancialMetricKind))
 _DEFAULT_DAILY_VERIFY: tuple[str, ...] = ("qmt_export", "akshare")
 _DEFAULT_LAYER3_FALLBACK: tuple[str, ...] = ("qmt_export", "akshare")
 _LAYER1_VIEWS: tuple[str, ...] = ("daily", "adj_factor", "dividend", "trade_cal")
@@ -367,6 +371,7 @@ class DataQualityChecker:
         checks: list[QualityCheckItem],
         report_uri: str | None,
         persist_log: bool,
+        scope: QualityScope = "market",
     ) -> QualityReport:
         checked_at = self._now_fn()
         available_at, availability_basis = compute_availability(trade_date, checked_at)
@@ -376,6 +381,7 @@ class DataQualityChecker:
         report = QualityReport(
             trade_date=trade_date,
             layer=layer,
+            scope=scope,
             status=status,
             checked_at=checked_sh,
             available_at=available_at,
@@ -388,6 +394,7 @@ class DataQualityChecker:
             log_record = QualityLogRecord(
                 trade_date=trade_date,
                 layer=layer,
+                scope=scope,
                 status=status,
                 blocker_count=blocker_count,
                 warning_count=warning_count,
@@ -403,6 +410,8 @@ class DataQualityChecker:
         self,
         pending_checks: Sequence[_PendingLayer1Check],
         trade_date: date,
+        *,
+        consolidated_prefix: str = "layer1_anomalies",
     ) -> tuple[list[QualityCheckItem], str | None]:
         """Write per-check and consolidated CSVs after DuckDB connection is closed."""
         items: list[QualityCheckItem] = []
@@ -445,7 +454,8 @@ class DataQualityChecker:
             combined = pd.concat(consolidated_frames, ignore_index=True)
             consolidated_path = _atomic_write_csv(
                 combined,
-                self.artifacts_dir / f"layer1_anomalies_{trade_date.strftime('%Y%m%d')}.csv",
+                self.artifacts_dir
+                / f"{consolidated_prefix}_{trade_date.strftime('%Y%m%d')}.csv",
             )
             report_uri = str(consolidated_path)
 
@@ -1156,6 +1166,461 @@ class DataQualityChecker:
                 ),
                 details={
                     "trade_date": trade_date.isoformat(),
+                    "blocker_count": report.blocker_count,
+                    "failed_checks": failed_ids,
+                    "report_uri": report_uri,
+                },
+            )
+
+        return report
+
+    # ------------------------------------------------------------------
+    # Layer 1 (scope="financial_pit"): Financial PIT DuckDB quality checks
+    # ------------------------------------------------------------------
+
+    def _fin_pit_check_ann_date_order(
+        self, con: duckdb.DuckDBPyConnection, as_of_date: date
+    ) -> _PendingLayer1Check:
+        bad_df = con.execute(
+            """
+            SELECT
+                instrument_id,
+                report_period_end,
+                report_period,
+                ann_date,
+                update_flag,
+                field,
+                source,
+                CASE
+                    WHEN ann_date IS NULL THEN 'null_ann_date'
+                    ELSE 'ann_date_before_report_period_end'
+                END AS reason
+            FROM financial_pit
+            WHERE ann_date IS NULL
+               OR (
+                   ann_date <= ?
+                   AND report_period_end IS NOT NULL
+                   AND ann_date < report_period_end
+               )
+            ORDER BY instrument_id, report_period, field, ann_date, update_flag
+            """,
+            [as_of_date],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_financial_pit_ann_date_order",
+                severity="pass",
+                message=(
+                    f"all financial_pit rows (ann_date <= {as_of_date.isoformat()}) "
+                    "satisfy ann_date >= report_period_end"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_financial_pit_ann_date_order",
+            severity="blocker",
+            message=(
+                f"{len(bad_df)} financial_pit row(s) had null ann_date or "
+                f"ann_date < report_period_end as of {as_of_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=(
+                f"layer1_financial_pit_ann_date_order_{as_of_date.strftime('%Y%m%d')}.csv"
+            ),
+        )
+
+    def _fin_pit_check_report_period(
+        self, con: duckdb.DuckDBPyConnection, as_of_date: date
+    ) -> _PendingLayer1Check:
+        bad_df = con.execute(
+            """
+            SELECT
+                instrument_id,
+                report_period_end,
+                report_period,
+                ann_date,
+                update_flag,
+                field,
+                source,
+                'invalid_or_mismatched_report_period' AS reason
+            FROM financial_pit
+            WHERE ann_date <= ?
+              AND (
+                  report_period IS NULL
+                  OR report_period_end IS NULL
+                  OR (report_period % 100) NOT IN (1, 2, 3, 4)
+                  OR NOT (
+                      (
+                          EXTRACT(MONTH FROM report_period_end) = 3
+                          AND EXTRACT(DAY FROM report_period_end) = 31
+                          AND report_period
+                              = CAST(EXTRACT(YEAR FROM report_period_end) AS INTEGER) * 100 + 1
+                      )
+                      OR (
+                          EXTRACT(MONTH FROM report_period_end) = 6
+                          AND EXTRACT(DAY FROM report_period_end) = 30
+                          AND report_period
+                              = CAST(EXTRACT(YEAR FROM report_period_end) AS INTEGER) * 100 + 2
+                      )
+                      OR (
+                          EXTRACT(MONTH FROM report_period_end) = 9
+                          AND EXTRACT(DAY FROM report_period_end) = 30
+                          AND report_period
+                              = CAST(EXTRACT(YEAR FROM report_period_end) AS INTEGER) * 100 + 3
+                      )
+                      OR (
+                          EXTRACT(MONTH FROM report_period_end) = 12
+                          AND EXTRACT(DAY FROM report_period_end) = 31
+                          AND report_period
+                              = CAST(EXTRACT(YEAR FROM report_period_end) AS INTEGER) * 100 + 4
+                      )
+                  )
+              )
+            ORDER BY instrument_id, report_period, field, ann_date, update_flag
+            """,
+            [as_of_date],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_financial_pit_report_period",
+                severity="pass",
+                message=(
+                    f"all financial_pit rows (ann_date <= {as_of_date.isoformat()}) "
+                    "have valid YYYY0Q report_period matching report_period_end"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_financial_pit_report_period",
+            severity="blocker",
+            message=(
+                f"{len(bad_df)} financial_pit row(s) had invalid report_period quarter code "
+                f"or mismatch with report_period_end as of {as_of_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=(
+                f"layer1_financial_pit_report_period_{as_of_date.strftime('%Y%m%d')}.csv"
+            ),
+        )
+
+    def _fin_pit_check_finite_value(
+        self, con: duckdb.DuckDBPyConnection, as_of_date: date
+    ) -> _PendingLayer1Check:
+        bad_df = con.execute(
+            """
+            SELECT
+                instrument_id,
+                report_period_end,
+                report_period,
+                ann_date,
+                update_flag,
+                field,
+                value,
+                source,
+                'non_finite_or_null_value' AS reason
+            FROM financial_pit
+            WHERE ann_date <= ?
+              AND (value IS NULL OR NOT isfinite(value))
+            ORDER BY instrument_id, report_period, field, ann_date, update_flag
+            """,
+            [as_of_date],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_financial_pit_finite_value",
+                severity="pass",
+                message=(
+                    f"all financial_pit rows (ann_date <= {as_of_date.isoformat()}) "
+                    "have finite numeric values"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_financial_pit_finite_value",
+            severity="blocker",
+            message=(
+                f"{len(bad_df)} financial_pit row(s) had null or non-finite (NaN/Inf) value "
+                f"as of {as_of_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=(
+                f"layer1_financial_pit_finite_value_{as_of_date.strftime('%Y%m%d')}.csv"
+            ),
+        )
+
+    def _fin_pit_check_metric_kind(
+        self, con: duckdb.DuckDBPyConnection, as_of_date: date
+    ) -> _PendingLayer1Check:
+        placeholders = ", ".join("?" for _ in _VALID_FINANCIAL_METRIC_KINDS)
+        bad_df = con.execute(
+            f"""
+            SELECT
+                instrument_id,
+                report_period_end,
+                report_period,
+                ann_date,
+                update_flag,
+                field,
+                metric_kind,
+                source,
+                'unknown_metric_kind' AS reason
+            FROM financial_pit
+            WHERE ann_date <= ?
+              AND (metric_kind IS NULL OR metric_kind NOT IN ({placeholders}))
+            ORDER BY instrument_id, report_period, field, ann_date, update_flag
+            """,
+            [as_of_date, *_VALID_FINANCIAL_METRIC_KINDS],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_financial_pit_metric_kind",
+                severity="pass",
+                message=(
+                    f"all financial_pit rows (ann_date <= {as_of_date.isoformat()}) "
+                    "have recognized metric_kind values"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_financial_pit_metric_kind",
+            severity="blocker",
+            message=(
+                f"{len(bad_df)} financial_pit row(s) had unknown metric_kind "
+                f"as of {as_of_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=(
+                f"layer1_financial_pit_metric_kind_{as_of_date.strftime('%Y%m%d')}.csv"
+            ),
+        )
+
+    def _fin_pit_check_total_assets_positive(
+        self, con: duckdb.DuckDBPyConnection, as_of_date: date
+    ) -> _PendingLayer1Check:
+        bad_df = con.execute(
+            """
+            SELECT
+                instrument_id,
+                report_period_end,
+                report_period,
+                ann_date,
+                update_flag,
+                field,
+                value,
+                source,
+                'non_positive_total_assets' AS reason
+            FROM financial_pit
+            WHERE ann_date <= ?
+              AND field = 'total_assets'
+              AND value IS NOT NULL
+              AND isfinite(value)
+              AND value <= 0
+            ORDER BY instrument_id, report_period, ann_date, update_flag
+            """,
+            [as_of_date],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_financial_pit_total_assets_positive",
+                severity="pass",
+                message=(
+                    f"all total_assets rows (ann_date <= {as_of_date.isoformat()}) "
+                    "are strictly positive"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_financial_pit_total_assets_positive",
+            severity="blocker",
+            message=(
+                f"{len(bad_df)} financial_pit total_assets row(s) had value <= 0 "
+                f"as of {as_of_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=(
+                f"layer1_financial_pit_total_assets_positive_{as_of_date.strftime('%Y%m%d')}.csv"
+            ),
+        )
+
+    def _fin_pit_check_orphan_restatement(
+        self, con: duckdb.DuckDBPyConnection, as_of_date: date
+    ) -> _PendingLayer1Check:
+        orphan_df = con.execute(
+            """
+            SELECT
+                instrument_id,
+                field,
+                report_period,
+                MIN(ann_date) AS first_restatement_ann_date,
+                COUNT(*) AS restatement_rows,
+                'orphan_restatement_missing_original' AS reason
+            FROM financial_pit
+            WHERE ann_date <= ?
+            GROUP BY instrument_id, field, report_period
+            HAVING BOOL_OR(update_flag = 1)
+               AND NOT BOOL_OR(update_flag = 0)
+            ORDER BY instrument_id, field, report_period
+            """,
+            [as_of_date],
+        ).fetchdf()
+
+        if orphan_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_financial_pit_orphan_restatement",
+                severity="pass",
+                message=(
+                    f"no orphan restatement periods (update_flag=1 without update_flag=0) "
+                    f"as of {as_of_date.isoformat()}"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_financial_pit_orphan_restatement",
+            severity="warning",
+            message=(
+                f"{len(orphan_df)} (instrument_id, field, report_period) key(s) had "
+                f"update_flag=1 restatements without an original update_flag=0 row "
+                f"as of {as_of_date.isoformat()}"
+            ),
+            affected_count=len(orphan_df),
+            sample_df=orphan_df,
+            sample_filename=(
+                f"layer1_financial_pit_orphan_restatement_{as_of_date.strftime('%Y%m%d')}.csv"
+            ),
+        )
+
+    def _fin_pit_check_balance_sheet_identity(
+        self, con: duckdb.DuckDBPyConnection, as_of_date: date
+    ) -> _PendingLayer1Check:
+        tol_with_eps = _BALANCE_SHEET_IDENTITY_REL_TOL + _FLOAT_REL_EPS
+        bad_df = con.execute(
+            """
+            WITH bs_pivot AS (
+                SELECT
+                    instrument_id,
+                    report_period,
+                    ann_date,
+                    update_flag,
+                    MAX(CASE WHEN field = 'total_assets' THEN value END) AS total_assets,
+                    MAX(CASE WHEN field = 'total_liab' THEN value END) AS total_liab,
+                    MAX(
+                        CASE WHEN field = 'total_equity_incl_min_int' THEN value END
+                    ) AS total_equity_incl_min_int
+                FROM financial_pit
+                WHERE ann_date <= ?
+                  AND field IN ('total_assets', 'total_liab', 'total_equity_incl_min_int')
+                  AND value IS NOT NULL
+                  AND isfinite(value)
+                GROUP BY instrument_id, report_period, ann_date, update_flag
+            )
+            SELECT
+                instrument_id,
+                report_period,
+                ann_date,
+                update_flag,
+                total_assets,
+                total_liab,
+                total_equity_incl_min_int,
+                ABS(total_assets - (total_liab + total_equity_incl_min_int))
+                    / total_assets AS rel_diff,
+                'balance_sheet_identity_deviation' AS reason
+            FROM bs_pivot
+            WHERE total_assets IS NOT NULL
+              AND total_assets > 0
+              AND total_liab IS NOT NULL
+              AND total_equity_incl_min_int IS NOT NULL
+              AND ABS(total_assets - (total_liab + total_equity_incl_min_int))
+                  / total_assets > ?
+            ORDER BY instrument_id, report_period, ann_date, update_flag
+            """,
+            [as_of_date, tol_with_eps],
+        ).fetchdf()
+
+        if bad_df.empty:
+            return _PendingLayer1Check(
+                check_id="layer1_financial_pit_balance_sheet_identity",
+                severity="pass",
+                message=(
+                    f"all comparable balance-sheet snapshots (ann_date <= "
+                    f"{as_of_date.isoformat()}) satisfied "
+                    "|total_assets - (total_liab + total_equity_incl_min_int)| "
+                    f"/ total_assets <= {_BALANCE_SHEET_IDENTITY_REL_TOL:.0%}"
+                ),
+            )
+
+        return _PendingLayer1Check(
+            check_id="layer1_financial_pit_balance_sheet_identity",
+            severity="warning",
+            message=(
+                f"{len(bad_df)} balance-sheet snapshot(s) exceeded "
+                f"{_BALANCE_SHEET_IDENTITY_REL_TOL:.0%} accounting identity deviation "
+                f"(using total_equity_incl_min_int) as of {as_of_date.isoformat()}"
+            ),
+            affected_count=len(bad_df),
+            sample_df=bad_df,
+            sample_filename=(
+                "layer1_financial_pit_balance_sheet_identity_"
+                f"{as_of_date.strftime('%Y%m%d')}.csv"
+            ),
+        )
+
+    def check_financial_pit(
+        self,
+        as_of_date: date,
+        *,
+        raise_on_blocker: bool = False,
+        persist_log: bool = True,
+    ) -> QualityReport:
+        """Run Financial PIT Layer 1 DuckDB quality checks for ``ann_date <= as_of_date``."""
+        compute_availability(as_of_date, self._now_fn())
+        self.store.refresh_views(["financial_pit"])
+
+        pending: list[_PendingLayer1Check] = []
+        with self.store.duckdb_connection() as con:
+            pending.append(self._fin_pit_check_ann_date_order(con, as_of_date))
+            pending.append(self._fin_pit_check_report_period(con, as_of_date))
+            pending.append(self._fin_pit_check_finite_value(con, as_of_date))
+            pending.append(self._fin_pit_check_metric_kind(con, as_of_date))
+            pending.append(self._fin_pit_check_total_assets_positive(con, as_of_date))
+            pending.append(self._fin_pit_check_orphan_restatement(con, as_of_date))
+            pending.append(self._fin_pit_check_balance_sheet_identity(con, as_of_date))
+
+        checks, report_uri = self._materialize_layer1_checks(
+            pending,
+            as_of_date,
+            consolidated_prefix="layer1_financial_pit_anomalies",
+        )
+
+        report = self._build_report_and_persist(
+            trade_date=as_of_date,
+            layer="layer1",
+            scope="financial_pit",
+            checks=checks,
+            report_uri=report_uri,
+            persist_log=persist_log,
+        )
+
+        if raise_on_blocker and report.status == "blocked":
+            failed_ids = [c.check_id for c in report.checks if c.severity == "blocker"]
+            raise QuantError(
+                code=DATA_QUALITY_BLOCKER,
+                message=(
+                    f"Financial PIT Layer 1 quality check blocked for {as_of_date.isoformat()}: "
+                    f"{report.blocker_count} blocker(s) ({', '.join(failed_ids)})"
+                ),
+                details={
+                    "trade_date": as_of_date.isoformat(),
+                    "scope": "financial_pit",
                     "blocker_count": report.blocker_count,
                     "failed_checks": failed_ids,
                     "report_uri": report_uri,
@@ -2357,6 +2822,30 @@ def run_layer3(
     )
 
 
+def check_financial_pit(
+    store: DataStore,
+    as_of_date: date,
+    *,
+    sources_config: SourcesConfig | None = None,
+    artifacts_dir: Path | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    raise_on_blocker: bool = False,
+    persist_log: bool = True,
+) -> QualityReport:
+    """Convenience wrapper around ``DataQualityChecker.check_financial_pit()``."""
+    checker = DataQualityChecker(
+        store,
+        sources_config=sources_config,
+        artifacts_dir=artifacts_dir,
+        now_fn=now_fn,
+    )
+    return checker.check_financial_pit(
+        as_of_date,
+        raise_on_blocker=raise_on_blocker,
+        persist_log=persist_log,
+    )
+
+
 __all__ = [
     "AdjRatioComparison",
     "CheckSeverity",
@@ -2364,6 +2853,7 @@ __all__ = [
     "Layer3AdjRatioStatus",
     "Layer3CloseStatus",
     "Layer3Conclusion",
+    "check_financial_pit",
     "compare_adj_ratios",
     "compute_availability",
     "run_layer1",
