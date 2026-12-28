@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "qw"
+version = "0.1.0"
+description = "QuantWorkspace: lean A-share daily PIT data, native backtest, and live execution companion for Qlib"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb",
+    "numpy",
+    "pandas",
+    "psutil",
+    "pyarrow",
+    "pydantic>=2",
+    "pyyaml",
+    "scipy",
+]
+
+[project.optional-dependencies]
+dev = [
+    "mypy",
+    "pandas-stubs",
+    "pytest",
+    "pytest-cov",
+    "ruff",
+    "types-PyYAML",
+]
+sources = [
+    "akshare",
+    "tushare",
+]
+research = [
+    "lightgbm",
+    "scikit-learn",
+    "statsmodels",
+]
+optimize = [
+    "clarabel",
+    "cvxpy",
+    "osqp",
+]
+
+[project.scripts]
+qw = "qw.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/qw"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "online: tests that require network access or API credentials",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# QMT / PTrade 客户端薄脚本需兼容券商内置旧版 Python（>=3.6），禁止 pyupgrade 自动升级为 3.10+ 语法
+"src/qw/data/sources/qmt_exporter_script.py" = ["UP"]
+"src/qw/live/brokers/qmt_builtin/qmt_target_follower.py" = ["UP"]
+"src/qw/live/brokers/ptrade/ptrade_target_follower.py" = ["UP"]
+
+[tool.mypy]
+python_version = "3.12"
+disallow_untyped_defs = true
+check_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["tushare.*", "akshare.*", "duckdb.*", "pyarrow.*", "scipy.*", "statsmodels.*", "cvxpy.*", "psutil.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = [
+    "qw.data.sources.qmt_exporter_script",
+    "qw.live.brokers.qmt_builtin.qmt_target_follower",
+    "qw.live.brokers.ptrade.ptrade_target_follower",
+]
+disallow_untyped_defs = false
+check_untyped_defs = false

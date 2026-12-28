@@ -16,8 +16,7 @@ venv/
 ENV/
 env/
 .ENV/
-.env/
-.env.*
+.env*
 !.env.example
 
 # IDE / editor
@@ -35,6 +34,16 @@ Thumbs.db
 *.log
 logs/
 
-# Local data / outputs
-data/
-outputs/
+# Local data / outputs (root-anchored so src/qw/data and tests/data stay tracked)
+/data/
+/outputs/
+/data_store/
+/runs/
+/qlib_data/
+
+# Tool caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+
