@@ -1,0 +1,883 @@
+"""Tushare Pro (2,000-point optimized) DataSource adapter (p1 §2.0–§2.3, ADR-0003)."""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import os
+import re
+import time
+from collections import deque
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import pandas as pd
+
+from qw.core.config import TushareSourceConfig
+from qw.core.errors import (
+    CFG_INVALID,
+    SOURCE_AUTH_FAILED,
+    SOURCE_RATE_LIMITED,
+    SOURCE_UNSUPPORTED,
+    QuantError,
+)
+from qw.core.models import EndpointCapability, derive_board, normalize_instrument_id
+from qw.core.run_log import SHANGHAI_TZ
+from qw.data.sources._common import (
+    ADJ_FACTOR_COLS,
+    DAILY_BASIC_COLS,
+    DAILY_COLS,
+    DIVIDEND_COLS,
+    INDEX_DAILY_COLS,
+    INDUSTRY_MAP_COLS,
+    NAMECHANGE_COLS,
+    STK_LIMIT_COLS,
+    STOCK_BASIC_COLS,
+    SUSPEND_COLS,
+    TRADE_CAL_COLS,
+    first_present,
+    fmt_date,
+    is_b_share_symbol,
+    normalize_closed_intervals_to_half_open,
+    parse_optional_date,
+    parse_required_date,
+    redact_token,
+    to_decimal,
+    to_optional_float,
+    today_shanghai,
+)
+
+logger = logging.getLogger(__name__)
+
+_EXCHANGE_TO_MIC: dict[str, str] = {
+    "SSE": "XSHG",
+    "SH": "XSHG",
+    "XSHG": "XSHG",
+    "SZSE": "XSHE",
+    "SZ": "XSHE",
+    "XSHE": "XSHE",
+    "BSE": "XBSE",
+    "BJ": "XBSE",
+    "XBSE": "XBSE",
+}
+
+_MIC_TO_TS_SUFFIX: dict[str, str] = {
+    "XSHG": "SH",
+    "XSHE": "SZ",
+    "XBSE": "BJ",
+}
+
+_AUTH_KEYWORDS: tuple[str, ...] = (
+    "没有接口访问权限",
+    "没有权限",
+    "权限",
+    "积分",
+    "token不对",
+    "token无效",
+    "无效token",
+    "凭证无效",
+    "token错误",
+    "invalid token",
+    "unauthorized",
+    "permission",
+    "forbidden",
+)
+
+_RATE_LIMIT_KEYWORDS: tuple[str, ...] = (
+    "每分钟最多访问",
+    "频率",
+    "限流",
+    "频繁",
+    "rate limit",
+    "too many requests",
+)
+
+_AUTH_STATUS_RE = re.compile(r"\b(?:401|403)\b")
+_RATE_LIMIT_STATUS_RE = re.compile(r"\b429\b")
+
+_STOCK_BASIC_FIELDS = (
+    "ts_code,symbol,name,market,exchange,curr_type,list_status,list_date,delist_date"
+)
+_NAMECHANGE_FIELDS = "ts_code,name,start_date,end_date"
+_DAILY_BASIC_FIELDS = "ts_code,trade_date,turnover_rate,circ_mv,total_mv,pe_ttm,pb"
+_DIVIDEND_FIELDS = (
+    "ts_code,end_date,ann_date,div_proc,stk_div,stk_bo_rate,stk_co_rate,"
+    "cash_div,cash_div_tax,record_date,ex_date,pay_date,div_listdate"
+)
+
+
+def _to_tushare_code(instrument_id: str) -> str:
+    canonical = normalize_instrument_id(instrument_id)
+    exchange, code = canonical.split(":")
+    return f"{code}.{_MIC_TO_TS_SUFFIX[exchange]}"
+
+
+def _is_st_name(name: str) -> bool:
+    upper = name.strip().upper()
+    return ("ST" in upper) or ("退" in upper)
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(kw in msg for kw in _AUTH_KEYWORDS) or bool(_AUTH_STATUS_RE.search(msg))
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(kw in msg for kw in _RATE_LIMIT_KEYWORDS) or bool(_RATE_LIMIT_STATUS_RE.search(msg))
+
+
+class TushareSource:
+    """Tushare Pro adapter strictly fetching raw unadjusted prices by ``trade_date``."""
+
+    name: str = "tushare"
+
+    def __init__(
+        self,
+        *,
+        token: str | None = None,
+        client: Any | None = None,
+        config: TushareSourceConfig | None = None,
+        max_calls_per_min: int | None = None,
+        retry_times: int | None = None,
+        dividend_page_size: int = 2000,
+        namechange_page_size: int = 5000,
+        industry_page_size: int = 2000,
+        backoff_base_sec: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        today_fn: Callable[[], date] = today_shanghai,
+        probe_sample_date: date | None = None,
+        sdk_version: str | None = None,
+    ) -> None:
+        cfg = config or TushareSourceConfig()
+        self.max_calls_per_min: int = (
+            max_calls_per_min if max_calls_per_min is not None else cfg.max_calls_per_min
+        )
+        self.retry_times: int = retry_times if retry_times is not None else cfg.retry_times
+        if self.max_calls_per_min <= 0:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"max_calls_per_min must be > 0, got {self.max_calls_per_min}",
+            )
+        if self.retry_times < 0:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"retry_times must be >= 0, got {self.retry_times}",
+            )
+        for label, size in (
+            ("dividend_page_size", dividend_page_size),
+            ("namechange_page_size", namechange_page_size),
+            ("industry_page_size", industry_page_size),
+        ):
+            if size <= 0:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=f"{label} must be > 0, got {size}",
+                )
+
+        self.dividend_page_size: int = dividend_page_size
+        self.namechange_page_size: int = namechange_page_size
+        self.industry_page_size: int = industry_page_size
+        self._backoff_base_sec: float = backoff_base_sec
+        self._sleep_fn = sleep_fn
+        self._clock_fn = clock_fn
+        self._today_fn = today_fn
+        self._probe_sample_date = probe_sample_date
+        self._sdk_version = sdk_version
+        # Never read TUSHARE_TOKEN from os.environ in __init__ (lazy env lookup in _get_client)
+        self._explicit_token: str | None = (
+            token.strip() or None if token is not None else None
+        )
+        self._resolved_token: str | None = self._explicit_token
+        self._client: Any | None = client
+        self._call_timestamps: deque[float] = deque()
+        self.last_stock_basic_filtered_b_shares: int = 0
+
+    def __repr__(self) -> str:
+        return (
+            f"TushareSource(max_calls_per_min={self.max_calls_per_min}, "
+            f"retry_times={self.retry_times})"
+        )
+
+    @property
+    def sdk_version(self) -> str | None:
+        if self._sdk_version is not None:
+            return self._sdk_version
+        try:
+            mod = importlib.import_module("tushare")
+            ver = getattr(mod, "__version__", None)
+            return str(ver) if ver is not None else None
+        except ImportError:
+            return None
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        if self._resolved_token is None:
+            self._resolved_token = os.environ.get("TUSHARE_TOKEN", "").strip() or None
+        if not self._resolved_token:
+            raise QuantError(
+                code=SOURCE_AUTH_FAILED,
+                message="TUSHARE_TOKEN environment variable is not set",
+                details={"provider": self.name, "reason": "auth_failed"},
+            )
+        try:
+            ts = importlib.import_module("tushare")
+        except ImportError as exc:
+            raise QuantError(
+                code=CFG_INVALID,
+                message="tushare SDK is not installed; install optional extra 'sources'",
+                details={"provider": self.name},
+            ) from exc
+        ver = getattr(ts, "__version__", None)
+        if self._sdk_version is None and ver is not None:
+            self._sdk_version = str(ver)
+        try:
+            self._client = ts.pro_api(self._resolved_token)
+        except Exception as exc:
+            redacted = redact_token(str(exc), self._resolved_token)
+            raise QuantError(
+                code=SOURCE_AUTH_FAILED,
+                message=f"failed to initialize tushare client: {redacted}",
+                details={"provider": self.name, "reason": "auth_failed"},
+            ) from None
+        return self._client
+
+    def _throttle(self) -> None:
+        now = self._clock_fn()
+        window = 60.0
+        while self._call_timestamps and (now - self._call_timestamps[0]) >= window:
+            self._call_timestamps.popleft()
+        if len(self._call_timestamps) >= self.max_calls_per_min:
+            wait = window - (now - self._call_timestamps[0])
+            if wait > 0:
+                self._sleep_fn(wait)
+            after = self._clock_fn()
+            if after <= now:
+                self._call_timestamps.popleft()
+                now = after
+            else:
+                now = after
+                while self._call_timestamps and (now - self._call_timestamps[0]) >= window:
+                    self._call_timestamps.popleft()
+        self._call_timestamps.append(now)
+
+    def _call_api(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
+        client = self._get_client()
+        fn = getattr(client, endpoint, None)
+        if fn is None:
+            raise QuantError(
+                code=SOURCE_UNSUPPORTED,
+                message=f"tushare client does not expose endpoint {endpoint!r}",
+                details={"provider": self.name, "endpoint": endpoint},
+            )
+
+        attempts = self.retry_times + 1
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            self._throttle()
+            try:
+                raw = fn(**kwargs)
+                if raw is None:
+                    return pd.DataFrame()
+                if not isinstance(raw, pd.DataFrame):
+                    return pd.DataFrame(raw)
+                return raw
+            except QuantError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                redacted = redact_token(str(exc), self._resolved_token)
+                is_rate_limited = _is_rate_limit_error(exc)
+                if not is_rate_limited and _is_auth_error(exc):
+                    raise QuantError(
+                        code=SOURCE_AUTH_FAILED,
+                        message=f"tushare permission/auth error on {endpoint}: {redacted}",
+                        details={
+                            "provider": self.name,
+                            "endpoint": endpoint,
+                            "reason": "auth_failed",
+                        },
+                    ) from None
+
+                is_network = isinstance(exc, (TimeoutError, ConnectionError))
+                retryable = is_rate_limited or is_network
+                if retryable and attempt < attempts - 1:
+                    delay = self._backoff_base_sec * (2**attempt)
+                    logger.warning(
+                        "tushare %s transient/rate-limit error (attempt %d/%d): %s; "
+                        "retrying in %.2fs",
+                        endpoint,
+                        attempt + 1,
+                        attempts,
+                        redacted,
+                        delay,
+                    )
+                    self._sleep_fn(delay)
+                    continue
+
+                if is_rate_limited:
+                    reason = "rate_limit_exhausted"
+                    msg = (
+                        f"tushare rate limit exhausted on {endpoint} after "
+                        f"{attempts} attempts: {redacted}"
+                    )
+                elif is_network:
+                    reason = "network_error"
+                    msg = (
+                        f"tushare network error on {endpoint} after "
+                        f"{attempts} attempts: {redacted}"
+                    )
+                else:
+                    reason = "upstream_error"
+                    msg = f"tushare upstream error on {endpoint}: {redacted}"
+
+                raise QuantError(
+                    code=SOURCE_RATE_LIMITED,
+                    message=msg,
+                    details={
+                        "provider": self.name,
+                        "endpoint": endpoint,
+                        "attempts": attempt + 1,
+                        "reason": reason,
+                    },
+                ) from None
+
+        raise QuantError(
+            code=SOURCE_RATE_LIMITED,
+            message=f"tushare request failed on {endpoint}: "
+            f"{redact_token(str(last_exc), self._resolved_token)}",
+            details={"provider": self.name, "endpoint": endpoint, "reason": "upstream_error"},
+        )
+
+    def _fetch_paginated(
+        self,
+        endpoint: str,
+        *,
+        page_size: int,
+        **kwargs: Any,
+    ) -> pd.DataFrame:
+        offset = 0
+        pages: list[pd.DataFrame] = []
+        while True:
+            page = self._call_api(endpoint, limit=page_size, offset=offset, **kwargs)
+            if not page.empty:
+                pages.append(page)
+            if len(page) < page_size:
+                break
+            offset += page_size
+        if not pages:
+            return pd.DataFrame()
+        return pd.concat(pages, ignore_index=True)
+
+    def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
+        if start > end:
+            return pd.DataFrame(columns=TRADE_CAL_COLS)
+        raw = self._call_api(
+            "trade_cal",
+            exchange="SSE",
+            start_date=fmt_date(start),
+            end_date=fmt_date(end),
+            fields="exchange,cal_date,is_open",
+        )
+        if raw.empty:
+            return pd.DataFrame(columns=TRADE_CAL_COLS)
+
+        rows: list[dict[str, Any]] = []
+        for rec in raw.to_dict(orient="records"):
+            ex_raw = str(rec.get("exchange", "SSE")).strip().upper()
+            exchange = _EXCHANGE_TO_MIC.get(ex_raw, ex_raw)
+            trade_d = parse_required_date(rec.get("cal_date"), field="cal_date")
+            is_open_val = rec.get("is_open", 0)
+            is_open = bool(int(is_open_val)) if not isinstance(is_open_val, bool) else is_open_val
+            rows.append({"exchange": exchange, "trade_date": trade_d, "is_open": is_open})
+
+        df = pd.DataFrame(rows, columns=TRADE_CAL_COLS)
+        df = df.drop_duplicates(subset=["exchange", "trade_date"], keep="last")
+        return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
+
+    def fetch_stock_basic(self) -> pd.DataFrame:
+        frames: list[pd.DataFrame] = []
+        for list_status in ("L", "D", "P"):
+            part = self._call_api(
+                "stock_basic",
+                list_status=list_status,
+                fields=_STOCK_BASIC_FIELDS,
+            )
+            if not part.empty:
+                frames.append(part)
+
+        if not frames:
+            self.last_stock_basic_filtered_b_shares = 0
+            return pd.DataFrame(columns=STOCK_BASIC_COLS)
+
+        combined = pd.concat(frames, ignore_index=True)
+        rows: list[dict[str, Any]] = []
+        filtered_b_shares = 0
+
+        for rec in combined.to_dict(orient="records"):
+            ts_code = str(rec.get("ts_code", "")).strip()
+            raw_symbol = str(rec.get("symbol", "")).strip()
+            if not raw_symbol and "." in ts_code:
+                raw_symbol = ts_code.split(".")[0]
+
+            curr_raw = rec.get("curr_type")
+            curr_type = (
+                str(curr_raw).strip().upper()
+                if curr_raw is not None and not pd.isna(curr_raw)
+                else ""
+            )
+
+            # Filter non-CNY and B-share prefixes (900xxx / 200xxx) BEFORE derive_board
+            if (curr_type and curr_type != "CNY") or is_b_share_symbol(raw_symbol):
+                filtered_b_shares += 1
+                continue
+
+            instrument_id = normalize_instrument_id(ts_code)
+            exchange, symbol = instrument_id.split(":")
+            market_raw = rec.get("market")
+            market = (
+                str(market_raw).strip()
+                if market_raw is not None and not pd.isna(market_raw)
+                else None
+            )
+            board = derive_board(exchange, symbol, tushare_market=market)
+
+            rows.append(
+                {
+                    "instrument_id": instrument_id,
+                    "symbol": symbol,
+                    "exchange": exchange,
+                    "board": board,
+                    "list_status": str(rec.get("list_status", "")).strip().upper(),
+                    "list_date": parse_optional_date(rec.get("list_date")),
+                    "delist_date": parse_optional_date(rec.get("delist_date")),
+                }
+            )
+
+        self.last_stock_basic_filtered_b_shares = filtered_b_shares
+        logger.info(
+            "tushare fetch_stock_basic: kept=%d filtered_non_cny_or_b_shares=%d",
+            len(rows),
+            filtered_b_shares,
+        )
+
+        if not rows:
+            return pd.DataFrame(columns=STOCK_BASIC_COLS)
+
+        df = pd.DataFrame(rows, columns=STOCK_BASIC_COLS)
+        df = df.drop_duplicates(subset=["instrument_id"], keep="first")
+        return df.sort_values("instrument_id", kind="mergesort").reset_index(drop=True)
+
+    def fetch_namechange(self) -> pd.DataFrame:
+        raw = self._fetch_paginated(
+            "namechange",
+            page_size=self.namechange_page_size,
+            fields=_NAMECHANGE_FIELDS,
+        )
+        if raw.empty:
+            return pd.DataFrame(columns=NAMECHANGE_COLS)
+
+        deduped_map: dict[tuple[str, date | None, str], dict[str, Any]] = {}
+        for rec in raw.to_dict(orient="records"):
+            instrument_id = normalize_instrument_id(str(rec["ts_code"]))
+            name_text = str(rec.get("name", "")).strip()
+            start_d = parse_optional_date(rec.get("start_date"))
+            end_d = parse_optional_date(rec.get("end_date"))
+            deduped_map[(instrument_id, start_d, name_text)] = {
+                "instrument_id": instrument_id,
+                "name": name_text,
+                "start_date": start_d,
+                "end_date": end_d,
+                "is_st": _is_st_name(name_text),
+            }
+
+        normalized_rows = normalize_closed_intervals_to_half_open(
+            list(deduped_map.values()),
+            id_key="instrument_id",
+            start_key="start_date",
+            end_key="end_date",
+        )
+        df = pd.DataFrame(normalized_rows, columns=NAMECHANGE_COLS)
+        return df.sort_values(
+            ["instrument_id", "start_date"],
+            kind="mergesort",
+            na_position="last",
+        ).reset_index(drop=True)
+
+    def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
+        raw = self._call_api("daily", trade_date=fmt_date(trade_date))
+        if raw.empty:
+            return pd.DataFrame(columns=DAILY_COLS)
+
+        rows: list[dict[str, Any]] = []
+        for rec in raw.to_dict(orient="records"):
+            instrument_id = normalize_instrument_id(str(rec["ts_code"]))
+            td = parse_required_date(rec.get("trade_date"), field="trade_date")
+            vol_lots = to_optional_float(rec.get("vol")) or 0.0
+            amount_k = to_optional_float(rec.get("amount")) or 0.0
+            rows.append(
+                {
+                    "trade_date": td,
+                    "instrument_id": instrument_id,
+                    "open": float(rec["open"]),
+                    "high": float(rec["high"]),
+                    "low": float(rec["low"]),
+                    "close": float(rec["close"]),
+                    "pre_close": to_optional_float(rec.get("pre_close")),
+                    "volume_shares": int(round(vol_lots * 100.0)),
+                    "turnover_cny": amount_k * 1000.0,
+                    "source": self.name,
+                }
+            )
+        df = pd.DataFrame(rows, columns=DAILY_COLS)
+        return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
+            drop=True
+        )
+
+    def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame:
+        raw = self._call_api("adj_factor", trade_date=fmt_date(trade_date))
+        if raw.empty:
+            return pd.DataFrame(columns=ADJ_FACTOR_COLS)
+
+        rows: list[dict[str, Any]] = []
+        for rec in raw.to_dict(orient="records"):
+            rows.append(
+                {
+                    "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
+                    "instrument_id": normalize_instrument_id(str(rec["ts_code"])),
+                    "adj_factor": float(rec["adj_factor"]),
+                    "source": self.name,
+                }
+            )
+        df = pd.DataFrame(rows, columns=ADJ_FACTOR_COLS)
+        return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
+            drop=True
+        )
+
+    def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame:
+        raw = self._call_api(
+            "daily_basic",
+            trade_date=fmt_date(trade_date),
+            fields=_DAILY_BASIC_FIELDS,
+        )
+        if raw.empty:
+            return pd.DataFrame(columns=DAILY_BASIC_COLS)
+
+        rows: list[dict[str, Any]] = []
+        for rec in raw.to_dict(orient="records"):
+            tr_pct = to_optional_float(rec.get("turnover_rate"))
+            circ_wan = to_optional_float(rec.get("circ_mv"))
+            total_wan = to_optional_float(rec.get("total_mv"))
+            rows.append(
+                {
+                    "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
+                    "instrument_id": normalize_instrument_id(str(rec["ts_code"])),
+                    "turnover_rate": tr_pct / 100.0 if tr_pct is not None else None,
+                    "circ_mv_cny": circ_wan * 10000.0 if circ_wan is not None else None,
+                    "total_mv_cny": total_wan * 10000.0 if total_wan is not None else None,
+                    "pe_ttm": to_optional_float(rec.get("pe_ttm")),
+                    "pb": to_optional_float(rec.get("pb")),
+                    "source": self.name,
+                }
+            )
+        df = pd.DataFrame(rows, columns=DAILY_BASIC_COLS)
+        return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
+            drop=True
+        )
+
+    def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
+        raw = self._call_api("stk_limit", trade_date=fmt_date(trade_date))
+        if raw.empty:
+            return pd.DataFrame(columns=STK_LIMIT_COLS)
+
+        rows: list[dict[str, Any]] = []
+        for rec in raw.to_dict(orient="records"):
+            rows.append(
+                {
+                    "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
+                    "instrument_id": normalize_instrument_id(str(rec["ts_code"])),
+                    "up_limit": float(rec["up_limit"]),
+                    "down_limit": float(rec["down_limit"]),
+                    "source": self.name,
+                }
+            )
+        df = pd.DataFrame(rows, columns=STK_LIMIT_COLS)
+        return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
+            drop=True
+        )
+
+    def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
+        raw = self._call_api("suspend_d", trade_date=fmt_date(trade_date))
+        if raw.empty:
+            return pd.DataFrame(columns=SUSPEND_COLS)
+
+        rows: list[dict[str, Any]] = []
+        for rec in raw.to_dict(orient="records"):
+            stype = rec.get("suspend_type")
+            suspend_type = (
+                str(stype).strip().upper() if stype is not None and not pd.isna(stype) else "S"
+            )
+            rows.append(
+                {
+                    "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
+                    "instrument_id": normalize_instrument_id(str(rec["ts_code"])),
+                    "suspend_type": suspend_type or "S",
+                    "source": self.name,
+                }
+            )
+        df = pd.DataFrame(rows, columns=SUSPEND_COLS)
+        return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
+            drop=True
+        )
+
+    def fetch_dividends(self, start: date, end: date) -> pd.DataFrame:
+        """Fetch implemented dividends sliced by ``ex_date`` with cross-page/slice dedupe."""
+        if start > end:
+            return pd.DataFrame(columns=DIVIDEND_COLS)
+
+        pages: list[pd.DataFrame] = []
+        cursor = start
+        while cursor <= end:
+            slice_df = self._fetch_paginated(
+                "dividend",
+                page_size=self.dividend_page_size,
+                ex_date=fmt_date(cursor),
+                fields=_DIVIDEND_FIELDS,
+            )
+            if not slice_df.empty:
+                pages.append(slice_df)
+            cursor += timedelta(days=1)
+
+        if not pages:
+            return pd.DataFrame(columns=DIVIDEND_COLS)
+
+        combined = pd.concat(pages, ignore_index=True)
+        rows: list[dict[str, Any]] = []
+        for rec in combined.to_dict(orient="records"):
+            proc_raw = rec.get("div_proc")
+            proc = str(proc_raw).strip() if proc_raw is not None and not pd.isna(proc_raw) else ""
+            if proc != "实施":
+                continue
+
+            ex_d = parse_optional_date(rec.get("ex_date"))
+            if ex_d is None or ex_d < start or ex_d > end:
+                continue
+
+            instrument_id = normalize_instrument_id(str(rec["ts_code"]))
+            cash_tax = to_decimal(rec.get("cash_div_tax"))
+            cash_div_per_share = float(cash_tax) if cash_tax is not None else 0.0
+
+            stk_div = to_decimal(rec.get("stk_div"))
+            if stk_div is not None:
+                bonus_dec = stk_div
+            else:
+                bo = to_decimal(rec.get("stk_bo_rate")) or Decimal("0")
+                co = to_decimal(rec.get("stk_co_rate")) or Decimal("0")
+                bonus_dec = bo + co
+
+            rows.append(
+                {
+                    "instrument_id": instrument_id,
+                    "end_date": parse_optional_date(rec.get("end_date")),
+                    "ann_date": parse_optional_date(rec.get("ann_date")),
+                    "record_date": parse_optional_date(rec.get("record_date")),
+                    "ex_date": ex_d,
+                    "pay_date": parse_optional_date(rec.get("pay_date")),
+                    "div_listdate": parse_optional_date(rec.get("div_listdate")),
+                    "cash_div_per_share": cash_div_per_share,
+                    "bonus_ratio": float(bonus_dec),
+                    "source": self.name,
+                }
+            )
+
+        if not rows:
+            return pd.DataFrame(columns=DIVIDEND_COLS)
+
+        df = pd.DataFrame(rows, columns=DIVIDEND_COLS)
+        df = df.drop_duplicates(subset=["instrument_id", "end_date", "ex_date"], keep="last")
+        return df.sort_values(["ex_date", "instrument_id"], kind="mergesort").reset_index(drop=True)
+
+    def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
+        if start > end:
+            return pd.DataFrame(columns=INDEX_DAILY_COLS)
+        canonical_id = normalize_instrument_id(index_id)
+        ts_code = _to_tushare_code(canonical_id)
+        raw = self._call_api(
+            "index_daily",
+            ts_code=ts_code,
+            start_date=fmt_date(start),
+            end_date=fmt_date(end),
+        )
+        if raw.empty:
+            return pd.DataFrame(columns=INDEX_DAILY_COLS)
+
+        rows: list[dict[str, Any]] = []
+        for rec in raw.to_dict(orient="records"):
+            rows.append(
+                {
+                    "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
+                    "index_id": canonical_id,
+                    "open": float(rec["open"]),
+                    "high": float(rec["high"]),
+                    "low": float(rec["low"]),
+                    "close": float(rec["close"]),
+                    "source": self.name,
+                }
+            )
+        df = pd.DataFrame(rows, columns=INDEX_DAILY_COLS)
+        return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
+
+    def fetch_industry_map(self) -> pd.DataFrame:
+        """Fetch both historical (``is_new='N'``) and current (``is_new='Y'``) industry rows."""
+        hist_part = self._fetch_paginated(
+            "index_member_all",
+            page_size=self.industry_page_size,
+            is_new="N",
+        )
+        curr_part = self._fetch_paginated(
+            "index_member_all",
+            page_size=self.industry_page_size,
+            is_new="Y",
+        )
+        frames = [part for part in (hist_part, curr_part) if not part.empty]
+        if not frames:
+            return pd.DataFrame(columns=INDUSTRY_MAP_COLS)
+
+        combined = pd.concat(frames, ignore_index=True)
+        parsed_records = combined.to_dict(orient="records")
+        has_historical_exits = any(
+            parse_optional_date(rec.get("out_date")) is not None for rec in parsed_records
+        )
+
+        deduped_map: dict[tuple[str, str, date | None], dict[str, Any]] = {}
+        for rec in parsed_records:
+            instrument_id = normalize_instrument_id(str(rec["ts_code"]))
+            ind_val = first_present(rec, ("l1_name", "index_name", "industry"))
+            industry_l1 = str(ind_val).strip() if ind_val is not None else ""
+            in_d = parse_optional_date(rec.get("in_date"))
+            out_d = parse_optional_date(rec.get("out_date"))
+            pit_quality = (
+                "pit_exact"
+                if (has_historical_exits and in_d is not None)
+                else "current_snapshot_approx"
+            )
+            deduped_map[(instrument_id, industry_l1, in_d)] = {
+                "instrument_id": instrument_id,
+                "industry_l1": industry_l1,
+                "effective_from": in_d,
+                "effective_to": out_d,
+                "pit_quality": pit_quality,
+                "source": self.name,
+            }
+
+        normalized_rows = normalize_closed_intervals_to_half_open(
+            list(deduped_map.values()),
+            id_key="instrument_id",
+            start_key="effective_from",
+            end_key="effective_to",
+        )
+        df = pd.DataFrame(normalized_rows, columns=INDUSTRY_MAP_COLS)
+        return df.sort_values(
+            ["instrument_id", "effective_from", "industry_l1"],
+            kind="mergesort",
+            na_position="last",
+        ).reset_index(drop=True)
+
+    def fetch_market_spot_snapshot(self) -> pd.DataFrame:
+        raise QuantError(
+            code=SOURCE_UNSUPPORTED,
+            message="tushare does not support single-call full-market spot snapshot",
+            details={"provider": self.name, "dataset": "market_spot"},
+        )
+
+    def _probe_one(
+        self,
+        fn: Callable[[], pd.DataFrame],
+        *,
+        note_fn: Callable[[pd.DataFrame], str] | None = None,
+    ) -> EndpointCapability:
+        now = datetime.now(SHANGHAI_TZ)
+        try:
+            df = fn()
+            note = note_fn(df) if note_fn is not None else f"ok (rows={len(df)})"
+            return EndpointCapability(
+                status="verified",
+                rate_limit_per_min=self.max_calls_per_min,
+                verified_at=now,
+                note=redact_token(note, self._resolved_token),
+            )
+        except QuantError as exc:
+            redacted_msg = redact_token(exc.message, self._resolved_token)
+            if exc.code == SOURCE_AUTH_FAILED:
+                return EndpointCapability(
+                    status="denied",
+                    verified_at=now,
+                    note=redacted_msg,
+                )
+            return EndpointCapability(
+                status="unavailable",
+                verified_at=now,
+                note=redacted_msg,
+            )
+        except Exception as exc:
+            return EndpointCapability(
+                status="unavailable",
+                verified_at=now,
+                note=redact_token(str(exc), self._resolved_token),
+            )
+
+    def probe(self) -> dict[str, EndpointCapability]:
+        sample_end = self._probe_sample_date or self._today_fn()
+        sample_start = sample_end - timedelta(days=14)
+        sample_date = sample_end
+
+        results: dict[str, EndpointCapability] = {}
+
+        def _probe_trade_cal() -> pd.DataFrame:
+            nonlocal sample_date
+            cal = self.fetch_trade_cal(sample_start, sample_end)
+            if not cal.empty:
+                open_rows = cal.loc[cal["is_open"]]
+                if not open_rows.empty:
+                    sample_date = open_rows["trade_date"].iloc[-1]
+            return cal
+
+        results["trade_cal"] = self._probe_one(_probe_trade_cal)
+        results["stock_basic"] = self._probe_one(
+            self.fetch_stock_basic,
+            note_fn=lambda df: (
+                f"ok (rows={len(df)}, filtered_b_shares={self.last_stock_basic_filtered_b_shares})"
+            ),
+        )
+        results["namechange"] = self._probe_one(
+            lambda: self._call_api(
+                "namechange",
+                ts_code="600000.SH",
+                limit=5,
+                fields=_NAMECHANGE_FIELDS,
+            )
+        )
+        results["daily"] = self._probe_one(lambda: self.fetch_daily_by_date(sample_date))
+        results["adj_factor"] = self._probe_one(lambda: self.fetch_adj_factor_by_date(sample_date))
+        results["daily_basic"] = self._probe_one(
+            lambda: self.fetch_daily_basic_by_date(sample_date)
+        )
+        results["stk_limit"] = self._probe_one(lambda: self.fetch_stk_limit_by_date(sample_date))
+        results["suspend"] = self._probe_one(lambda: self.fetch_suspend_by_date(sample_date))
+        results["dividend"] = self._probe_one(
+            lambda: self.fetch_dividends(sample_date, sample_date)
+        )
+        results["index_daily"] = self._probe_one(
+            lambda: self.fetch_index_daily("XSHG:000300", sample_date, sample_date)
+        )
+        results["industry_map"] = self._probe_one(
+            lambda: self._call_api("index_member_all", is_new="Y", limit=5)
+        )
+        return results
+
+
+__all__ = ["TushareSource"]
