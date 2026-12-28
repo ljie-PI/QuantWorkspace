@@ -475,6 +475,7 @@ class TestQualityAndRevisionsLogs:
         assert list(all_df.columns) == [
             "trade_date",
             "layer",
+            "scope",
             "status",
             "blocker_count",
             "warning_count",

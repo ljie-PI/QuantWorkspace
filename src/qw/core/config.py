@@ -14,6 +14,7 @@ from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import CapabilitiesManifest
 
 MissingPolicy = Literal["derive_in_backtest", "infer_missing_bar"]
+FinancialBatchMode = Literal["auto", "vip", "by_symbol"]
 _RESERVED_MISSING_POLICIES: frozenset[str] = frozenset(get_args(MissingPolicy))
 
 
@@ -50,6 +51,7 @@ class TushareSourceConfig(BaseModel):
     max_calls_per_min: int = Field(default=180, gt=0)
     retry_times: int = Field(default=3, ge=0)
     batch_mode: Literal["by_trade_date"] = "by_trade_date"
+    financial_batch_mode: FinancialBatchMode = "auto"
 
 
 class QmtExportConfig(BaseModel):
@@ -155,6 +157,7 @@ def load_runtime_paths(
 
 __all__ = [
     "DatasetRouteConfig",
+    "FinancialBatchMode",
     "MissingPolicy",
     "QmtExportConfig",
     "QualityThresholdsConfig",

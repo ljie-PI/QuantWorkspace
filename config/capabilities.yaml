@@ -14,6 +14,7 @@ providers:
       dividend: {status: untested}
       index_daily: {status: untested}
       industry_map: {status: untested}
+      financial_pit: {status: untested}
   qmt_export:
     sdk_version: null
     datasets:
