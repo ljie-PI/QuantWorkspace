@@ -1,0 +1,1134 @@
+"""Offline TDD tests for three-layer data quality checks and quality_log rules (T1.4 / #40)."""
+
+from __future__ import annotations
+
+import json
+import math
+from datetime import UTC, date, datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from qw.core.config import load_sources_config
+from qw.core.errors import (
+    CFG_INVALID,
+    DATA_QUALITY_BLOCKER,
+    DATA_SPOT_MISMATCH,
+    SOURCE_UNSUPPORTED,
+    QuantError,
+)
+from qw.core.models import EndpointCapability
+from qw.data.quality import (
+    DataQualityChecker,
+    compare_adj_ratios,
+    compute_availability,
+    run_layer1,
+    run_layer2,
+    run_layer3,
+)
+from qw.data.sources.base import DataSource
+from qw.data.store import CANONICAL_SPECS, DataStore
+
+SHANGHAI_TZ = timezone(timedelta(hours=8))
+
+
+class TestAvailabilityRules:
+    """Seam 1: quality_log available_at & availability_basis rules (p1 §3.1)."""
+
+    def test_same_day_before_close_clamps_to_1500_observed(self) -> None:
+        td = date(2026, 7, 6)
+        checked = datetime(2026, 7, 6, 14, 50, 0, tzinfo=SHANGHAI_TZ)
+
+        available_at, basis = compute_availability(td, checked)
+
+        assert basis == "observed"
+        assert available_at == datetime(2026, 7, 6, 15, 0, 0, tzinfo=SHANGHAI_TZ)
+
+    def test_same_day_after_close_uses_checked_at_observed(self) -> None:
+        td = date(2026, 7, 6)
+        checked = datetime(2026, 7, 6, 15, 35, 12, tzinfo=SHANGHAI_TZ)
+
+        available_at, basis = compute_availability(td, checked)
+
+        assert basis == "observed"
+        assert available_at == checked
+
+    def test_same_day_utc_timestamp_converts_to_shanghai_date(self) -> None:
+        # 2026-07-06 07:40:00 UTC == 2026-07-06 15:40:00+08:00 (same day, after close)
+        td = date(2026, 7, 6)
+        checked_utc = datetime(2026, 7, 6, 7, 40, 0, tzinfo=UTC)
+
+        available_at, basis = compute_availability(td, checked_utc)
+
+        assert basis == "observed"
+        assert available_at == datetime(2026, 7, 6, 15, 40, 0, tzinfo=SHANGHAI_TZ)
+
+    def test_historical_backfill_sets_1630_estimated(self) -> None:
+        td = date(2026, 7, 3)
+        checked = datetime(2026, 7, 6, 10, 15, 0, tzinfo=SHANGHAI_TZ)
+
+        available_at, basis = compute_availability(td, checked)
+
+        assert basis == "estimated"
+        assert available_at == datetime(2026, 7, 3, 16, 30, 0, tzinfo=SHANGHAI_TZ)
+
+    def test_future_trade_date_raises_cfg_invalid(self) -> None:
+        td = date(2026, 7, 7)
+        checked = datetime(2026, 7, 6, 18, 0, 0, tzinfo=SHANGHAI_TZ)
+
+        with pytest.raises(QuantError) as exc_info:
+            compute_availability(td, checked)
+        assert exc_info.value.code == CFG_INVALID
+
+    def test_naive_checked_at_raises_cfg_invalid(self) -> None:
+        td = date(2026, 7, 6)
+        naive_checked = datetime(2026, 7, 6, 15, 30, 0)
+
+        with pytest.raises(QuantError) as exc_info:
+            compute_availability(td, naive_checked)
+        assert exc_info.value.code == CFG_INVALID
+
+
+def _make_clean_daily_rows(
+    trade_date: date,
+    count: int = 10,
+    *,
+    base_price: float = 10.0,
+    source: str = "tushare",
+) -> pd.DataFrame:
+    rows = []
+    for idx in range(count):
+        code = f"XSHG:600{idx:03d}"
+        close = round(base_price + idx * 0.5, 2)
+        open_p = round(close - 0.10, 2)
+        high_p = round(close + 0.20, 2)
+        low_p = round(close - 0.20, 2)
+        vol = 100_000 + idx * 10_000
+        turnover = round(vol * close, 2)
+        rows.append(
+            {
+                "trade_date": trade_date,
+                "instrument_id": code,
+                "open": open_p,
+                "high": high_p,
+                "low": low_p,
+                "close": close,
+                "pre_close": open_p,
+                "volume_shares": vol,
+                "turnover_cny": turnover,
+                "source": source,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+class TestLayer1HardQualityChecks:
+    """Seam 2: Layer 1 single-source full-market DuckDB hard quality checks."""
+
+    def test_clean_day_passes_and_persists_observed_and_estimated_logs(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td_live = date(2026, 7, 6)
+        td_hist = date(2026, 7, 3)
+
+        store.write_canonical("daily", _make_clean_daily_rows(td_hist, count=6))
+        store.write_canonical("daily", _make_clean_daily_rows(td_live, count=6))
+
+        live_clock = datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ)
+        checker = DataQualityChecker(
+            store,
+            sources_config=sources_cfg,
+            now_fn=lambda: live_clock,
+        )
+
+        hist_report = checker.run_layer1(td_hist)
+        live_report = checker.run_layer1(td_live)
+
+        assert hist_report.status == "pass"
+        assert hist_report.blocker_count == 0
+        assert hist_report.availability_basis == "estimated"
+        assert hist_report.available_at == datetime(2026, 7, 3, 16, 30, 0, tzinfo=SHANGHAI_TZ)
+
+        assert live_report.status == "pass"
+        assert live_report.blocker_count == 0
+        assert live_report.availability_basis == "observed"
+        assert live_report.available_at == live_clock
+
+        # Verify persisted records in canonical/quality_log.parquet
+        hist_logs = store.read_quality_log_records(trade_date=td_hist, layer="layer1")
+        live_logs = store.read_quality_log_records(trade_date=td_live, layer="layer1")
+        assert len(hist_logs) == 1
+        assert hist_logs[0].status == "pass"
+        assert hist_logs[0].availability_basis == "estimated"
+        assert hist_logs[0].available_at == datetime(2026, 7, 3, 16, 30, 0, tzinfo=SHANGHAI_TZ)
+        assert hist_logs[0].checked_at == live_clock
+        assert hist_logs[0].report_uri is None
+
+        assert len(live_logs) == 1
+        assert live_logs[0].status == "pass"
+        assert live_logs[0].availability_basis == "observed"
+        assert live_logs[0].available_at == live_clock
+        assert live_logs[0].checked_at == live_clock
+
+    def test_volume_div_100_unit_error_triggers_layer1_blocker_and_csv(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        df = _make_clean_daily_rows(td, count=5)
+        # Simulate forgetting Tushare lot -> share (x100) conversion on one stock
+        df.loc[0, "volume_shares"] = int(df.loc[0, "volume_shares"]) // 100
+        store.write_canonical("daily", df)
+
+        clock = datetime(2026, 7, 6, 15, 20, 0, tzinfo=SHANGHAI_TZ)
+        report = run_layer1(store, td, now_fn=lambda: clock)
+
+        assert report.status == "blocked"
+        assert report.blocker_count >= 1
+        avg_check = next(c for c in report.checks if c.check_id == "layer1_avg_price_unit")
+        assert avg_check.severity == "blocker"
+        assert avg_check.affected_count == 1
+        assert avg_check.sample_uri is not None
+        sample_path = Path(avg_check.sample_uri)
+        assert sample_path.is_file()
+        sample_df = pd.read_csv(sample_path)
+        assert "XSHG:600000" in sample_df["instrument_id"].tolist()
+
+        # Verify raising mode persists quality_log BEFORE raising DATA_QUALITY_BLOCKER
+        with pytest.raises(QuantError) as exc_info:
+            run_layer1(store, td, raise_on_blocker=True, now_fn=lambda: clock)
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+
+        logs = store.read_quality_log_records(trade_date=td, layer="layer1")
+        assert len(logs) == 2
+        assert all(rec.status == "blocked" for rec in logs)
+        assert logs[-1].report_uri is not None
+        assert Path(logs[-1].report_uri).is_file()
+
+    def test_turnover_kcny_unit_error_and_zero_volume_rules(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        df = _make_clean_daily_rows(td, count=3)
+        # Row 0: valid suspended row (volume=0, turnover=0) -> allowed
+        df.loc[0, "volume_shares"] = 0
+        df.loc[0, "turnover_cny"] = 0.0
+        # Row 1: kCNY instead of CNY (turnover / 1000) -> blocker
+        df.loc[1, "turnover_cny"] = float(df.loc[1, "turnover_cny"]) / 1000.0
+        # Row 2: zero volume with positive turnover -> blocker
+        df.loc[2, "volume_shares"] = 0
+        df.loc[2, "turnover_cny"] = 5000.0
+        store.write_canonical("daily", df)
+
+        report = run_layer1(
+            store,
+            td,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "blocked"
+        avg_check = next(c for c in report.checks if c.check_id == "layer1_avg_price_unit")
+        assert avg_check.severity == "blocker"
+        assert avg_check.affected_count == 2
+        sample_df = pd.read_csv(Path(avg_check.sample_uri or ""))
+        assert set(sample_df["instrument_id"]) == {"XSHG:600001", "XSHG:600002"}
+
+    def test_ohlc_inversion_and_non_finite_prices_trigger_blocker(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        df = _make_clean_daily_rows(td, count=4)
+        # Row 0: high < close (OHLC inversion)
+        df.loc[0, "high"] = float(df.loc[0, "close"]) - 0.05
+        # Row 1: low <= 0
+        df.loc[1, "low"] = 0.0
+        # Row 2: NaN open, Row 3: +inf close
+        df.loc[2, "open"] = math.nan
+        df.loc[3, "close"] = math.inf
+        store.write_canonical("daily", df)
+
+        report = run_layer1(
+            store,
+            td,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "blocked"
+        ohlc_check = next(c for c in report.checks if c.check_id == "layer1_ohlc_order")
+        assert ohlc_check.severity == "blocker"
+        assert ohlc_check.affected_count == 4
+        sample_df = pd.read_csv(Path(ohlc_check.sample_uri or ""))
+        assert set(sample_df["instrument_id"]) == {
+            "XSHG:600000",
+            "XSHG:600001",
+            "XSHG:600002",
+            "XSHG:600003",
+        }
+
+    def test_coverage_drop_50_percent_blocked_and_few_prior_days_no_false_positive(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prior_dates = [
+            date(2026, 6, 29),
+            date(2026, 6, 30),
+            date(2026, 7, 1),
+            date(2026, 7, 2),
+            date(2026, 7, 3),
+        ]
+        clock = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
+
+        # Day 1 (0 prior days): must pass without false positive
+        store.write_canonical("daily", _make_clean_daily_rows(prior_dates[0], count=20))
+        r0 = run_layer1(store, prior_dates[0], now_fn=lambda: clock)
+        assert r0.status == "pass"
+
+        # Day 2 (1 prior day, < 5 prior days): same count -> must pass without false positive
+        store.write_canonical("daily", _make_clean_daily_rows(prior_dates[1], count=20))
+        r1 = run_layer1(store, prior_dates[1], now_fn=lambda: clock)
+        assert r1.status == "pass"
+
+        # Populate remaining 3 prior days (5 trailing days total, mean = 20)
+        for d in prior_dates[2:]:
+            store.write_canonical("daily", _make_clean_daily_rows(d, count=20))
+
+        # Target day with 50% stock count drop (10 vs trailing 5-day mean 20) -> blocker
+        td_drop = date(2026, 7, 6)
+        store.write_canonical("daily", _make_clean_daily_rows(td_drop, count=10))
+
+        r_drop = run_layer1(store, td_drop, now_fn=lambda: clock)
+        assert r_drop.status == "blocked"
+        cov_check = next(c for c in r_drop.checks if c.check_id == "layer1_coverage_drop")
+        assert cov_check.severity == "blocker"
+        assert cov_check.sample_uri is not None
+        assert Path(cov_check.sample_uri).is_file()
+
+    def test_duplicate_primary_key_in_daily_and_adj_factor_blocked(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        df = _make_clean_daily_rows(td, count=3)
+        # Write raw Parquet directly with a duplicate (instrument_id, trade_date) row
+        dup_daily = pd.concat([df, df.iloc[[0]]], ignore_index=True)
+        daily_part = store.canonical_path("daily", year=2026)
+        daily_part.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.Table.from_pandas(
+                dup_daily, schema=CANONICAL_SPECS["daily"].schema, preserve_index=False
+            ),
+            daily_part,
+        )
+
+        # Also write duplicate primary key into adj_factor
+        dup_adj = pd.DataFrame(
+            {
+                "trade_date": [td, td],
+                "instrument_id": ["XSHG:600001", "XSHG:600001"],
+                "adj_factor": [1.5, 1.5],
+                "source": ["tushare", "tushare"],
+            }
+        )
+        adj_part = store.canonical_path("adj_factor", year=2026)
+        adj_part.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.Table.from_pandas(
+                dup_adj, schema=CANONICAL_SPECS["adj_factor"].schema, preserve_index=False
+            ),
+            adj_part,
+        )
+
+        report = run_layer1(
+            store,
+            td,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "blocked"
+        pk_check = next(c for c in report.checks if c.check_id == "layer1_pk_unique")
+        assert pk_check.severity == "blocker"
+        assert pk_check.affected_count == 2
+        sample_df = pd.read_csv(Path(pk_check.sample_uri or ""))
+        assert set(sample_df["dataset"]) == {"daily", "adj_factor"}
+
+    def test_ex_dividend_consistency_valid_mismatch_and_invalid_cash_div(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        ex_td = date(2026, 7, 6)
+        clock = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
+
+        # Three stocks with prev_close = 10.00, 10.50, 11.00
+        store.write_canonical("daily", _make_clean_daily_rows(prev_td, count=3, base_price=10.0))
+        store.write_canonical("daily", _make_clean_daily_rows(ex_td, count=3, base_price=10.0))
+
+        # Stock 0 (prev_close=10.0): cash_div=0.50, bonus_ratio=0.5
+        #   theoretical = (10.0 * 1.5) / (10.0 - 0.5) = 15.0 / 9.5 = 1.5789473684
+        # Stock 1 (prev_close=10.5): cash_div=0.50, bonus_ratio=0.0
+        #   theoretical = 10.5 / 10.0 = 1.05
+        # Case A: Both match within 0.5% tolerance -> PASS
+        adj_prev = pd.DataFrame(
+            {
+                "trade_date": [prev_td, prev_td, prev_td],
+                "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600002"],
+                "adj_factor": [2.0, 2.0, 2.0],
+                "source": ["tushare", "tushare", "tushare"],
+            }
+        )
+        adj_ex_valid = pd.DataFrame(
+            {
+                "trade_date": [ex_td, ex_td, ex_td],
+                "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600002"],
+                "adj_factor": [2.0 * (15.0 / 9.5), 2.0 * 1.05, 2.0],
+                "source": ["tushare", "tushare", "tushare"],
+            }
+        )
+        div_valid = pd.DataFrame(
+            {
+                "instrument_id": ["XSHG:600000", "XSHG:600001"],
+                "end_date": [date(2025, 12, 31), date(2025, 12, 31)],
+                "ann_date": [date(2026, 4, 1), date(2026, 4, 1)],
+                "record_date": [prev_td, prev_td],
+                "ex_date": [ex_td, ex_td],
+                "pay_date": [ex_td, ex_td],
+                "div_listdate": [ex_td, None],
+                "cash_div_per_share": [0.50, 0.50],
+                "bonus_ratio": [0.50, 0.0],
+                "source": ["tushare", "tushare"],
+            }
+        )
+        store.write_canonical("adj_factor", adj_prev)
+        store.write_canonical("adj_factor", adj_ex_valid)
+        store.write_canonical("dividend", div_valid)
+
+        pass_report = run_layer1(store, ex_td, now_fn=lambda: clock)
+        assert pass_report.status == "pass"
+
+        # Case B: Corrupt Stock 0 adj_factor (unchanged on ex_date)
+        # and Stock 2 has cash_div >= prev_close (denominator <= 0)
+        adj_ex_bad = pd.DataFrame(
+            {
+                "trade_date": [ex_td],
+                "instrument_id": ["XSHG:600000"],
+                "adj_factor": [2.0],  # missing ex-div jump!
+                "source": ["tushare"],
+            }
+        )
+        div_edge = pd.DataFrame(
+            {
+                "instrument_id": ["XSHG:600002"],
+                "end_date": [date(2025, 12, 31)],
+                "ann_date": [date(2026, 4, 1)],
+                "record_date": [prev_td],
+                "ex_date": [ex_td],
+                "pay_date": [ex_td],
+                "div_listdate": [None],
+                "cash_div_per_share": [11.00],  # equals prev_close (11.00) -> denominator <= 0!
+                "bonus_ratio": [0.0],
+                "source": ["tushare"],
+            }
+        )
+        store.write_canonical("adj_factor", adj_ex_bad)
+        store.write_canonical("dividend", div_edge)
+
+        bad_report = run_layer1(store, ex_td, now_fn=lambda: clock)
+        assert bad_report.status == "blocked"
+        ex_check = next(
+            c for c in bad_report.checks if c.check_id == "layer1_ex_dividend_consistency"
+        )
+        assert ex_check.severity == "blocker"
+        assert ex_check.affected_count == 2
+        sample_df = pd.read_csv(Path(ex_check.sample_uri or ""))
+        assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600002"}
+
+    def test_empty_daily_date_is_blocked(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        report = run_layer1(
+            store,
+            td,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "blocked"
+        assert any(
+            c.check_id == "layer1_daily_non_empty" and c.severity == "blocker"
+            for c in report.checks
+        )
+
+
+class _FakeVerifySource:
+    """Offline fake implementing the DataSource protocol for Layer 2 & Layer 3 tests."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        spot_df: pd.DataFrame | None = None,
+        spot_error: Exception | None = None,
+        daily_by_symbol: dict[str, pd.DataFrame] | None = None,
+        adj_by_date: dict[date, pd.DataFrame] | None = None,
+    ) -> None:
+        self.name = name
+        self._spot_df = spot_df
+        self._spot_error = spot_error
+        self._daily_by_symbol = daily_by_symbol or {}
+        self._adj_by_date = adj_by_date
+        self.spot_calls: int = 0
+        self.symbol_daily_queries: list[str] = []
+        self.adj_date_queries: list[date] = []
+
+    def _unsupported(self, endpoint: str) -> QuantError:
+        return QuantError(
+            code=SOURCE_UNSUPPORTED,
+            message=f"{self.name} does not support {endpoint}",
+        )
+
+    def probe(self) -> dict[str, EndpointCapability]:
+        return {}
+
+    def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
+        raise self._unsupported("trade_cal")
+
+    def fetch_stock_basic(self) -> pd.DataFrame:
+        raise self._unsupported("stock_basic")
+
+    def fetch_namechange(self) -> pd.DataFrame:
+        raise self._unsupported("namechange")
+
+    def fetch_daily_by_symbol(
+        self, instrument_id: str, start: date, end: date
+    ) -> pd.DataFrame:
+        self.symbol_daily_queries.append(instrument_id)
+        df = self._daily_by_symbol.get(instrument_id)
+        if df is None or df.empty:
+            return pd.DataFrame(
+                columns=[
+                    "trade_date",
+                    "instrument_id",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "pre_close",
+                    "volume_shares",
+                    "turnover_cny",
+                    "source",
+                ]
+            )
+        mask = (df["trade_date"] >= start) & (df["trade_date"] <= end)
+        return df.loc[mask].reset_index(drop=True)
+
+    def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
+        raise self._unsupported("daily")
+
+    def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame:
+        self.adj_date_queries.append(trade_date)
+        if self._adj_by_date is None:
+            raise self._unsupported("adj_factor")
+        df = self._adj_by_date.get(trade_date)
+        if df is None:
+            return pd.DataFrame(columns=["trade_date", "instrument_id", "adj_factor", "source"])
+        return df.copy()
+
+    def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame:
+        raise self._unsupported("daily_basic")
+
+    def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
+        raise self._unsupported("stk_limit")
+
+    def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
+        raise self._unsupported("suspend")
+
+    def fetch_dividends(self, start: date, end: date) -> pd.DataFrame:
+        raise self._unsupported("dividend")
+
+    def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
+        raise self._unsupported("index_daily")
+
+    def fetch_industry_map(self) -> pd.DataFrame:
+        raise self._unsupported("industry_map")
+
+    def fetch_market_spot_snapshot(self) -> pd.DataFrame:
+        self.spot_calls += 1
+        if self._spot_error is not None:
+            raise self._spot_error
+        if self._spot_df is None:
+            return pd.DataFrame(
+                columns=[
+                    "trade_date",
+                    "instrument_id",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "pre_close",
+                    "volume_shares",
+                    "turnover_cny",
+                    "source",
+                ]
+            )
+        return self._spot_df.copy()
+
+
+class TestLayer2SpotReconciliation:
+    """Seam 3: Layer 2 post-close snapshot light reconciliation (qmt_export -> akshare)."""
+
+    def test_qmt_export_primary_used_first_without_calling_akshare(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td = date(2026, 7, 6)
+        canonical_df = _make_clean_daily_rows(td, count=4)
+        store.write_canonical("daily", canonical_df)
+
+        qmt_df = canonical_df.copy()
+        qmt_df["source"] = "qmt_export"
+        qmt_src = _FakeVerifySource("qmt_export", spot_df=qmt_df)
+        ak_src = _FakeVerifySource("akshare", spot_df=canonical_df.assign(source="akshare"))
+        assert isinstance(qmt_src, DataSource)
+        assert isinstance(ak_src, DataSource)
+
+        clock = datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ)
+        report = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": qmt_src, "akshare": ak_src},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+
+        assert report.status == "pass"
+        assert report.blocker_count == 0
+        assert report.warning_count == 0
+        assert qmt_src.spot_calls == 1
+        assert ak_src.spot_calls == 0
+
+        logs = store.read_quality_log_records(trade_date=td, layer="layer2")
+        assert len(logs) == 1
+        assert logs[0].status == "pass"
+        assert logs[0].availability_basis == "observed"
+        assert logs[0].available_at == clock
+
+    def test_falls_back_to_akshare_when_qmt_empty_unsupported_or_unregistered(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td = date(2026, 7, 6)
+        canonical_df = _make_clean_daily_rows(td, count=3)
+        store.write_canonical("daily", canonical_df)
+        ak_df = canonical_df.assign(source="akshare")
+        clock = datetime(2026, 7, 6, 15, 40, 0, tzinfo=SHANGHAI_TZ)
+
+        # Mode A: qmt_export returns empty DataFrame (e.g. QMT terminal offline)
+        qmt_empty = _FakeVerifySource("qmt_export", spot_df=None)
+        ak_a = _FakeVerifySource("akshare", spot_df=ak_df)
+        r_a = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": qmt_empty, "akshare": ak_a},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert r_a.status == "pass"
+        assert qmt_empty.spot_calls == 1
+        assert ak_a.spot_calls == 1
+
+        # Mode B: qmt_export raises SOURCE_UNSUPPORTED
+        qmt_err = _FakeVerifySource(
+            "qmt_export",
+            spot_error=QuantError(code=SOURCE_UNSUPPORTED, message="offline"),
+        )
+        ak_b = _FakeVerifySource("akshare", spot_df=ak_df)
+        r_b = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": qmt_err, "akshare": ak_b},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert r_b.status == "pass"
+        assert qmt_err.spot_calls == 1
+        assert ak_b.spot_calls == 1
+
+        # Mode C: qmt_export not registered at all
+        ak_c = _FakeVerifySource("akshare", spot_df=ak_df)
+        r_c = run_layer2(
+            store,
+            td,
+            sources={"akshare": ak_c},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert r_c.status == "pass"
+        assert ak_c.spot_calls == 1
+
+        # Mode D: qmt_export only has yesterday's snapshot (wrong trade_date)
+        stale_qmt_df = canonical_df.assign(
+            trade_date=date(2026, 7, 3), source="qmt_export"
+        )
+        qmt_stale = _FakeVerifySource("qmt_export", spot_df=stale_qmt_df)
+        ak_d = _FakeVerifySource("akshare", spot_df=ak_df)
+        r_d = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": qmt_stale, "akshare": ak_d},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert r_d.status == "pass"
+        assert qmt_stale.spot_calls == 1
+        assert ak_d.spot_calls == 1
+
+    def test_close_mismatch_0_02_cny_writes_diff_report_and_raises_spot_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td = date(2026, 7, 6)
+        canonical_df = _make_clean_daily_rows(td, count=3, base_price=10.0)
+        # Set row 1 to 10.10 so 10.11 - 10.10 exercises IEEE-754 float boundary!
+        canonical_df.loc[1, "close"] = 10.10
+        vol_row1 = int(canonical_df.loc[1, "volume_shares"])
+        canonical_df.loc[1, "turnover_cny"] = round(vol_row1 * 10.10, 2)
+        store.write_canonical("daily", canonical_df)
+
+        ak_df = canonical_df.assign(source="akshare")
+        # Row 0: +0.02 CNY diff (> 0.01 tol) -> MUST flag
+        ak_df.loc[0, "close"] = float(ak_df.loc[0, "close"]) + 0.02
+        # Row 1: +0.01 CNY diff (== 0.01 tol) -> MUST pass
+        ak_df.loc[1, "close"] = 10.11
+
+        ak_src = _FakeVerifySource("akshare", spot_df=ak_df)
+        clock = datetime(2026, 7, 6, 15, 45, 0, tzinfo=SHANGHAI_TZ)
+
+        report = run_layer2(
+            store,
+            td,
+            sources={"akshare": ak_src},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert report.status == "warning"
+        assert report.warning_count >= 1
+        close_check = next(
+            c for c in report.checks if c.check_id == "layer2_spot_close_mismatch"
+        )
+        assert close_check.severity == "warning"
+        assert close_check.affected_count == 1
+        assert close_check.sample_uri is not None
+        diff_path = Path(close_check.sample_uri)
+        assert diff_path.name == "diff_report_20260706.csv"
+        assert diff_path.is_file()
+        diff_df = pd.read_csv(diff_path)
+        assert diff_df["instrument_id"].tolist() == ["XSHG:600000"]
+        assert diff_df["close_abs_diff"].iloc[0] == pytest.approx(0.02, abs=1e-6)
+
+        with pytest.raises(QuantError) as exc_info:
+            run_layer2(
+                store,
+                td,
+                sources={"akshare": ak_src},
+                sources_config=sources_cfg,
+                now_fn=lambda: clock,
+                raise_on_mismatch=True,
+            )
+        assert exc_info.value.code == DATA_SPOT_MISMATCH
+
+        logs = store.read_quality_log_records(trade_date=td, layer="layer2")
+        assert len(logs) == 2
+        assert logs[-1].status == "warning"
+        assert logs[-1].report_uri == str(diff_path)
+
+    def test_turnover_dual_tolerance_or_rule(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td = date(2026, 7, 6)
+        canonical_df = _make_clean_daily_rows(td, count=3, base_price=10.0)
+        # Stock 0 (small): canonical=5,000, spot=5,800 (abs_diff=800 <= 1000, rel=13.8%) -> PASS
+        canonical_df.loc[0, "volume_shares"] = 500
+        canonical_df.loc[0, "turnover_cny"] = 5_000.0
+        # Stock 1 (large): canonical=100,000,000, spot=100,050,000 (rel=0.05% <= 0.1%) -> PASS
+        canonical_df.loc[1, "volume_shares"] = 10_000_000
+        canonical_df.loc[1, "turnover_cny"] = 100_000_000.0
+        # Stock 2 (bad): canonical=10M, spot=10.05M (abs=50k > 1k AND rel=0.5% > 0.1%) -> FAIL
+        canonical_df.loc[2, "volume_shares"] = 1_000_000
+        canonical_df.loc[2, "turnover_cny"] = 10_000_000.0
+        store.write_canonical("daily", canonical_df)
+
+        spot_df = canonical_df.assign(source="qmt_export")
+        spot_df.loc[0, "turnover_cny"] = 5_800.0
+        spot_df.loc[1, "turnover_cny"] = 100_050_000.0
+        spot_df.loc[2, "turnover_cny"] = 10_050_000.0
+
+        report = run_layer2(
+            store,
+            td,
+            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=spot_df)},
+            sources_config=sources_cfg,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        turn_check = next(
+            c for c in report.checks if c.check_id == "layer2_spot_turnover_mismatch"
+        )
+        assert turn_check.severity == "warning"
+        assert turn_check.affected_count == 1
+        diff_df = pd.read_csv(Path(turn_check.sample_uri or ""))
+        assert diff_df["instrument_id"].tolist() == ["XSHG:600002"]
+
+    def test_all_verify_sources_unavailable_emits_warning_not_silent_pass(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        td = date(2026, 7, 6)
+        store.write_canonical("daily", _make_clean_daily_rows(td, count=3))
+
+        report = run_layer2(
+            store,
+            td,
+            sources={
+                "qmt_export": _FakeVerifySource("qmt_export", spot_df=None),
+                "akshare": _FakeVerifySource(
+                    "akshare",
+                    spot_error=QuantError(code=SOURCE_UNSUPPORTED, message="down"),
+                ),
+            },
+            sources_config=sources_cfg,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        assert any(
+            c.check_id == "layer2_spot_source_unavailable" and c.severity == "warning"
+            for c in report.checks
+        )
+        logs = store.read_quality_log_records(trade_date=td, layer="layer2")
+        assert len(logs) == 1
+        assert logs[0].status == "warning"
+
+
+class TestLayer3AnomalyReview:
+    """Seam 4: Layer 3 on-demand return jump detection & base-invariant adj ratio review."""
+
+    def test_compare_adj_ratios_is_base_period_invariant_under_10x_scaling(self) -> None:
+        same = compare_adj_ratios(
+            primary_adj_prev=1.20,
+            primary_adj_curr=1.20 * 1.05263158,
+            verify_adj_prev=12.0,
+            verify_adj_curr=12.0 * 1.05263158,
+            rel_tol=0.005,
+        )
+        assert same.is_consistent is True
+        assert same.rel_diff is not None
+        assert same.rel_diff < 1e-6
+
+        diff = compare_adj_ratios(
+            primary_adj_prev=1.20,
+            primary_adj_curr=1.50,
+            verify_adj_prev=12.0,
+            verify_adj_curr=12.0,
+            rel_tol=0.005,
+        )
+        assert diff.is_consistent is False
+        assert diff.rel_diff == pytest.approx(0.25, abs=1e-6)
+
+        bad_zero = compare_adj_ratios(
+            primary_adj_prev=0.0,
+            primary_adj_curr=1.0,
+            verify_adj_prev=10.0,
+            verify_adj_curr=10.0,
+        )
+        assert bad_zero.is_consistent is False
+
+    def test_layer3_excludes_bse_and_ipo_first_5_sessions_and_queries_only_anomalies(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        cal_dates = [
+            date(2026, 6, 29),  # session 1 for STAR 688999
+            date(2026, 6, 30),  # session 1 for ChiNext 300999
+            date(2026, 7, 1),
+            date(2026, 7, 2),
+            date(2026, 7, 3),  # prev_td
+            date(2026, 7, 6),  # target_td (5th session for 300999; 6th session for 688999)
+        ]
+        prev_td = cal_dates[-2]
+        td = cal_dates[-1]
+
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                {
+                    "exchange": ["XSHG"] * len(cal_dates),
+                    "trade_date": cal_dates,
+                    "is_open": [True] * len(cal_dates),
+                }
+            ),
+        )
+        store.write_canonical(
+            "stock_basic",
+            pd.DataFrame(
+                {
+                    "instrument_id": [
+                        "XSHG:600000",  # normal +5%
+                        "XSHG:600001",  # main +30% jump -> ANOMALY (consistent w/ 10x adj)
+                        "XBSE:430047",  # BSE +28% -> EXCLUDED
+                        "XSHE:300999",  # IPO 5th session +40% -> EXCLUDED
+                        "XSHG:688999",  # IPO 6th session -30% -> ANOMALY (fallback mismatch)
+                    ],
+                    "symbol": ["600000", "600001", "430047", "300999", "688999"],
+                    "exchange": ["XSHG", "XSHG", "XBSE", "XSHE", "XSHG"],
+                    "board": ["main", "main", "bse", "chinext", "star"],
+                    "list_status": ["L", "L", "L", "L", "L"],
+                    "list_date": [
+                        date(2015, 1, 5),
+                        date(2015, 1, 5),
+                        date(2020, 1, 2),
+                        date(2026, 6, 30),  # 5th session on 2026-07-06
+                        date(2026, 6, 29),  # 6th session on 2026-07-06
+                    ],
+                    "delist_date": [None, None, None, None, None],
+                }
+            ),
+        )
+
+        def _bar(d: date, inst: str, close: float) -> dict[str, object]:
+            return {
+                "trade_date": d,
+                "instrument_id": inst,
+                "open": close,
+                "high": round(close * 1.01, 4),
+                "low": round(close * 0.99, 4),
+                "close": close,
+                "pre_close": close,
+                "volume_shares": 100_000,
+                "turnover_cny": round(100_000 * close, 2),
+                "source": "tushare",
+            }
+
+        # Prev day: all at 10.00, adj = 2.0
+        # Target day:
+        #   600000: close 10.50, adj 2.0 -> +5% (normal)
+        #   600001: close 10.00, adj 2.60 -> tr_r = (10*2.6)/(10*2.0) - 1 = +30% (anomaly!)
+        #   430047: close 12.80, adj 2.0 -> +28% (BSE excluded)
+        #   300999: close 14.00, adj 2.0 -> +40% (IPO session 5 excluded)
+        #   688999: close  7.00, adj 2.0 -> -30% (IPO session 6 included -> anomaly!)
+        daily_rows = [
+            _bar(prev_td, "XSHG:600000", 10.00),
+            _bar(prev_td, "XSHG:600001", 10.00),
+            _bar(prev_td, "XBSE:430047", 10.00),
+            _bar(prev_td, "XSHE:300999", 10.00),
+            _bar(prev_td, "XSHG:688999", 10.00),
+            _bar(td, "XSHG:600000", 10.50),
+            _bar(td, "XSHG:600001", 10.00),
+            _bar(td, "XBSE:430047", 12.80),
+            _bar(td, "XSHE:300999", 14.00),
+            _bar(td, "XSHG:688999", 7.00),
+        ]
+        store.write_canonical("daily", pd.DataFrame(daily_rows))
+
+        adj_spec = [
+            (prev_td, "XSHG:600000", 2.0),
+            (prev_td, "XSHG:600001", 2.0),
+            (prev_td, "XBSE:430047", 2.0),
+            (prev_td, "XSHE:300999", 2.0),
+            (prev_td, "XSHG:688999", 2.0),
+            (td, "XSHG:600000", 2.0),
+            (td, "XSHG:600001", 2.6),
+            (td, "XBSE:430047", 2.0),
+            (td, "XSHE:300999", 2.0),
+            (td, "XSHG:688999", 2.0),
+        ]
+        adj_rows = [
+            {
+                "trade_date": d,
+                "instrument_id": inst,
+                "adj_factor": factor,
+                "source": "tushare",
+            }
+            for d, inst, factor in adj_spec
+        ]
+        store.write_canonical("adj_factor", pd.DataFrame(adj_rows))
+
+        # Fallback source:
+        #   - 600001 matches raw close=10.00 AND has 10x scaled adj (20.0 -> 26.0, ratio 1.30)
+        #   - 688999 disagrees on raw close (7.50 vs 7.00) AND adj ratio (20->22 vs 2->2)
+        fallback_src = _FakeVerifySource(
+            "akshare",
+            daily_by_symbol={
+                "XSHG:600001": pd.DataFrame([_bar(td, "XSHG:600001", 10.00)]).assign(
+                    source="akshare"
+                ),
+                "XSHG:688999": pd.DataFrame([_bar(td, "XSHG:688999", 7.50)]).assign(
+                    source="akshare"
+                ),
+            },
+            adj_by_date={
+                prev_td: pd.DataFrame(
+                    {
+                        "trade_date": [prev_td, prev_td],
+                        "instrument_id": ["XSHG:600001", "XSHG:688999"],
+                        "adj_factor": [20.0, 20.0],
+                        "source": ["akshare", "akshare"],
+                    }
+                ),
+                td: pd.DataFrame(
+                    {
+                        "trade_date": [td, td],
+                        "instrument_id": ["XSHG:600001", "XSHG:688999"],
+                        "adj_factor": [26.0, 22.0],
+                        "source": ["akshare", "akshare"],
+                    }
+                ),
+            },
+        )
+
+        clock = datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ)
+        report = run_layer3(
+            store,
+            td,
+            sources={"akshare": fallback_src},
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+
+        # Fallback MUST be queried ONLY for the 2 anomalous symbols!
+        assert set(fallback_src.symbol_daily_queries) == {"XSHG:600001", "XSHG:688999"}
+        assert len(fallback_src.symbol_daily_queries) == 2
+
+        assert report.status == "warning"
+        jump_check = next(c for c in report.checks if c.check_id == "layer3_return_jump")
+        assert jump_check.severity == "warning"
+        assert jump_check.affected_count == 2
+        assert jump_check.sample_uri is not None
+
+        review_csv_path = Path(jump_check.sample_uri)
+        review_json_path = review_csv_path.with_suffix(".json")
+        assert review_csv_path.is_file()
+        assert review_json_path.is_file()
+
+        review_df = pd.read_csv(review_csv_path).set_index("instrument_id")
+        assert set(review_df.index) == {"XSHG:600001", "XSHG:688999"}
+        # 600001: 10x base-scaled adj_factor ratio matches!
+        assert review_df.loc["XSHG:600001", "close_status"] == "consistent"
+        assert review_df.loc["XSHG:600001", "adj_ratio_status"] == "consistent"
+        assert review_df.loc["XSHG:600001", "review_conclusion"] == "verified_consistent"
+        # 688999: raw close & adj ratio mismatch!
+        assert review_df.loc["XSHG:688999", "close_status"] == "mismatch"
+        assert review_df.loc["XSHG:688999", "adj_ratio_status"] == "mismatch"
+        assert review_df.loc["XSHG:688999", "review_conclusion"] == "mismatch_detected"
+
+        json_payload = json.loads(review_json_path.read_text(encoding="utf-8"))
+        assert json_payload["trade_date"] == "2026-07-06"
+        assert json_payload["anomaly_count"] == 2
+        assert len(json_payload["items"]) == 2
+
+        logs = store.read_quality_log_records(trade_date=td, layer="layer3")
+        assert len(logs) == 1
+        assert logs[0].status == "warning"
+        assert logs[0].availability_basis == "observed"
+        assert logs[0].available_at == clock
+        assert logs[0].report_uri == str(review_csv_path)
+
+    def test_layer3_clean_day_makes_zero_fallback_queries_and_passes(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        store.write_canonical("daily", _make_clean_daily_rows(prev_td, count=3, base_price=10.0))
+        store.write_canonical("daily", _make_clean_daily_rows(td, count=3, base_price=10.5))
+
+        fallback_src = _FakeVerifySource("akshare")
+        report = run_layer3(
+            store,
+            td,
+            sources={"akshare": fallback_src},
+            now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "pass"
+        assert fallback_src.symbol_daily_queries == []
+        assert fallback_src.adj_date_queries == []
+
+        logs = store.read_quality_log_records(trade_date=td, layer="layer3")
+        assert len(logs) == 1
+        assert logs[0].status == "pass"
+        assert logs[0].report_uri is None
+
+    def test_layer3_handles_fallback_without_adj_factor_support_gracefully(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        df_prev = _make_clean_daily_rows(prev_td, count=2, base_price=10.0)
+        df_curr = _make_clean_daily_rows(td, count=2, base_price=10.0)
+        # Stock 0 jumps +35%
+        df_curr.loc[0, "close"] = 13.50
+        df_curr.loc[0, "high"] = 13.60
+        df_curr.loc[0, "turnover_cny"] = round(int(df_curr.loc[0, "volume_shares"]) * 13.50, 2)
+        store.write_canonical("daily", df_prev)
+        store.write_canonical("daily", df_curr)
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [prev_td, prev_td, td, td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600000", "XSHG:600001"],
+                    "adj_factor": [1.5, 1.5, 1.5, 1.5],
+                    "source": ["tushare"] * 4,
+                }
+            ),
+        )
+
+        # Fallback has daily_by_symbol; adj_by_date=None raises SOURCE_UNSUPPORTED on adj_factor
+        fallback_src = _FakeVerifySource(
+            "akshare",
+            daily_by_symbol={"XSHG:600000": df_curr.iloc[[0]].assign(source="akshare")},
+            adj_by_date=None,
+        )
+        report = run_layer3(
+            store,
+            td,
+            sources={"akshare": fallback_src},
+            now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        jump_check = next(c for c in report.checks if c.check_id == "layer3_return_jump")
+        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
+        assert review_df["instrument_id"].tolist() == ["XSHG:600000"]
+        assert review_df["close_status"].iloc[0] == "consistent"
+        assert review_df["adj_ratio_status"].iloc[0] == "unsupported_by_fallback"
+
+    def test_check_date_orchestrates_all_layers_and_persists_logs(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        sources_cfg = load_sources_config()
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        store.write_canonical("daily", _make_clean_daily_rows(prev_td, count=4))
+        curr_df = _make_clean_daily_rows(td, count=4)
+        store.write_canonical("daily", curr_df)
+
+        qmt_src = _FakeVerifySource("qmt_export", spot_df=curr_df.assign(source="qmt_export"))
+        checker = DataQualityChecker(
+            store,
+            sources={"qmt_export": qmt_src},
+            sources_config=sources_cfg,
+            now_fn=lambda: datetime(2026, 7, 6, 15, 45, 0, tzinfo=SHANGHAI_TZ),
+        )
+        reports = checker.check_date(td, run_layer2=True, run_layer3=True)
+        assert [r.layer for r in reports] == ["layer1", "layer2", "layer3"]
+        assert all(r.status == "pass" for r in reports)
+        all_logs = store.read_quality_log_records(trade_date=td)
+        assert {rec.layer for rec in all_logs} == {"layer1", "layer2", "layer3"}
+
+
+
