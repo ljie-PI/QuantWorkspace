@@ -932,6 +932,16 @@ class DataStore:
             else _new_batch_id()
         )
         target = self._raw_key_dir(provider, dataset, partition_key) / f"{resolved_batch}.parquet"
+        if target.exists():
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"raw archive batch already exists: {target}",
+                details={
+                    "provider": provider,
+                    "dataset": dataset,
+                    "batch_id": resolved_batch,
+                },
+            )
         table = pa.Table.from_pandas(df, preserve_index=False)
         return _atomic_write_parquet(table, target)
 
@@ -1227,8 +1237,11 @@ class DataStore:
         def _is_primary_row(row_src: str | None) -> bool:
             if explicit_is_fallback is True:
                 return False
-            if configured_primary is not None and spec.has_source:
-                return row_src == configured_primary
+            if configured_primary is not None:
+                if spec.has_source:
+                    return row_src == configured_primary
+                if effective_source is not None:
+                    return effective_source == configured_primary
             return True
 
         # Deduplicate incoming batch on business key, preferring primary over fallback rows.
@@ -1318,6 +1331,8 @@ class DataStore:
                     )
                 else:
                     row_is_fallback = True
+            elif configured_primary is not None and effective_source is not None:
+                row_is_fallback = effective_source != configured_primary
             else:
                 row_is_fallback = False
 
@@ -1398,6 +1413,26 @@ class DataStore:
                 effective_source = unique_sources[0]
 
         configured_primary = self._configured_primary(spec)
+        if (
+            configured_primary is not None
+            and is_fallback is False
+            and effective_source is not None
+            and effective_source != configured_primary
+        ):
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    f"explicit is_fallback=False conflicts with configured primary "
+                    f"{configured_primary!r} for dataset {spec.name!r} "
+                    f"(got source {effective_source!r})"
+                ),
+                details={
+                    "dataset": spec.name,
+                    "configured_primary": configured_primary,
+                    "incoming_source": effective_source,
+                },
+            )
+
         default_is_fallback = (
             is_fallback
             if is_fallback is not None

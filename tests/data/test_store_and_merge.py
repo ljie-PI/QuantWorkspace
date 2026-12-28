@@ -97,6 +97,14 @@ class TestRawArchiveLayer:
         assert p3 != p4
         assert len(store.list_raw("tushare", "daily", partition_key=td)) == 4
 
+        # Duplicate explicit batch_id must raise CFG_INVALID and leave original untouched.
+        with pytest.raises(QuantError) as exc_dup:
+            store.write_raw("tushare", "daily", df2, td, batch_id="batch_01")
+        assert exc_dup.value.code == CFG_INVALID
+        assert store.read_raw("tushare", "daily", td, batch_id="batch_01")["close"].iloc[
+            0
+        ] == pytest.approx(10.50)
+
     def test_raw_archive_rejects_path_traversal_and_datetime_key(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
         df = pd.DataFrame({"x": [1]})
@@ -792,6 +800,58 @@ class TestMergeIronLaws:
         assert res.revisions_logged == 2
         revs = store.read_revisions_log(dataset="stock_basic")
         assert set(revs["field"].tolist()) == {"list_status", "delist_date"}
+
+    def test_sourceless_table_fallback_never_overwrites_primary_and_warns(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        cfg = load_sources_config()
+        store = DataStore(tmp_path, sources_config=cfg)
+        d1, d2 = date(2026, 7, 6), date(2026, 7, 7)
+
+        primary_cal = pd.DataFrame(
+            {
+                "exchange": ["XSHG"],
+                "trade_date": [d1],
+                "is_open": [True],
+            }
+        )
+        store.write_canonical("trade_cal", primary_cal, source="tushare")
+
+        fallback_cal = pd.DataFrame(
+            {
+                "exchange": ["XSHG", "XSHG"],
+                "trade_date": [d1, d2],
+                "is_open": [False, True],  # d1 collides -> MUST NOT overwrite; d2 missing -> fill
+            }
+        )
+        with caplog.at_level(logging.WARNING, logger="qw.data.store"):
+            res = store.write_canonical("trade_cal", fallback_cal, source="akshare")
+
+        assert res.is_fallback is True
+        assert res.inserted_rows == 1
+        assert res.skipped_existing_rows == 1
+        assert res.updated_rows == 0
+        out = store.read_canonical("trade_cal").set_index("trade_date")
+        assert bool(out.loc[d1, "is_open"]) is True
+        assert bool(out.loc[d2, "is_open"]) is True
+        assert any(
+            "fallback" in rec.message.lower()
+            and "akshare" in rec.message
+            and "trade_cal" in rec.message
+            for rec in caplog.records
+        )
+
+        # Explicit is_fallback=False with non-primary source on sourceless table -> CFG_INVALID
+        with pytest.raises(QuantError) as exc_conflict:
+            store.write_canonical(
+                "trade_cal",
+                fallback_cal,
+                source="akshare",
+                is_fallback=False,
+            )
+        assert exc_conflict.value.code == CFG_INVALID
 
     def test_adj_factor_forbids_cross_source_mix_across_dates_and_years(
         self,
