@@ -1,0 +1,43 @@
+# QuantWorkspace Domain Context
+
+> 依据 `docs/agents/domain.md` 维护。变更若与 `docs/adr/` 冲突，必须显式提出而非静默覆盖。
+
+## 1. 系统边界与核心模块
+
+QuantWorkspace 是一个**个人 A 股日频实盘（现金账户、纯多头、无杠杆、周/月调仓为主）**的轻量 5 模块系统，作为上游 Qlib 研究环境的配套与实盘闭环：
+
+| 模块 | 目录 | 职责边界 |
+|---|---|---|
+| 核心契约 | `src/quant/core/` | 共享数据模型、配置加载、交易日历工具、结构化错误码与轻量运行日志 |
+| 数据底座 | `src/quant/data/` | 多源采集（Tushare 2,000 积分 + AKShare，可扩展）、原始归档、Parquet/DuckDB 存储、分层质检、历史 PIT 股票池、本地复权与 Qlib 单向导出 |
+| 研究桥接 | `src/quant/research/` | 标准 `signals.parquet` 契约加载、Purged/Embargo 切分校验、HAC 稳健统计与 5 元最低佣金资金敏感性诊断、原生 Qlib 工作流模板 |
+| 组合构建 | `src/quant/portfolio/` | 面向个人资金的可交易 Top-K（停牌锁仓、行业/单票上限、百股整手可买性）、可选轻量 CVXPY 优化、先卖后买持仓差额计算 |
+| 回测与账本 | `src/quant/backtest/` | 版本化 A 股规则库、含 5 元最低佣金的成本模型、未复权事件溯源账本、无前视保守日 bar 撮合器、原生 A 股日频回测引擎与双轨归因报告 |
+| 模拟与实盘 | `src/quant/live/` | SQLite(WAL) 防重状态与 Kill Switch、盘前风控、模拟盘及回测偏差日报、统一 `TargetFilePackage`（QMT 内置策略 / PTrade）、盘后快照对账与告警 |
+
+## 2. 领域词汇表（Glossary）
+
+- **`instrument_id`**：稳定证券标识，格式 `{EXCHANGE}:{CODE}`（如 `XSHG:600000`、`XSHE:000001`、`XBSE:430047`）。供应商代码仅在 `data/sources/` 边界转换。
+- **`session_id` / `trade_date`**：交易所本地交易日（A 股为 `Asia/Shanghai`，`YYYYMMDD` / `YYYY-MM-DD`）。所有窗口按交易日历计算，禁止用自然日推算。
+- **未复权原价（Raw Price）**：交易所真实成交价，**回测撮合、账本估值、整手计算、费用与分红入账一律使用未复权原价**。
+- **PIT 后复权全收益价（Total Return Price）**：本地由 `raw_price × adj_factor` 按决策时点可见因子算得，**仅用于特征/因子计算、标签计算与 Qlib 导出**；禁止存储供应商前复权（`qfq`）作为主表。
+- **`signals.parquet`**：研究层与下游组合/回测/实盘之间的唯一信号契约表，必含 `decision_date`、`instrument_id`、`score`、`model_version`、`signal_id`。
+- **`AccountSnapshot`**：账户在某一时点的真实资金、冻结资金、持仓股数、`sellable_shares`（T+1 可卖量）、`today_bought`、应收分红与净值（NAV）。
+- **`TargetFilePackage`**：主系统与券商托管薄策略（QMT 内置 / PTrade）共享的不可变目标仓位包，含 `package_id`、有效时间窗、`execution_policy` 与 `content_sha256`，采用临时文件 + `fsync` + `os.replace` + `.fin` 原子落盘。
+- **Kill Switch**：异常保护开关（账实不平、数据质检阻断、行情/心跳超时时触发），暂停下发新目标包，必须人工排查后显式解除。
+
+## 3. 不可妥协的工程不变量
+
+1. **禁止未来数据泄漏（PIT）**：任何 `T` 日决策只能读取 `<= T` 可见的数据；多日标签训练必须满足 `label_available_time <= fit_cutoff`；开盘撮合禁止使用当日全天 `high`/`low`/`volume` 事后倒推。
+2. **原始价与复权价职责严格隔离**：复权因子绝不跨数据源拼接；禁止同时把复权涨幅和同一笔现金分红重复计入账本净值。
+3. **账本会计恒等式**：任意交易日收盘恒满足 `NAV == cash + dividend_receivables + Σ(shares × raw_close)`，费用按 `0.01 CNY` `ROUND_HALF_UP` 精确入账。
+4. **回测与实盘核心逻辑同源**：回测与实盘共享同一套 `backtest/rules.py`、`backtest/cost.py`、`backtest/ledger.py` 与 `portfolio/position_diff.py`。
+5. **幂等与安全失败**：目标包按 `package_id` 防重、成交按 `exec_id` 去重；超时或状态未知置 `UNKNOWN`，查清前绝不自动重发；数据异常或优化不可行显式报错，禁止静默降级或复用过期目标。
+
+## 4. 关键架构决策（ADRs）
+
+- [`docs/adr/0001-lean-personal-live-architecture.md`](docs/adr/0001-lean-personal-live-architecture.md)：从 24 模块机构蓝图重构为 5 模块个人实盘架构
+- [`docs/adr/0002-qlib-upstream-file-decoupling.md`](docs/adr/0002-qlib-upstream-file-decoupling.md)：Qlib 作为独立上游研究环境，通过文件契约解耦
+- [`docs/adr/0003-multi-source-data-and-adjustment-policy.md`](docs/adr/0003-multi-source-data-and-adjustment-policy.md)：多源数据架构（Tushare 2,000 积分 + AKShare）、原价/复权分离与分层质检
+- [`docs/adr/0004-native-backtest-drop-backtrader.md`](docs/adr/0004-native-backtest-drop-backtrader.md)：放弃 Backtrader，采用原生 A 股日频回测引擎 + 三道校验
+- [`docs/adr/0005-single-broker-target-file-live-execution.md`](docs/adr/0005-single-broker-target-file-live-execution.md)：收敛为单券商半自动目标仓位文件跟随（QMT 内置 / PTrade），砍掉双通道自动容灾

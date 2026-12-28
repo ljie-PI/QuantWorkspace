@@ -1,0 +1,222 @@
+# Phase 1 实施方案：多源数据底座、PIT 股票池、本地复权与 Qlib 导出
+
+> 对应包：`src/quant/core/`、`src/quant/data/`
+> 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §3、[`docs/adr/0003-multi-source-data-and-adjustment-policy.md`](../adr/0003-multi-source-data-and-adjustment-policy.md)
+
+---
+
+## 0. 阶段目标、边界与出口门禁
+
+### 0.1 目标
+1. 建立干净的 Python 项目骨架（`pyproject.toml`、`core/`、`config/`、`tests/`）。
+2. 实现可插拔的 `DataSource` 协议及首批两个适配器：**Tushare Pro（2,000 积分专项优化）** 与 **AKShare**。
+3. 提供 30 秒权限探针（`quant data probe`），实测当前 token/网络可用接口并生成 `config/capabilities.yaml`。
+4. 建立 **Parquet 原始/规范分层归档 + DuckDB 统一查询视图**，确保**只存未复权原价 + `adj_factor` + `dividend` 明细**，绝不存供应商前复权价。
+5. 实现三层实用数据质检（DuckDB 全市场硬质检、盘后 1 次 AKShare 快照轻对账、异常标的按需精准复核）。
+6. 实现历史 **PIT 股票池**（含退市股、`namechange` 重建历史 ST 区间、双重停牌判定、次新与 ADV 过滤、行业映射）与**本地 PIT 后复权/持有期标签**。
+7. 实现 `quant data export-qlib`，一键导出干净数据供上游独立 Qlib 环境使用。
+
+### 0.2 明确不做（Non-goals）
+- 不在本阶段实现因子计算引擎、模型训练或 Qlib 运行时调用；
+- 不对全市场 5,000 只股历史接口做每日全量双源爬虫拉取（避免 AKShare 限流与误报）；
+- 本阶段不接入分钟线/逐笔行情（先以日频完整闭环为准）；基础财报接口预留 schema，二期再按需批量同步。
+
+### 0.3 出口门禁（全部满足才进入 Phase 2）
+1. `uv run pytest tests/data` 在无网络、无 token 下 100% 通过（使用录制 Fixture 与合成数据）；
+2. 质检拦截测试通过：单位错乱（手/股、千元/元）、OHLC 倒挂、当日股票覆盖骤降、主备收盘价超 1 分钱、复权因子跨源混拼均能稳定拦截报错；
+3. PIT 测试通过：已退市股票在退市前仍入选历史股票池；历史上曾 ST 后摘帽的股票只在 ST 区间内被剔除；篡改 `T` 日之后的复权因子或价格不改变 `T` 日的 PIT 后复权序列；
+4. 在线验收（人工执行）：用真实 2,000 积分 token 跑通 `quant data probe`、增量拉取最近 10 个交易日全市场数据、跑通 `quant data check` 与 `quant data export-qlib`，验证导出目录结构合法。
+
+---
+
+## 1. 文件清单与依赖
+
+```text
+pyproject.toml
+.gitignore                       # 追加 data_store/、runs/、.env*、qlib_data/
+config/
+  sources.yaml                   # 数据集主/备源路由与容差配置
+  capabilities.yaml              # probe 生成的实测权限清单（附默认模板）
+src/quant/
+  __init__.py
+  __main__.py                    # CLI 主入口
+  core/
+    models.py                    # InstrumentId、BarRecord、DividendEvent、QualityReport 等
+    config.py                    # YAML 配置加载与校验
+    calendar.py                  # A 股交易日历查询（前/后 N 个交易日、区间交易日）
+    errors.py                    # QuantError 与结构化错误码
+    run_log.py                   # 轻量 run_meta.json 记录器
+  data/
+    sources/
+      base.py                    # DataSource Protocol 与标准化返回契约
+      tushare.py                 # Tushare Pro（按 trade_date 批量拉取、限流退避、断点续传）
+      akshare.py                 # AKShare（盘后全市场快照、行业/指数补充、个股复核）
+      probe.py                   # 权限与接口可用性探针
+    store.py                     # Parquet 分区读写 + DuckDB 视图管理 + 幂等去重合并
+    sync.py                      # 历史全量回填（断点续传）与每日增量更新编排
+    quality.py                   # Layer 1 硬质检 + Layer 2 快照对账 + Layer 3 异常复核
+    universe.py                  # 历史 PIT 股票池构建（退市/ST/停牌/次新/ADV/行业）
+    adjust.py                    # 本地 PIT 后复权全收益序列 + 开盘到开盘持有期标签
+    qlib_export.py               # 单向导出 Qlib 数据目录
+    cli.py                       # quant data <probe|sync|update|check|export-qlib>
+tests/
+  fixtures/data/                 # 脱敏 Tushare/AKShare 样本（含重叠、退市、ST 改名、除权分红）
+  data/
+    test_sources_and_mapping.py
+    test_store_and_merge.py
+    test_quality.py
+    test_universe_pit.py
+    test_adjust_and_labels.py
+    test_qlib_export.py
+```
+
+---
+
+## 2. 核心契约与数据表设计
+
+### 2.1 `DataSource` 统一协议（`data/sources/base.py`）
+
+所有数据源适配器在边界完成字段重命名、代码规范化（`XSHG:600000`）与单位统一（**元 / 股 / 小数**），向上层只返回规范 DataFrame + 原始载荷元数据：
+
+```python
+class DataSource(Protocol):
+    name: str  # "tushare" | "akshare" | ...
+
+    def probe(self) -> dict[str, EndpointCapability]: ...
+    def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame: ...
+    def fetch_stock_basic(self) -> pd.DataFrame: ...                  # 必含 L/D/P 三类状态
+    def fetch_namechange(self) -> pd.DataFrame: ...                   # 重建历史 ST 区间
+    def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame: ...
+    def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame: ...
+    def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame: ...
+    def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame: ...
+    def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame: ...
+    def fetch_dividends(self, start: date, end: date) -> pd.DataFrame: ...
+    def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame: ...
+    def fetch_industry_map(self) -> pd.DataFrame: ...
+    def fetch_market_spot_snapshot(self) -> pd.DataFrame: ...         # AKShare 1 次请求全市场快照
+```
+
+不支持的接口抛出 `SourceCapabilityError(code="SOURCE_UNSUPPORTED")`，由路由层按 `config/sources.yaml` 自动处理，禁止静默返回空表。
+
+### 2.2 本地 Parquet 分区与规范表 Schema（`data_store/`）
+
+```text
+data_store/
+├── raw/{provider}/{dataset}/...        # 原始响应按日期/批次归档，绝不相互覆盖
+├── canonical/
+│   ├── trade_cal.parquet               # exchange, trade_date, is_open
+│   ├── stock_basic.parquet             # instrument_id, symbol, exchange, board, list_status, list_date, delist_date
+│   ├── namechange.parquet              # instrument_id, name, start_date, end_date, is_st
+│   ├── daily/year=YYYY/part.parquet    # trade_date, instrument_id, open, high, low, close, pre_close, volume_shares, turnover_cny, source
+│   ├── adj_factor/year=YYYY/part.parquet # trade_date, instrument_id, adj_factor, source  (单标的全历史禁混源!)
+│   ├── daily_basic/year=YYYY/part.parquet # trade_date, instrument_id, turnover_rate, circ_mv_cny, total_mv_cny, pe_ttm, pb, source
+│   ├── stk_limit/year=YYYY/part.parquet   # trade_date, instrument_id, up_limit, down_limit, source
+│   ├── suspend/year=YYYY/part.parquet     # trade_date, instrument_id, suspend_type, source
+│   ├── dividend.parquet                # instrument_id, ann_date, record_date, ex_date, pay_date, cash_div_per_share, bonus_ratio, source
+│   ├── index_daily.parquet             # trade_date, index_id, open, high, low, close, source
+│   └── industry_map.parquet            # instrument_id, industry_l1, effective_from, effective_to, pit_quality, source
+└── quant.duckdb                        # DuckDB 视图与同步断点表 sync_checkpoints
+```
+
+### 2.3 Tushare 2,000 积分与 AKShare 路由配置（`config/sources.yaml`）
+
+```yaml
+datasets:
+  trade_cal:     {primary: tushare, fallback: akshare}
+  stock_basic:   {primary: tushare, fallback: null}       # 退市股依赖 Tushare L/D/P
+  namechange:    {primary: tushare, fallback: null}       # 历史 ST 区间依赖 Tushare
+  daily:         {primary: tushare, fallback: akshare, daily_verify: akshare_spot}
+  adj_factor:    {primary: tushare, fallback: null, forbid_cross_source_mix: true}
+  daily_basic:   {primary: tushare, fallback: null}
+  stk_limit:     {primary: tushare, fallback: derive_from_rules}
+  suspend:       {primary: tushare, fallback: infer_missing_bar}
+  dividend:      {primary: tushare, fallback: akshare}
+  index_daily:   {primary: tushare, fallback: akshare}
+  industry_map:  {primary: tushare, fallback: akshare}    # 2000 积分若申万历史无权限则自动切 AKShare 并打标
+
+tushare:
+  max_calls_per_min: 180          # 保守限流，遇频控自动指数退避
+  retry_times: 3
+  batch_mode: by_trade_date       # 强制按交易日批量拉取
+
+quality:
+  spot_close_abs_tol_cny: 0.01
+  spot_turnover_rel_tol: 0.001
+  spot_turnover_abs_tol_cny: 1000.0
+  coverage_drop_threshold: 0.05
+  adj_ratio_rel_tol: 0.005
+```
+
+### 2.4 多源合并铁律（`data/store.py`）
+
+1. **写入幂等**：同 `(instrument_id, trade_date)` 同主源重复同步时，若值完全相等则去重；若主源自身出现修订差异，记录到 `revisions_log` 并保留最新有效值。
+2. **备源补缺不覆盖**：主源缺失某日或某只股票时，允许备源写入缺失行，但 `source` 明确写 `akshare` 并记录降级日志；**绝不覆盖主源已有行**。
+3. **复权因子禁混**：`adj_factor` 写入前检查同一 `instrument_id` 是否已存在不同 `source` 的历史记录，若冲突直接抛 `DATA_ADJ_SOURCE_MIXED` 拒绝写入。
+
+---
+
+## 3. 三层质检、PIT 股票池、复权与 Qlib 导出规范
+
+### 3.1 三层质检（`data/quality.py`）
+
+| 层级 | 执行时机 | 检查项 | 失败处理 |
+|---|---|---|---|
+| **Layer 1：单源全市场硬质检** | 每次 `sync`/`update` 后自动运行（DuckDB SQL，秒级） | ① `high >= max(open,close) >= min(open,close) >= low > 0`；② `volume_shares > 0` 时均价 `turnover_cny / volume_shares ∈ [low*0.99, high*1.01]`（抓单位换算错误）；③ 股票数相对前 5 交易日均值跌幅 `<= 5%`；④ 主键无重复；⑤ 除权日 `adj[t]/adj[t-1]` 与 `dividend` 理论乘数 `(prev_close * (1 + bonus_ratio)) / (prev_close - cash_div)` 偏差在容差内 | `blocker`：阻断当日数据标记为 `ready`，输出异常样本 CSV |
+| **Layer 2：盘后快照轻对账** | 每日 15:30 后 `quant data check --date <T>` | 调 AKShare **1 次全市场批量快照**比对 Tushare 当日未复权 `close`（容差 `<= 0.01 CNY`）与 `turnover_cny`（`<= 0.1%` 或 `<= 1,000 CNY`） | 差异行超阈值则告警并输出 `diff_report.csv`；盘前实盘风控据此决策 |
+| **Layer 3：异常标的按需复核** | 历史回填或触发异常跳变（单日后复权收益 `|r| > 25%` 且非无涨跌幅新股/北交所） | 仅针对异常标的调备源复核原价与相邻日复权比值 `adj[t]/adj[t-1]` | 生成人工复核报告 |
+
+### 3.2 历史 PIT 股票池（`data/universe.py`）
+
+对任意决策交易日 `T`，`build_universe(trade_date=T, policy=...)` 输出所有在市标的的明细表（`instrument_id, in_research, in_tradable, exclude_reasons`）：
+- **`in_research=True`**：`list_date <= T` 且（`delist_date is None` 或 `delist_date > T`）。确保历史退市股在退市前正常参与研究。
+- **`in_tradable=True`**（在 `in_research=True` 基础上排除以下任一项，并记录具体 `exclude_reasons`）：
+  1. **当时 ST / `*ST`**：由 `namechange` 中 `start_date <= T < end_date`（`end_date` 为空表示持续至今）且名称含 `ST`/`退` 判定；
+  2. **停牌**：`suspend` 当日记录停牌，或 `daily` 当日无成交记录（`volume_shares == 0` 或缺行）；
+  3. **次新股**：截至 `T` 日累计上市交易日数 `< min_listed_sessions`（默认可配，如 `250` 或 `60`）；
+  4. **流动性不足**：过去 `20` 个有成交交易日的平均成交额 `ADV_20 < min_adv_cny`（如 `20,000,000 CNY`，参数可配）；
+  5. **板块过滤**：如策略首期配置排除北交所（`exclude_boards: [bse]`，可配）。
+
+### 3.3 本地 PIT 后复权与标签（`data/adjust.py`）
+
+- **后复权价格**：`tr_price(t) = raw_price(t) * adj_factor(t)`（仅读取 `trade_date <= decision_date` 的记录，确保未来分红不影响历史序列）。
+- **开盘到开盘持有期标签**（`holding_sessions = h >= 1`）：
+  - `entry_date = calendar.shift(decision_date, +1)`；
+  - `exit_date = calendar.shift(decision_date, +1 + h)`；
+  - `gross_return = tr_open(exit_date) / tr_open(entry_date) - 1`；
+  - `label_available_time` = `exit_date` 行情通过 Layer 1 质检的时间戳；
+  - 若持有期内标的退市：取退市整理期最后交易日收盘价（标记 `status="delisted_early"`）；若退出日长期停牌（连续 `>= 20` 日无成交）：按最后可得价估值并标记 `status="stale_suspended"`；无可靠终值标记 `status="unavailable"`（**禁止填 0 或静默删除**）。
+
+### 3.4 Qlib 单向导出（`data/qlib_export.py`）
+
+`quant data export-qlib --output <dir> --start ... --end ...` 导出标准 Qlib 数据结构（兼容 `qlib.init(provider_uri=<dir>)`）：
+- `calendars/day.txt`：A 股真实交易日历；
+- `instruments/all.txt` 与 `instruments/cn_tradable.txt`：全历史（含退市）与按规则过滤后的股票起止区间（如 Qlib 要求格式 `SH600000\t2016-01-04\t2026-12-28`）；
+- `features/<symbol>/*.day.bin`（float32 小端，前 4 字节为日历起始索引）：导出 `open, high, low, close`（均乘 `adj_factor` 的后复权价）、`volume`（后复权等效量 `volume_shares / adj_factor` 保证量价乘积等于真实成交额）、`factor`（即 `adj_factor`，使 Qlib `price / factor` 精确还原未复权原价）、`vwap`（`turnover_cny / volume_shares * adj_factor`）、`turn`（换手率小数）、`circ_mv`（流通市值元）；
+- 同时写一份 `export_manifest.json`（记录导出时间、快照日期范围、标的数量、字段口径说明）。
+
+---
+
+## 4. 离线 Fixture 与核心测试用例（`tests/data/`）
+
+| 测试文件 | 必测场景与断言 |
+|---|---|
+| `test_sources_and_mapping.py` | Tushare 单位换算（手→股 `×100`、千元→元 `×1000`、万元→元 `×10000`、换手率 `%→小数`）；AKShare 字段与前缀映射；分页重叠去重；2,000 积分某接口报无权限时 `probe` 准确标为 `denied` 不崩溃 |
+| `test_store_and_merge.py` | 重复同步幂等；主源缺行由备源补齐且 `source='akshare'`；主源已有行不被备源覆盖；同一标的混写不同 `source` 的 `adj_factor` 必抛 `DATA_ADJ_SOURCE_MIXED` |
+| `test_quality.py` | 故意把 Tushare `vol` 少乘 100 → Layer 1 均价检查立即拦截；故意少写一半股票 → 覆盖骤降拦截；AKShare 快照与 Tushare 收盘价差 `0.02 CNY` → Layer 2 告警；复权比值 `adj[t]/adj[t-1]` 在不同基期（乘以常数 10）下仍判为一致 |
+| `test_universe_pit.py` | 某股 2024-06 退市，在 2024-01 仍 `in_research=True`；某股 2023-05~2024-04 曾改名 `*ST 某股`，仅该区间被标 ST 剔除、前后均正常入选；停牌日（无论 `suspend` 有记录还是 `daily` 缺行）均不可选 |
+| `test_adjust_and_labels.py` | 除权派现 0.50、旧仓隔夜与新仓日内收益手算核对；修改 `T` 日后的价格和分红不影响 `T` 日 PIT 后复权值；持有期内退市股得到确定终值而非被删或填 0 |
+| `test_qlib_export.py` | 对 5 只合成股票导出 Qlib 目录，用纯 NumPy 读回 `.day.bin` 验证起始日历索引、`close / factor == raw_close`（误差 `< 1e-5`）、以及 `instruments/all.txt` 包含已退市股票 |
+
+---
+
+## 5. 任务卡拆分（Phase 1）
+
+| 任务卡 | 内容 | 依赖 | 可并行 |
+|---|---|---|---|
+| **T1.1** | 初始化 `pyproject.toml`、`uv.lock`、`.gitignore`、`config/sources.yaml`、`src/quant/core/`（模型/配置/日历/冻结错误码见 `docs/plans/README.md` §4.4/运行日志）与 CLI 骨架（**须先串行合入，冻结契约后再并行分发 T1.2/T1.3**） | 无 | 否 |
+| **T1.2** | 实现 `DataSource` 协议、`sources/tushare.py`（按 `trade_date` 批量、限流退避、单位换算）、`sources/akshare.py`（快照+行业/指数+复核）与 `sources/probe.py` + 离线测试 | T1.1 | 与 T1.3 并行 |
+| **T1.3** | 实现 `data/store.py`（Parquet 分区存储、DuckDB 视图、断点表、禁混复权因子校验）与 `data/sync.py`（回填与每日增量）+ 测试 | T1.1 | 与 T1.2 并行 |
+| **T1.4** | 实现 `data/quality.py`（Layer 1 硬质检 + Layer 2 盘后快照轻对账 + Layer 3 异常复核）+ 测试 | T1.2, T1.3 | 与 T1.5 并行 |
+| **T1.5** | 实现 `data/universe.py`（退市/ST/停牌/次新/ADV/行业）与 `data/adjust.py`（本地 PIT 后复权与持有期标签）+ 测试 | T1.3 | 与 T1.4 并行 |
+| **T1.6** | 实现 `data/qlib_export.py` 与 `quant data` 完整 CLI；补充小样本端到端测试；用真实 2,000 积分 token 执行在线探针验收 | T1.4, T1.5 | 否 |
