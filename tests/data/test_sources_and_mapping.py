@@ -1388,13 +1388,10 @@ def test_probe_handles_tushare_denied_b_share_note_minimal_samples_and_redaction
     assert ak_caps.datasets["industry_map"].status == "verified"
     assert ak_caps.datasets["daily"].status == "verified"
 
-    assert "qmt_export" in reloaded.providers
-    assert reloaded.providers["qmt_export"].datasets["daily"].status == "untested"
-
     # Defense-in-depth in probe.py: custom source returning token=... in note is redacted
     class LeakyNoteSource:
-        name = "qmt_export"
-        sdk_version = "qmt-builtin-1.0"
+        name = "leaky"
+        sdk_version = "leaky-1.0"
 
         def probe(self) -> dict[str, EndpointCapability]:
             return {
@@ -1441,12 +1438,12 @@ def test_probe_handles_tushare_denied_b_share_note_minimal_samples_and_redaction
             return pd.DataFrame()
 
     mapping_manifest = probe_sources(
-        {"tushare": ts_src, "akshare": ak_src, "qmt_export": LeakyNoteSource()}
+        {"tushare": ts_src, "akshare": ak_src, "leaky": LeakyNoteSource()}
     )
-    assert set(mapping_manifest.providers.keys()) == {"tushare", "akshare", "qmt_export"}
-    qmt_note = mapping_manifest.providers["qmt_export"].datasets["daily"].note
-    assert "SHOULD_NOT_LEAK" not in qmt_note
-    assert "***REDACTED***" in qmt_note
+    assert set(mapping_manifest.providers.keys()) == {"tushare", "akshare", "leaky"}
+    leaky_note = mapping_manifest.providers["leaky"].datasets["daily"].note
+    assert "SHOULD_NOT_LEAK" not in leaky_note
+    assert "***REDACTED***" in leaky_note
     assert manifest.providers["tushare"].datasets["daily"].status == "verified"
 
 

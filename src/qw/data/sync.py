@@ -804,6 +804,8 @@ class DataSyncer:
                 start_exclusive = trade_date - timedelta(days=1)
 
         days = _natural_days_after(start_exclusive, trade_date)
+        if watermark is not None and watermark <= trade_date:
+            days.insert(0, watermark)
         day_row_total = 0
         for day in days:
             ann_key = f"ann:{day.isoformat()}"
@@ -818,7 +820,7 @@ class DataSyncer:
                 checkpoint_key=ann_key,
                 raw_key=_safe_raw_key(ann_key),
                 fetcher=_fetch_ann,
-                resume=True,
+                resume=day not in {watermark, trade_date},
                 fill_missing_from_fallback=fill_missing_from_fallback,
             )
             report.steps.append(step)

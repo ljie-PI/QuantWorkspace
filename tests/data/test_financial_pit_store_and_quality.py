@@ -62,18 +62,6 @@ class TestFinancialPitCanonicalStore:
     def test_yearly_partitioning_duckdb_view_and_default_report_type(
         self, tmp_path: Path
     ) -> None:
-        assert "financial_pit" in CANONICAL_SPECS
-        spec = CANONICAL_SPECS["financial_pit"]
-        assert spec.partitioned_by_year is True
-        assert spec.date_column == "report_period_end"
-        assert spec.key_columns == (
-            "instrument_id",
-            "field",
-            "report_period",
-            "ann_date",
-            "update_flag",
-        )
-
         store = DataStore(tmp_path)
 
         # Input without report_type column must default report_type to "1"

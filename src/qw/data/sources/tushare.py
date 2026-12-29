@@ -1164,6 +1164,8 @@ class TushareSource:
     ) -> list[tuple[str, dict[str, Any], str | None]]:
         records: list[tuple[str, dict[str, Any], str | None]] = []
         for statement in _FINANCIAL_STATEMENTS:
+            if statement == "fina_indicator" and "f_ann_date" in filters:
+                continue
             endpoint = f"{statement}_vip" if vip else statement
             if statement == "fina_indicator":
                 recs = self._fetch_financial_endpoint_records(
@@ -1433,8 +1435,11 @@ class TushareSource:
         date_field: Literal["period", "ann_date"],
         target: date,
     ) -> pd.DataFrame:
-        filters: dict[str, Any] = {date_field: fmt_date(target)}
-        records = self._collect_financial_records(vip=True, filters=filters)
+        query_fields = ("period",) if date_field == "period" else ("ann_date", "f_ann_date")
+        records: list[tuple[str, dict[str, Any], str | None]] = []
+        for query_field in query_fields:
+            filters: dict[str, Any] = {query_field: fmt_date(target)}
+            records.extend(self._collect_financial_records(vip=True, filters=filters))
         filtered: list[tuple[str, dict[str, Any], str | None]] = []
         for statement, rec, rt in records:
             if date_field == "period":

@@ -63,8 +63,7 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
-# QMT / PTrade 客户端薄脚本需兼容券商内置旧版 Python（>=3.6），禁止 pyupgrade 自动升级为 3.10+ 语法
-"src/qw/data/sources/qmt_exporter_script.py" = ["UP"]
+# 券商客户端薄脚本需兼容内置旧版 Python（>=3.6），禁止 pyupgrade 自动升级为 3.10+ 语法
 "src/qw/live/brokers/qmt_builtin/qmt_target_follower.py" = ["UP"]
 "src/qw/live/brokers/ptrade/ptrade_target_follower.py" = ["UP"]
 
@@ -81,7 +80,6 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = [
-    "qw.data.sources.qmt_exporter_script",
     "qw.live.brokers.qmt_builtin.qmt_target_follower",
     "qw.live.brokers.ptrade.ptrade_target_follower",
 ]

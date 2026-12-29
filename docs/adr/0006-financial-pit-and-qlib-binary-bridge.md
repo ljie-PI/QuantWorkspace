@@ -16,7 +16,7 @@
 1. **零 `pyqlib` 依赖直写 Qlib `financial/` 二进制格式**：
    - 在本仓库内使用纯标准库与 NumPy 原子写出 Qlib 原生 20 字节定长小端记录（`<IIdI`：`date`、`period`、`value`、`_next` 同报告期修订链表字节偏移）与 `<I` 索引文件，全部统一以季报 `_q` 四槽格式存储（含 Q4 年报，不重复写 `_a`），并与日频 `features/` 共享同一导出截止日 `as_of <= resolved_end`。
 2. **`financial_pit` 严格单源禁混（Tushare 唯一主源）与自适应批量模式**：
-   - `financial_pit` 路由固定 `primary: tushare`、`fallback: []`、`forbid_cross_source_mix: true`，拒绝 AKShare/QMT 混入无修订史的数据；
+   - `financial_pit` 路由固定 `primary: tushare`、`fallback: []`、`forbid_cross_source_mix: true`，拒绝 AKShare 等无修订史数据源混入；
    - Tushare 适配器内置 `financial_batch_mode`（默认 `auto`）：有 5,000 积分 `*_vip` 权限时自动走按报告期/公告日全市场批量拉取，2,000 积分时自动降级为按 `stock_basic`（含退市股）逐股断点续传，且非 VIP 模式下不阻塞每日默认增量更新；
    - 默认以标准季末报告期（`03-31 / 06-30 / 09-30 / 12-31`）为基线并在规范层保留 `report_type` 字段；2026-12-29 用真实 2,000 积分 Tushare 样本（`600518.SH`/`002450.SZ` 等）完成预检并锁定修订解析规则（取代早期草案的 `update_flag=0` 取 `f_ann_date`、`update_flag=1` 取 `ann_date` 规则）：三大表全部查询并保留 `report_type ∈ {"1","4","5"}`（`5` 为调整前原报表保留原始披露值，`4` 为调整合并报表含追溯调整中间版本），规范主键碰撞优先级固定 `report_type="4" > "1" > "5"`（跨批次合并同样禁止低优先级覆盖高优先级且不得污染修订日志）；
    - 保守披露日规则：`report_type ∈ {"1","4"}` 取 `max(ann_date, f_ann_date)`（单侧缺失取另一非空值，两侧缺失剔除告警），`report_type == "5"` 取 `ann_date`（缺失回退 `f_ann_date`）；实测 `f_ann_date` 与 `ann_date` 无固定大小关系（`600518.SH 20201231`/`002450.SZ 20181231` 存在 `f_ann_date > ann_date`，`600518.SH 20061231` 存在 `f_ann_date < ann_date` 的历史重述），因此草案规则会把事后重述值反向泄漏到原披露日之前；

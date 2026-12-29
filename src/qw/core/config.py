@@ -54,15 +54,6 @@ class TushareSourceConfig(BaseModel):
     financial_batch_mode: FinancialBatchMode = "auto"
 
 
-class QmtExportConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    export_dir_env: str = "QUANT_QMT_EXPORT_DIR"
-    volume_unit: Literal["lot", "share"] = "lot"
-    max_snapshot_age_sec: int = Field(default=120, gt=0)
-    require_fin_marker: bool = True
-
-
 class QualityThresholdsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -78,14 +69,12 @@ class SourcesConfig(BaseModel):
 
     datasets: dict[str, DatasetRouteConfig]
     tushare: TushareSourceConfig = Field(default_factory=TushareSourceConfig)
-    qmt_export: QmtExportConfig = Field(default_factory=QmtExportConfig)
     quality: QualityThresholdsConfig = Field(default_factory=QualityThresholdsConfig)
 
 
 class RuntimePathsConfig(BaseModel):
     data_dir: Path = Path("data_store")
     runs_dir: Path = Path("runs")
-    qmt_export_dir: Path | None = None
 
 
 def load_yaml_config[TModel: BaseModel](path: Path, model_cls: type[TModel]) -> TModel:
@@ -139,19 +128,15 @@ def load_capabilities_manifest(
 
 def load_runtime_paths(
     env: Mapping[str, str] | None = None,
-    *,
-    qmt_export_dir_env: str = "QUANT_QMT_EXPORT_DIR",
 ) -> RuntimePathsConfig:
     """Resolve runtime storage paths with environment variable overrides."""
     source = os.environ if env is None else env
     raw_data_dir = source.get("QUANT_DATA_DIR", "").strip()
     raw_runs_dir = source.get("QUANT_RUNS_DIR", "").strip()
-    raw_qmt_dir = source.get(qmt_export_dir_env, "").strip()
 
     return RuntimePathsConfig(
         data_dir=Path(raw_data_dir) if raw_data_dir else Path("data_store"),
         runs_dir=Path(raw_runs_dir) if raw_runs_dir else Path("runs"),
-        qmt_export_dir=Path(raw_qmt_dir) if raw_qmt_dir else None,
     )
 
 
@@ -159,7 +144,6 @@ __all__ = [
     "DatasetRouteConfig",
     "FinancialBatchMode",
     "MissingPolicy",
-    "QmtExportConfig",
     "QualityThresholdsConfig",
     "RuntimePathsConfig",
     "SourcesConfig",

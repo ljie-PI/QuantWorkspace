@@ -9,7 +9,7 @@
 
 | 阶段文档 | 覆盖包 | 核心交付目标 | 进入条件 | 出口门禁（Gate） |
 |---|---|---|---|---|
-| [Phase 1：多源数据底座与 Qlib 导出](p1-data-and-qlib-bridge.md) | `core/`、`data/` | 工程骨架、Tushare(2,000 积分) + QMT 内置导出 + AKShare 适配器、权限探针、Parquet/DuckDB、三层质检、历史 PIT 股票池、本地复权与 `export-qlib` | 无（首个阶段） | 离线 Fixture 单元测试与质检拦截全绿；真实 2,000 积分探针与 QMT 导出校验跑通；小样本导出 Qlib 目录验证可读 |
+| [Phase 1：多源数据底座与 Qlib 导出](p1-data-and-qlib-bridge.md) | `core/`、`data/` | 工程骨架、Tushare(2,000 积分) + AKShare 适配器、权限探针、Parquet/DuckDB、三层质检、历史 PIT 股票池、本地复权与 `export-qlib` | 无（首个阶段） | 离线 Fixture 单元测试与质检拦截全绿；真实 2,000 积分探针跑通；小样本导出 Qlib 目录验证可读 |
 | [Phase 2：研究防坑桥接与组合构建](p2-research-validation-and-portfolio.md) | `research/`、`portfolio/` | `signals.parquet` 契约、Purged+Embargo 切分校验、HAC 统计与 5 元最低佣金敏感性、原生 Qlib 模板、个人资金可交易 Top-K（+ 可选 CVXPY）、`position_diff` | Phase 1 通过 | 多日标签泄漏必拦截；HAC 与手算基准吻合；20 万资金整手可买性与停牌锁仓测试全过 |
 | [Phase 3：A 股规则、账本与原生回测](p3-native-backtest-and-ledger.md) | `backtest/` | 版本化 A 股规则库（含 2026-07-06 ST 5%→10%、科创板 200+1）、5 元最低佣金成本模型、未复权事件账本、无前视日 bar 撮合器、原生日频回测引擎、Qlib 双轨差异归因 | Phase 1–2 通过 | 5 场景黄金手工算例精确到 `0.01 CNY`；未来数据扰动零漂移；无摩擦模式与 Qlib 收益对齐 |
 | [Phase 4：模拟盘与单券商实盘执行](p4-paper-and-live-execution.md) | `live/` | SQLite(WAL) 防重与 Kill Switch、盘前风控、模拟盘与回测偏差日报、统一 `TargetFilePackage`（QMT 内置 / PTrade 薄脚本）、盘后快照对账与 Webhook 告警 | Phase 3 通过；明确目标实盘券商通道 | 脱敏录像演练（超时查单、重复/过期包拒单、重复成交去重、账实不平 Kill Switch）全绿；模拟盘连续运行偏差可控；小资金实盘账实一致 |
@@ -60,8 +60,7 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
-# QMT / PTrade 客户端薄脚本需兼容券商内置旧版 Python（>=3.6），禁止 pyupgrade 自动升级为 3.10+ 语法
-"src/qw/data/sources/qmt_exporter_script.py" = ["UP"]
+# 券商客户端薄脚本需兼容内置旧版 Python（>=3.6），禁止 pyupgrade 自动升级为 3.10+ 语法
 "src/qw/live/brokers/qmt_builtin/qmt_target_follower.py" = ["UP"]
 "src/qw/live/brokers/ptrade/ptrade_target_follower.py" = ["UP"]
 
@@ -78,7 +77,6 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = [
-    "qw.data.sources.qmt_exporter_script",
     "qw.live.brokers.qmt_builtin.qmt_target_follower",
     "qw.live.brokers.ptrade.ptrade_target_follower",
 ]
@@ -190,7 +188,6 @@ uv run qw live paper-run --date 2026-12-29
 | 变量名 | 用途 | 离线测试要求 |
 |---|---|---|
 | `TUSHARE_TOKEN` | Tushare Pro 2,000 积分接口凭据（仅 `data probe/sync/update` 使用） | 离线测试禁止读取或依赖 |
-| `QUANT_QMT_EXPORT_DIR` | QMT 内置行情导出脚本的本地共享目录（与 Phase 4 实盘共享或独立子目录） | 离线测试使用 `tmp_path` Fixture |
 | `QUANT_DATA_DIR` | 覆盖默认本地数据目录 `./data_store` | 离线测试使用 `tmp_path` |
 | `QUANT_RUNS_DIR` | 覆盖默认运行输出目录 `./runs` | 离线测试使用 `tmp_path` |
 | `QUANT_WEBHOOK_URL` | Phase 4 通知 Webhook 地址（微信/钉钉/飞书，缺省退回 Console） | 离线测试使用 mock / Console |

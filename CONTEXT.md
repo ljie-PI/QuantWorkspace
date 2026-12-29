@@ -9,7 +9,7 @@ QuantWorkspace 是一个**个人 A 股日频实盘（现金账户、纯多头、
 | 模块 | 目录 | 职责边界 |
 |---|---|---|
 | 核心契约 | `src/qw/core/` | 共享数据模型、配置加载、交易日历工具、结构化错误码与轻量运行日志 |
-| 数据底座 | `src/qw/data/` | 多源采集（Tushare 2,000 积分 + QMT 内置导出 + AKShare，可扩展）、原始归档、Parquet/DuckDB 存储、分层质检、历史 PIT 股票池、本地复权与 Qlib 单向导出 |
+| 数据底座 | `src/qw/data/` | 多源采集（Tushare 2,000 积分 + AKShare，可扩展）、原始归档、Parquet/DuckDB 存储、分层质检、历史 PIT 股票池、本地复权与 Qlib 单向导出 |
 | 研究桥接 | `src/qw/research/` | 标准 `signals.parquet` 契约加载、Purged/Embargo 切分校验、HAC 稳健统计与 5 元最低佣金资金敏感性诊断、原生 Qlib 工作流模板 |
 | 组合构建 | `src/qw/portfolio/` | 面向个人资金的可交易 Top-K（停牌锁仓、行业/单票上限、百股整手可买性）、可选轻量 CVXPY 优化、先卖后买持仓差额计算 |
 | 回测与账本 | `src/qw/backtest/` | 版本化 A 股规则库、含 5 元最低佣金的成本模型、未复权事件溯源账本、无前视保守日 bar 撮合器、原生 A 股日频回测引擎与双轨归因报告 |

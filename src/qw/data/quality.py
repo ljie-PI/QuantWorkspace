@@ -48,8 +48,8 @@ _FLOAT_REL_EPS = 1e-12
 _FLOAT_ABS_EPS = 1e-9
 _BALANCE_SHEET_IDENTITY_REL_TOL = 0.01
 _VALID_FINANCIAL_METRIC_KINDS: tuple[str, ...] = tuple(get_args(FinancialMetricKind))
-_DEFAULT_DAILY_VERIFY: tuple[str, ...] = ("qmt_export", "akshare")
-_DEFAULT_LAYER3_FALLBACK: tuple[str, ...] = ("qmt_export", "akshare")
+_DEFAULT_DAILY_VERIFY: tuple[str, ...] = ("akshare",)
+_DEFAULT_LAYER3_FALLBACK: tuple[str, ...] = ("akshare",)
 _LAYER1_VIEWS: tuple[str, ...] = ("daily", "adj_factor", "dividend", "trade_cal")
 _FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
     {
@@ -1866,8 +1866,7 @@ class DataQualityChecker:
                 persist_log=persist_log,
             )
 
-        # Symbol overlap check on comparable active non-BSE instruments (avoids false alarms
-        # when QMT's default ["沪深A股"] sector excludes XBSE: stocks).
+        # Symbol overlap check on comparable active non-BSE instruments.
         canonical_ids = {str(v) for v in canonical_df["instrument_id"].tolist() if v is not None}
         spot_ids = {str(v) for v in spot_df["instrument_id"].tolist() if v is not None}
         non_bse_rows = canonical_df.loc[
@@ -2159,8 +2158,7 @@ class DataQualityChecker:
         """Fetch fallback raw close for ``(prev_date, trade_date)`` across fallback sources.
 
         Continues through ``source_names`` until both dates are resolved so partial
-        providers (e.g. ``qmt_export`` with ``trade_date`` only) can be completed by a
-        subsequent source (e.g. ``akshare`` for ``prev_date``).
+        providers can be completed by a subsequent source.
         """
         resolved_prev: float | None = None
         resolved_curr: float | None = None

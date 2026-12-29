@@ -37,10 +37,8 @@ from qw.data.adjust import compute_holding_period_labels
 from qw.data.cli import EXIT_BLOCKED, EXIT_FAILED, EXIT_OK
 from qw.data.qlib_export import QLIB_FIELDS, export_qlib
 from qw.data.qlib_financial_export import PER_SHARE_RAW_WARNING
-from qw.data.sources import qmt_exporter_script as qmt_exporter
 from qw.data.sources._common import FINANCIAL_PIT_COLS, INDEX_DAILY_COLS
 from qw.data.sources.base import DataSource
-from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.store import DataStore
 from qw.data.universe import UniversePolicy, build_universe
 
@@ -50,7 +48,6 @@ def _isolate_host_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Prevent host environment variables from leaking into offline tests."""
     for var in (
         "TUSHARE_TOKEN",
-        "QUANT_QMT_EXPORT_DIR",
         "QUANT_DATA_DIR",
         "QUANT_RUNS_DIR",
     ):
@@ -861,7 +858,7 @@ def test_export_qlib_zero_volume_row_sets_vwap_nan_and_validates_date_range(
 
 
 # ---------------------------------------------------------------------------
-# Offline synthetic DataSource & QMT ContextInfo helpers for CLI & E2E tests
+# Offline synthetic DataSource helpers for CLI & E2E tests
 # ---------------------------------------------------------------------------
 
 
@@ -871,55 +868,6 @@ def _load_all_run_metas(runs_dir: Path) -> list[RunMeta]:
         for p in runs_dir.glob("*/run_meta.json")
     ]
     return sorted(metas, key=lambda m: (m.started_at, m.finished_at, m.run_id))
-
-
-class _FakeQmtContextInfo:
-    """Offline stand-in for QMT built-in ContextInfo."""
-
-    def __init__(
-        self,
-        *,
-        sector_stocks: dict[str, list[str]],
-        instrument_details: dict[str, dict[str, Any]],
-        market_data: dict[str, Any],
-        version: str = "QMT-3.6.e2e",
-    ) -> None:
-        self._sector_stocks = sector_stocks
-        self._instrument_details = instrument_details
-        self._market_data = market_data
-        self.version = version
-        self.registered_timers: list[tuple[str, str, str, str]] = []
-
-    def run_time(
-        self,
-        func_name: str,
-        time_interval: str,
-        start_time: str,
-        time_zone: str = "SH",
-    ) -> None:
-        self.registered_timers.append((func_name, time_interval, start_time, time_zone))
-
-    def get_stock_list_in_sector(self, sector_name: str) -> list[str]:
-        return list(self._sector_stocks.get(sector_name, []))
-
-    def get_instrumentdetail(self, code: str) -> dict[str, Any]:
-        return dict(self._instrument_details.get(code, {}))
-
-    def get_market_data_ex(
-        self,
-        fields: list[str],
-        stock_code: list[str],
-        period: str = "1d",
-        start_time: str = "",
-        end_time: str = "",
-        count: int = -1,
-        dividend_type: str = "none",
-    ) -> dict[str, Any]:
-        assert dividend_type == "none"
-        return {code: self._market_data[code] for code in stock_code if code in self._market_data}
-
-    def get_full_tick(self, stock_code: list[str]) -> dict[str, dict[str, Any]]:
-        return {}
 
 
 class _SyntheticPrimarySource:
@@ -1518,86 +1466,19 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
     }
 
 
-def _export_qmt_day_via_real_script(
-    qmt_dir: Path,
-    daily_df: pd.DataFrame,
-    trade_date: date,
-    *,
-    close_override: dict[str, float] | None = None,
-) -> None:
-    """Use REAL ``qmt_exporter_script`` to write ``qmt_meta.json``, preopen, and daily CSV+.fin."""
-    day_df = daily_df.loc[daily_df["trade_date"] == trade_date]
-    date_compact = trade_date.strftime("%Y%m%d")
-    overrides = close_override or {}
-
-    codes: list[str] = []
-    details: dict[str, dict[str, Any]] = {}
-    market_data: dict[str, dict[str, dict[str, Any]]] = {}
-
-    for rec in day_df.to_dict(orient="records"):
-        inst_id = str(rec["instrument_id"])
-        ex, code = inst_id.split(":")
-        if ex == "XBSE":
-            continue  # Matches default ["沪深A股"] sector
-        suffix = "SH" if ex == "XSHG" else "SZ"
-        qmt_code = f"{code}.{suffix}"
-        codes.append(qmt_code)
-        c_val = overrides.get(inst_id, float(rec["close"]))
-        h_val = max(float(rec["high"]), c_val)
-        l_val = min(float(rec["low"]), c_val)
-        vol_lots = int(rec["volume_shares"]) // 100
-        details[qmt_code] = {
-            "PreClose": float(rec["pre_close"]),
-            "UpStopPrice": round(float(rec["pre_close"]) * 1.1, 2),
-            "DownStopPrice": round(float(rec["pre_close"]) * 0.9, 2),
-            "InstrumentStatus": 0,
-        }
-        market_data[qmt_code] = {
-            date_compact: {
-                "open": float(rec["open"]),
-                "high": h_val,
-                "low": l_val,
-                "close": c_val,
-                "volume": vol_lots,
-                "amount": float(rec["turnover_cny"]),
-                "preClose": float(rec["pre_close"]),
-            }
-        }
-
-    cfg = {
-        "export_dir": str(qmt_dir),
-        "sectors": ["沪深A股"],
-        "volume_unit": "lot",
-        "enable_intraday_tick": False,
-        "terminal_version": "QMT-3.6.e2e",
-    }
-    ctx = _FakeQmtContextInfo(
-        sector_stocks={"沪深A股": codes},
-        instrument_details=details,
-        market_data=market_data,
-    )
-    qmt_exporter.init(ctx, config=cfg)
-    qmt_exporter.export_preopen(ctx, trade_date=date_compact, config=cfg)
-    qmt_exporter.export_daily(ctx, trade_date=date_compact, config=cfg)
-
-
 # ---------------------------------------------------------------------------
 # Slice 2: CLI subcommand unit & error/blocker tests
 # ---------------------------------------------------------------------------
 
 
-def test_cli_probe_wires_tushare_qmt_export_and_akshare_and_writes_run_meta(
+def test_cli_probe_wires_tushare_and_akshare_and_writes_run_meta(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cal_dates, tables = _build_e2e_dataset()
     target_date = cal_dates[-1]
-    qmt_dir = tmp_path / "qmt_export"
     runs_dir = tmp_path / "runs"
     cap_out = tmp_path / "capabilities.yaml"
-
-    _export_qmt_day_via_real_script(qmt_dir, tables["daily"], target_date)
-    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(qmt_dir))
     monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
 
     now_dt = datetime(2026, 7, 15, 15, 35, tzinfo=SHANGHAI_TZ)
@@ -1605,15 +1486,7 @@ def test_cli_probe_wires_tushare_qmt_export_and_akshare_and_writes_run_meta(
     ak = _SyntheticAkshareSource(tables["daily"].loc[tables["daily"]["trade_date"] == target_date])
 
     def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
-        return {
-            "tushare": primary,
-            "qmt_export": QmtExportDataSource(
-                config=cfg.qmt_export,
-                export_dir=paths.qmt_export_dir,
-                clock=lambda: now_dt,
-            ),
-            "akshare": ak,
-        }
+        return {"tushare": primary, "akshare": ak}
 
     rc = main(
         ["data", "probe", "--output", str(cap_out)],
@@ -1624,10 +1497,8 @@ def test_cli_probe_wires_tushare_qmt_export_and_akshare_and_writes_run_meta(
     assert cap_out.is_file()
 
     manifest = load_capabilities_manifest(cap_out)
-    assert set(manifest.providers) == {"tushare", "qmt_export", "akshare"}
+    assert set(manifest.providers) == {"tushare", "akshare"}
     assert manifest.providers["tushare"].datasets["daily"].status == "verified"
-    assert manifest.providers["qmt_export"].datasets["daily"].status == "verified"
-    assert manifest.providers["qmt_export"].datasets["market_spot"].status == "verified"
     assert manifest.providers["akshare"].datasets["market_spot"].status == "verified"
 
     metas = _load_all_run_metas(runs_dir)
@@ -1635,66 +1506,6 @@ def test_cli_probe_wires_tushare_qmt_export_and_akshare_and_writes_run_meta(
     assert metas[0].command == "qw data probe"
     assert metas[0].status == "success"
     assert str(cap_out) in metas[0].artifacts
-
-
-def test_cli_check_prioritizes_qmt_export_and_falls_back_to_akshare(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cal_dates, tables = _build_e2e_dataset()
-    target_date = cal_dates[-1]
-    data_dir = tmp_path / "data_store"
-    runs_dir = tmp_path / "runs"
-    qmt_dir = tmp_path / "qmt_export"
-
-    store = DataStore(data_dir)
-    store.write_canonical("trade_cal", tables["trade_cal"])
-    store.write_canonical("daily", tables["daily"], source="tushare")
-    store.write_canonical("adj_factor", tables["adj_factor"], source="tushare")
-
-    _export_qmt_day_via_real_script(qmt_dir, tables["daily"], target_date)
-    now_dt = datetime(2026, 7, 15, 15, 35, tzinfo=SHANGHAI_TZ)
-    day_spot = tables["daily"].loc[tables["daily"]["trade_date"] == target_date]
-    primary = _SyntheticPrimarySource(**tables)
-    ak = _SyntheticAkshareSource(day_spot)
-
-    def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
-        return {
-            "tushare": primary,
-            "qmt_export": QmtExportDataSource(
-                config=cfg.qmt_export,
-                export_dir=paths.qmt_export_dir,
-                clock=lambda: now_dt,
-            ),
-            "akshare": ak,
-        }
-
-    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
-    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
-
-    # Case A: QUANT_QMT_EXPORT_DIR available -> qmt_export used, AKShare NOT called
-    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(qmt_dir))
-    rc_qmt = main(
-        ["data", "check", "--date", target_date.isoformat(), "--layer", "2"],
-        source_factory=_factory,
-        now_fn=lambda: now_dt,
-    )
-    assert rc_qmt == 0
-    assert ak.spot_calls == 0
-
-    # Case B: QUANT_QMT_EXPORT_DIR unset -> automatically falls back to AKShare
-    monkeypatch.delenv("QUANT_QMT_EXPORT_DIR", raising=False)
-    rc_ak = main(
-        ["data", "check", "--date", target_date.isoformat(), "--layer", "2"],
-        source_factory=_factory,
-        now_fn=lambda: now_dt,
-    )
-    assert rc_ak == 0
-    assert ak.spot_calls == 1
-
-    metas = _load_all_run_metas(runs_dir)
-    assert len(metas) == 2
-    assert all(m.status == "success" for m in metas)
 
 
 def test_cli_check_blocks_on_layer1_blocker_and_layer2_spot_mismatch(
@@ -1706,7 +1517,6 @@ def test_cli_check_blocks_on_layer1_blocker_and_layer2_spot_mismatch(
     target_date = cal_dates[-1]
     data_dir = tmp_path / "data_store"
     runs_dir = tmp_path / "runs"
-    qmt_dir = tmp_path / "qmt_export"
     now_dt = datetime(2026, 7, 15, 15, 35, tzinfo=SHANGHAI_TZ)
 
     # 1. Corrupt Layer 1 (invert high < low on target_date)
@@ -1729,11 +1539,6 @@ def test_cli_check_blocks_on_layer1_blocker_and_layer2_spot_mismatch(
     def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
         return {
             "tushare": primary,
-            "qmt_export": QmtExportDataSource(
-                config=cfg.qmt_export,
-                export_dir=paths.qmt_export_dir,
-                clock=lambda: now_dt,
-            ),
             "akshare": ak,
         }
 
@@ -1750,15 +1555,9 @@ def test_cli_check_blocks_on_layer1_blocker_and_layer2_spot_mismatch(
     assert metas_l1[-1].status == "blocked"
     assert metas_l1[-1].error_code == DATA_QUALITY_BLOCKER
 
-    # 2. Restore valid daily, but inject 0.05 CNY close mismatch into QMT snapshot (> 0.01 tol)
+    # 2. Restore valid daily, then inject a 0.05 CNY AKShare snapshot mismatch.
     store.write_canonical("daily", tables["daily"], source="tushare")
-    _export_qmt_day_via_real_script(
-        qmt_dir,
-        tables["daily"],
-        target_date,
-        close_override={"XSHG:600000": 10.15},  # canonical close is 10.10 -> 0.05 diff!
-    )
-    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(qmt_dir))
+    ak._spot_df.loc[ak._spot_df["instrument_id"] == "XSHG:600000", "close"] = 10.15
 
     rc_l2 = main(
         ["data", "check", "--date", target_date.isoformat(), "--layer", "2"],
@@ -1797,7 +1596,6 @@ def test_cli_redacts_tushare_token_on_auth_error(
     def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
         return {
             "tushare": failing_primary,
-            "qmt_export": QmtExportDataSource(config=cfg.qmt_export, export_dir=None),
             "akshare": ak,
         }
 
@@ -1838,25 +1636,20 @@ def test_phase1_offline_e2e_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """End-to-end offline Phase 1 verification:
-    probe -> sync -> update -> check (QMT + AKShare fallback) -> PIT universe & labels
+    probe -> sync -> update -> check (AKShare snapshot) -> PIT universe & labels
     -> export-qlib -> pure NumPy .day.bin readback.
     """
     cal_dates, tables = _build_e2e_dataset()
     data_dir = tmp_path / "data_store"
     runs_dir = tmp_path / "runs"
-    qmt_dir = tmp_path / "qmt_export"
     cap_path = tmp_path / "capabilities.yaml"
     qlib_dir = tmp_path / "qlib_cn_pit"
 
     last_day = cal_dates[-1]  # 2026-07-15 (idx 7)
     now_dt = datetime(2026, 7, 15, 15, 40, tzinfo=SHANGHAI_TZ)
 
-    # 1. Produce real QMT atomic CSV+.fin export for last_day via qmt_exporter_script
-    _export_qmt_day_via_real_script(qmt_dir, tables["daily"], last_day)
-
     monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
     monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
-    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(qmt_dir))
 
     primary = _SyntheticPrimarySource(**tables)
     ak = _SyntheticAkshareSource(tables["daily"].loc[tables["daily"]["trade_date"] == last_day])
@@ -1864,11 +1657,6 @@ def test_phase1_offline_e2e_pipeline(
     def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
         return {
             "tushare": primary,
-            "qmt_export": QmtExportDataSource(
-                config=cfg.qmt_export,
-                export_dir=paths.qmt_export_dir,
-                clock=lambda: now_dt,
-            ),
             "akshare": ak,
         }
 
@@ -1882,7 +1670,7 @@ def test_phase1_offline_e2e_pipeline(
         == 0
     )
     cap_manifest = load_capabilities_manifest(cap_path)
-    assert cap_manifest.providers["qmt_export"].datasets["market_spot"].status == "verified"
+    assert cap_manifest.providers["akshare"].datasets["market_spot"].status == "verified"
 
     # 3. qw data sync (days 0..6, auto Layer 1 writes quality_log.parquet!)
     assert (
@@ -1911,7 +1699,7 @@ def test_phase1_offline_e2e_pipeline(
         == 0
     )
 
-    # 5. qw data check --layer all (prioritizes qmt_export for Layer 2)
+    # 5. qw data check --layer all uses AKShare for Layer 2
     assert (
         main(
             ["data", "check", "--date", last_day.isoformat(), "--layer", "all"],
@@ -1920,10 +1708,9 @@ def test_phase1_offline_e2e_pipeline(
         )
         == 0
     )
-    assert ak.spot_calls == 0
+    assert ak.spot_calls == 1
 
-    # 6. qw data check --layer 2 with unavailable QMT dir -> fallback to AKShare
-    monkeypatch.delenv("QUANT_QMT_EXPORT_DIR", raising=False)
+    # 6. A second Layer 2 check remains independently runnable.
     assert (
         main(
             ["data", "check", "--date", last_day.isoformat(), "--layer", "2"],
@@ -1932,7 +1719,7 @@ def test_phase1_offline_e2e_pipeline(
         )
         == 0
     )
-    assert ak.spot_calls == 1
+    assert ak.spot_calls == 2
 
     # 7. PIT universe & holding-period labels reading quality_log.parquet
     store = DataStore(data_dir)
@@ -2430,7 +2217,6 @@ def test_cli_sync_blocks_on_layer1_without_duplicate_artifacts(
     def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
         return {
             "tushare": primary,
-            "qmt_export": QmtExportDataSource(config=cfg.qmt_export, export_dir=None),
             "akshare": ak,
         }
 
@@ -2485,7 +2271,6 @@ def test_cli_update_blocks_on_layer1_and_skips_closed_day(
     def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
         return {
             "tushare": primary,
-            "qmt_export": QmtExportDataSource(config=cfg.qmt_export, export_dir=None),
             "akshare": ak,
         }
 

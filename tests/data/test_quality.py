@@ -30,8 +30,6 @@ from qw.data.quality import (
     run_layer2,
     run_layer3,
 )
-from qw.data.sources.base import DataSource
-from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.store import CANONICAL_SPECS, DataStore
 
 
@@ -857,115 +855,34 @@ class _FakeVerifySource:
 
 
 class TestLayer2SpotReconciliation:
-    """Seam 3: Layer 2 post-close snapshot light reconciliation (qmt_export -> akshare)."""
+    """Seam 3: Layer 2 post-close snapshot light reconciliation with AKShare."""
 
-    def test_qmt_export_primary_used_first_without_calling_akshare(
-        self, tmp_path: Path
-    ) -> None:
+    def test_akshare_snapshot_passes_and_persists_log(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
         sources_cfg = load_sources_config()
         td = date(2026, 7, 6)
         canonical_df = _make_clean_daily_rows(td, count=4)
         store.write_canonical("daily", canonical_df)
-
-        qmt_df = canonical_df.copy()
-        qmt_df["source"] = "qmt_export"
-        qmt_src = _FakeVerifySource("qmt_export", spot_df=qmt_df)
-        ak_src = _FakeVerifySource("akshare", spot_df=canonical_df.assign(source="akshare"))
-        assert isinstance(qmt_src, DataSource)
-        assert isinstance(ak_src, DataSource)
-
+        ak_src = _FakeVerifySource(
+            "akshare", spot_df=canonical_df.assign(source="akshare")
+        )
         clock = datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ)
+
         report = run_layer2(
             store,
             td,
-            sources={"qmt_export": qmt_src, "akshare": ak_src},
+            sources={"akshare": ak_src},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
 
         assert report.status == "pass"
-        assert report.blocker_count == 0
-        assert report.warning_count == 0
-        assert qmt_src.spot_calls == 1
-        assert ak_src.spot_calls == 0
-
+        assert ak_src.spot_calls == 1
         logs = store.read_quality_log_records(trade_date=td, layer="layer2")
         assert len(logs) == 1
         assert logs[0].status == "pass"
         assert logs[0].availability_basis == "observed"
         assert logs[0].available_at == clock
-
-    def test_falls_back_to_akshare_when_qmt_empty_unsupported_or_unregistered(
-        self, tmp_path: Path
-    ) -> None:
-        store = DataStore(tmp_path)
-        sources_cfg = load_sources_config()
-        td = date(2026, 7, 6)
-        canonical_df = _make_clean_daily_rows(td, count=3)
-        store.write_canonical("daily", canonical_df)
-        ak_df = canonical_df.assign(source="akshare")
-        clock = datetime(2026, 7, 6, 15, 40, 0, tzinfo=SHANGHAI_TZ)
-
-        # Mode A: qmt_export returns empty DataFrame (e.g. QMT terminal offline)
-        qmt_empty = _FakeVerifySource("qmt_export", spot_df=None)
-        ak_a = _FakeVerifySource("akshare", spot_df=ak_df)
-        r_a = run_layer2(
-            store,
-            td,
-            sources={"qmt_export": qmt_empty, "akshare": ak_a},
-            sources_config=sources_cfg,
-            now_fn=lambda: clock,
-        )
-        assert r_a.status == "pass"
-        assert qmt_empty.spot_calls == 1
-        assert ak_a.spot_calls == 1
-
-        # Mode B: qmt_export raises SOURCE_UNSUPPORTED
-        qmt_err = _FakeVerifySource(
-            "qmt_export",
-            spot_error=QuantError(code=SOURCE_UNSUPPORTED, message="offline"),
-        )
-        ak_b = _FakeVerifySource("akshare", spot_df=ak_df)
-        r_b = run_layer2(
-            store,
-            td,
-            sources={"qmt_export": qmt_err, "akshare": ak_b},
-            sources_config=sources_cfg,
-            now_fn=lambda: clock,
-        )
-        assert r_b.status == "pass"
-        assert qmt_err.spot_calls == 1
-        assert ak_b.spot_calls == 1
-
-        # Mode C: qmt_export not registered at all
-        ak_c = _FakeVerifySource("akshare", spot_df=ak_df)
-        r_c = run_layer2(
-            store,
-            td,
-            sources={"akshare": ak_c},
-            sources_config=sources_cfg,
-            now_fn=lambda: clock,
-        )
-        assert r_c.status == "pass"
-        assert ak_c.spot_calls == 1
-
-        # Mode D: qmt_export only has yesterday's snapshot (wrong trade_date)
-        stale_qmt_df = canonical_df.assign(
-            trade_date=date(2026, 7, 3), source="qmt_export"
-        )
-        qmt_stale = _FakeVerifySource("qmt_export", spot_df=stale_qmt_df)
-        ak_d = _FakeVerifySource("akshare", spot_df=ak_df)
-        r_d = run_layer2(
-            store,
-            td,
-            sources={"qmt_export": qmt_stale, "akshare": ak_d},
-            sources_config=sources_cfg,
-            now_fn=lambda: clock,
-        )
-        assert r_d.status == "pass"
-        assert qmt_stale.spot_calls == 1
-        assert ak_d.spot_calls == 1
 
     def test_close_mismatch_0_02_cny_writes_diff_report_and_raises_spot_mismatch(
         self, tmp_path: Path
@@ -1043,7 +960,7 @@ class TestLayer2SpotReconciliation:
         canonical_df.loc[2, "turnover_cny"] = 10_000_000.0
         store.write_canonical("daily", canonical_df)
 
-        spot_df = canonical_df.assign(source="qmt_export")
+        spot_df = canonical_df.assign(source="akshare")
         spot_df.loc[0, "turnover_cny"] = 5_800.0
         spot_df.loc[1, "turnover_cny"] = 100_050_000.0
         spot_df.loc[2, "turnover_cny"] = 10_050_000.0
@@ -1051,7 +968,7 @@ class TestLayer2SpotReconciliation:
         report = run_layer2(
             store,
             td,
-            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=spot_df)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=spot_df)},
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
         )
@@ -1076,11 +993,10 @@ class TestLayer2SpotReconciliation:
             store,
             td,
             sources={
-                "qmt_export": _FakeVerifySource("qmt_export", spot_df=None),
                 "akshare": _FakeVerifySource(
                     "akshare",
                     spot_error=QuantError(code=SOURCE_UNSUPPORTED, message="down"),
-                ),
+                )
             },
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
@@ -1094,32 +1010,27 @@ class TestLayer2SpotReconciliation:
         assert len(logs) == 1
         assert logs[0].status == "warning"
 
-    def test_qmt_data_quality_blocker_propagates_without_silent_fallback(
-        self, tmp_path: Path
-    ) -> None:
+    def test_data_quality_blocker_propagates(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
         sources_cfg = load_sources_config()
         td = date(2026, 7, 6)
         canonical_df = _make_clean_daily_rows(td, count=3)
         store.write_canonical("daily", canonical_df)
-
-        qmt_tampered = _FakeVerifySource(
-            "qmt_export",
-            spot_error=QuantError(code=DATA_QUALITY_BLOCKER, message="sha256 mismatch"),
+        ak_src = _FakeVerifySource(
+            "akshare",
+            spot_error=QuantError(code=DATA_QUALITY_BLOCKER, message="invalid snapshot"),
         )
-        ak_src = _FakeVerifySource("akshare", spot_df=canonical_df.assign(source="akshare"))
 
         with pytest.raises(QuantError) as exc_info:
             run_layer2(
                 store,
                 td,
-                sources={"qmt_export": qmt_tampered, "akshare": ak_src},
+                sources={"akshare": ak_src},
                 sources_config=sources_cfg,
                 now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
             )
         assert exc_info.value.code == DATA_QUALITY_BLOCKER
-        assert qmt_tampered.spot_calls == 1
-        assert ak_src.spot_calls == 0
+        assert ak_src.spot_calls == 1
 
     def test_layer2_missing_turnover_and_trade_date_columns_emit_warnings(
         self, tmp_path: Path
@@ -1135,7 +1046,7 @@ class TestLayer2SpotReconciliation:
         report = run_layer2(
             store,
             td,
-            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=partial_spot)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=partial_spot)},
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
         )
@@ -1144,7 +1055,7 @@ class TestLayer2SpotReconciliation:
         assert "layer2_spot_missing_turnover_col" in warn_ids
         assert "layer2_spot_missing_trade_date_col" in warn_ids
 
-    def test_layer2_low_overlap_warns_while_qmt_excluding_bse_passes(
+    def test_layer2_low_overlap_warns_with_akshare_snapshots(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
@@ -1157,23 +1068,23 @@ class TestLayer2SpotReconciliation:
         bse_df["instrument_id"] = ["XBSE:430047", "XBSE:830799"]
         store.write_canonical("daily", pd.concat([non_bse_df, bse_df], ignore_index=True))
 
-        # Case A: QMT snapshot includes all 10 non-BSE stocks and omits 2 BSE stocks -> PASS
-        qmt_no_bse = non_bse_df.assign(source="qmt_export")
+        # Case A: Snapshot includes all 10 non-BSE stocks and omits 2 BSE stocks -> PASS
+        ak_no_bse = non_bse_df.assign(source="akshare")
         r_ok = run_layer2(
             store,
             td,
-            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=qmt_no_bse)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=ak_no_bse)},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
         assert r_ok.status == "pass"
 
         # Case B: Snapshot only covers 4 of 10 non-BSE stocks (40% < 95%) -> warning
-        qmt_partial = non_bse_df.iloc[:4].assign(source="qmt_export")
+        ak_partial = non_bse_df.iloc[:4].assign(source="akshare")
         r_low = run_layer2(
             store,
             td,
-            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=qmt_partial)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=ak_partial)},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
@@ -1766,75 +1677,6 @@ class TestLayer3AnomalyReview:
         assert review_df["adj_ratio_status"].iloc[0] == "consistent"
         assert review_df["review_conclusion"].iloc[0] == "needs_manual_review"
 
-    def test_layer3_combines_qmt_curr_close_and_akshare_prev_close(
-        self, tmp_path: Path
-    ) -> None:
-        store = DataStore(tmp_path)
-        sources_cfg = load_sources_config()
-        prev_td = date(2026, 7, 3)
-        td = date(2026, 7, 6)
-        df_prev = _make_clean_daily_rows(prev_td, count=1, base_price=10.0)
-        df_curr = _make_clean_daily_rows(td, count=1, base_price=13.5)
-        store.write_canonical("daily", df_prev)
-        store.write_canonical("daily", df_curr)
-        store.write_canonical(
-            "adj_factor",
-            pd.DataFrame(
-                {
-                    "trade_date": [prev_td, td],
-                    "instrument_id": ["XSHG:600000", "XSHG:600000"],
-                    "adj_factor": [1.0, 1.0],
-                    "source": ["tushare", "tushare"],
-                }
-            ),
-        )
-
-        # qmt_export has ONLY today's (td) daily bar; akshare completes prev_td (and adj_factor)
-        qmt_partial = _FakeVerifySource(
-            "qmt_export",
-            daily_by_symbol={"XSHG:600000": df_curr.assign(source="qmt_export")},
-            adj_by_date=None,
-        )
-        ak_prev = _FakeVerifySource(
-            "akshare",
-            daily_by_symbol={"XSHG:600000": df_prev.assign(source="akshare")},
-            adj_by_date={
-                prev_td: pd.DataFrame(
-                    {
-                        "trade_date": [prev_td],
-                        "instrument_id": ["XSHG:600000"],
-                        "adj_factor": [10.0],
-                        "source": ["akshare"],
-                    }
-                ),
-                td: pd.DataFrame(
-                    {
-                        "trade_date": [td],
-                        "instrument_id": ["XSHG:600000"],
-                        "adj_factor": [10.0],
-                        "source": ["akshare"],
-                    }
-                ),
-            },
-        )
-
-        report = run_layer3(
-            store,
-            td,
-            sources={"qmt_export": qmt_partial, "akshare": ak_prev},
-            sources_config=sources_cfg,
-            now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
-        )
-        assert report.status == "warning"
-        jump_check = next(c for c in report.checks if c.check_id == "layer3_return_jump")
-        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
-        assert review_df["verify_close"].iloc[0] == pytest.approx(13.5)
-        assert review_df["verify_prev_close"].iloc[0] == pytest.approx(10.0)
-        assert review_df["close_status"].iloc[0] == "consistent"
-        assert review_df["adj_ratio_status"].iloc[0] == "consistent"
-        assert review_df["review_conclusion"].iloc[0] == "verified_consistent"
-        assert review_df["verify_source"].iloc[0] == "qmt_export,akshare"
-
     def test_check_date_orchestrates_all_layers_and_persists_logs(
         self, tmp_path: Path
     ) -> None:
@@ -1846,10 +1688,10 @@ class TestLayer3AnomalyReview:
         curr_df = _make_clean_daily_rows(td, count=4)
         store.write_canonical("daily", curr_df)
 
-        qmt_src = _FakeVerifySource("qmt_export", spot_df=curr_df.assign(source="qmt_export"))
+        ak_src = _FakeVerifySource("akshare", spot_df=curr_df.assign(source="akshare"))
         checker = DataQualityChecker(
             store,
-            sources={"qmt_export": qmt_src},
+            sources={"akshare": ak_src},
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 45, 0, tzinfo=SHANGHAI_TZ),
         )
@@ -1858,95 +1700,6 @@ class TestLayer3AnomalyReview:
         assert all(r.status == "pass" for r in reports)
         all_logs = store.read_quality_log_records(trade_date=td)
         assert {rec.layer for rec in all_logs} == {"layer1", "layer2", "layer3"}
-
-    def test_layer2_and_layer3_fall_back_to_akshare_when_qmt_raises_data_not_ready(
-        self, tmp_path: Path
-    ) -> None:
-        store = DataStore(tmp_path / "store")
-        sources_cfg = load_sources_config()
-        qmt_empty_dir = tmp_path / "qmt_empty"
-        qmt_empty_dir.mkdir()
-
-        prev_td = date(2026, 7, 3)
-        td = date(2026, 7, 6)
-        clock = datetime(2026, 7, 6, 15, 45, 0, tzinfo=SHANGHAI_TZ)
-
-        df_prev = _make_clean_daily_rows(prev_td, count=2, base_price=10.0)
-        df_curr = _make_clean_daily_rows(td, count=2, base_price=10.0)
-        # Inject +35% jump on XSHG:600000 so Layer 3 triggers fallback verification
-        df_curr.loc[0, "close"] = 13.50
-        df_curr.loc[0, "high"] = 13.60
-        df_curr.loc[0, "turnover_cny"] = round(int(df_curr.loc[0, "volume_shares"]) * 13.50, 2)
-        store.write_canonical("daily", df_prev)
-        store.write_canonical("daily", df_curr)
-        store.write_canonical(
-            "adj_factor",
-            pd.DataFrame(
-                {
-                    "trade_date": [prev_td, prev_td, td, td],
-                    "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600000", "XSHG:600001"],
-                    "adj_factor": [1.0, 1.0, 1.0, 1.0],
-                    "source": ["tushare"] * 4,
-                }
-            ),
-        )
-
-        # Real QmtExportDataSource with no export files -> raises SOURCE_DATA_NOT_READY
-        qmt_real = QmtExportDataSource(export_dir=qmt_empty_dir, clock=lambda: clock)
-        ak_src = _FakeVerifySource(
-            "akshare",
-            spot_df=df_curr.assign(source="akshare"),
-            daily_by_symbol={
-                "XSHG:600000": pd.concat(
-                    [df_prev.iloc[[0]], df_curr.iloc[[0]]], ignore_index=True
-                ).assign(source="akshare")
-            },
-            adj_by_date={
-                prev_td: pd.DataFrame(
-                    {
-                        "trade_date": [prev_td],
-                        "instrument_id": ["XSHG:600000"],
-                        "adj_factor": [2.0],
-                        "source": ["akshare"],
-                    }
-                ),
-                td: pd.DataFrame(
-                    {
-                        "trade_date": [td],
-                        "instrument_id": ["XSHG:600000"],
-                        "adj_factor": [2.0],
-                        "source": ["akshare"],
-                    }
-                ),
-            },
-        )
-
-        # Layer 2 must fall back from QMT SOURCE_DATA_NOT_READY to AKShare and pass
-        l2_report = run_layer2(
-            store,
-            td,
-            sources={"qmt_export": qmt_real, "akshare": ak_src},
-            sources_config=sources_cfg,
-            now_fn=lambda: clock,
-        )
-        assert l2_report.status == "pass"
-        assert ak_src.spot_calls == 1
-
-        # Layer 3 must fall back from QMT SOURCE_DATA_NOT_READY to AKShare and verify consistent
-        l3_report = run_layer3(
-            store,
-            td,
-            sources={"qmt_export": qmt_real, "akshare": ak_src},
-            sources_config=sources_cfg,
-            now_fn=lambda: clock,
-        )
-        assert l3_report.status == "warning"
-        jump_check = next(c for c in l3_report.checks if c.check_id == "layer3_return_jump")
-        review_df = pd.read_csv(Path(jump_check.sample_uri or ""))
-        assert review_df["close_status"].iloc[0] == "consistent"
-        assert review_df["adj_ratio_status"].iloc[0] == "consistent"
-        assert review_df["review_conclusion"].iloc[0] == "verified_consistent"
-        assert review_df["verify_source"].iloc[0] == "akshare"
 
 
 

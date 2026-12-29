@@ -2,6 +2,7 @@
 
 > 对应包：`src/qw/core/`、`src/qw/data/`
 > 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §3、[`docs/adr/0003-multi-source-data-and-adjustment-policy.md`](../adr/0003-multi-source-data-and-adjustment-policy.md)
+> 当前实现说明（2026-12-29）：QMT 数据采集路径已移除；本文相关 QMT 内容仅保留为原始任务历史，当前数据源以 `CONTEXT.md` 与 ADR-0003 为准。
 
 ---
 

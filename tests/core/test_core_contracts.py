@@ -341,26 +341,24 @@ def test_load_repo_sources_yaml_and_fallback_vs_missing_policy() -> None:
     cfg = load_sources_config(Path("config/sources.yaml"))
     assert isinstance(cfg, SourcesConfig)
     assert cfg.datasets["daily"].primary == "tushare"
-    assert cfg.datasets["daily"].fallback == ["qmt_export", "akshare"]
-    assert cfg.datasets["daily"].daily_verify == ["qmt_export", "akshare"]
+    assert cfg.datasets["daily"].fallback == ["akshare"]
+    assert cfg.datasets["daily"].daily_verify == ["akshare"]
     assert cfg.datasets["adj_factor"].forbid_cross_source_mix is True
     assert cfg.datasets["adj_factor"].fallback == []
-    assert cfg.datasets["stk_limit"].fallback == ["qmt_export"]
+    assert cfg.datasets["stk_limit"].fallback == []
     assert cfg.datasets["stk_limit"].missing_policy == "derive_in_backtest"
-    assert cfg.datasets["suspend"].fallback == ["qmt_export"]
+    assert cfg.datasets["suspend"].fallback == []
     assert cfg.datasets["suspend"].missing_policy == "infer_missing_bar"
     assert cfg.tushare.max_calls_per_min == 180
-    assert cfg.qmt_export.volume_unit == "lot"
     assert cfg.quality.spot_close_abs_tol_cny == 0.01
 
 
 def test_load_repo_capabilities_yaml_template() -> None:
     manifest = load_capabilities_manifest(Path("config/capabilities.yaml"))
     assert manifest.updated_at is None
-    assert set(manifest.providers.keys()) == {"tushare", "qmt_export", "akshare"}
+    assert set(manifest.providers.keys()) == {"tushare", "akshare"}
     assert manifest.providers["tushare"].provider == "tushare"
     assert manifest.providers["tushare"].datasets["daily"].status == "untested"
-    assert manifest.providers["qmt_export"].datasets["market_spot"].status == "untested"
     assert manifest.providers["akshare"].datasets["industry_map"].status == "untested"
 
 
@@ -412,27 +410,17 @@ def test_runtime_paths_support_env_overrides(
 ) -> None:
     monkeypatch.delenv("QUANT_DATA_DIR", raising=False)
     monkeypatch.delenv("QUANT_RUNS_DIR", raising=False)
-    monkeypatch.delenv("QUANT_QMT_EXPORT_DIR", raising=False)
     defaults = load_runtime_paths()
     assert defaults.data_dir == Path("data_store")
     assert defaults.runs_dir == Path("runs")
-    assert defaults.qmt_export_dir is None
 
     data_override = tmp_path / "custom_data"
     runs_override = tmp_path / "custom_runs"
-    qmt_override = tmp_path / "custom_qmt"
     monkeypatch.setenv("QUANT_DATA_DIR", str(data_override))
     monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_override))
-    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(qmt_override))
     overridden = load_runtime_paths()
     assert overridden.data_dir == data_override
     assert overridden.runs_dir == runs_override
-    assert overridden.qmt_export_dir == qmt_override
-
-    alt_qmt = tmp_path / "alt_qmt"
-    monkeypatch.setenv("CUSTOM_QMT_EXPORT_DIR", str(alt_qmt))
-    custom_env_paths = load_runtime_paths(qmt_export_dir_env="CUSTOM_QMT_EXPORT_DIR")
-    assert custom_env_paths.qmt_export_dir == alt_qmt
 
 
 def test_trading_calendar_from_parquet_and_operations() -> None:

@@ -29,7 +29,6 @@ from qw.core.models import RunMeta
 from qw.data.cli import EXIT_OK
 from qw.data.sources._common import FINANCIAL_PIT_COLS
 from qw.data.sources.akshare import AKShareSource
-from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.sources.tushare import TushareSource
 from qw.data.store import DataStore
 from qw.data.sync import sync, update
@@ -73,7 +72,12 @@ class FakeFinancialTushareClient:
             raise exc
         if endpoint in self.denied_endpoints:
             raise RuntimeError(f"抱歉，您没有接口({endpoint})访问权限，需要更高积分")
-        filter_val = kwargs.get("ts_code") or kwargs.get("period") or kwargs.get("ann_date")
+        filter_val = (
+            kwargs.get("ts_code")
+            or kwargs.get("period")
+            or kwargs.get("ann_date")
+            or kwargs.get("f_ann_date")
+        )
         key = (endpoint, str(filter_val) if filter_val is not None else None)
         if key in self.raise_once:
             raise RuntimeError(self.raise_once.pop(key))
@@ -95,12 +99,10 @@ class FakeFinancialTushareClient:
             rows = [r for r in rows if str(r.get("end_date")) == str(period)]
         ann_date = kwargs.get("ann_date")
         if ann_date:
-            rows = [
-                r
-                for r in rows
-                if str(r.get("ann_date")) == str(ann_date)
-                or str(r.get("f_ann_date")) == str(ann_date)
-            ]
+            rows = [r for r in rows if str(r.get("ann_date")) == str(ann_date)]
+        f_ann_date = kwargs.get("f_ann_date")
+        if f_ann_date:
+            rows = [r for r in rows if str(r.get("f_ann_date")) == str(f_ann_date)]
         if "limit" in kwargs:
             limit = int(kwargs.get("limit"))
             offset = int(kwargs.get("offset", 0))
@@ -511,6 +513,32 @@ def test_report_type_priority_update_flag_and_conservative_disclosure_dates() ->
     assert not df.duplicated(subset=pk_cols).any()
 
 
+def test_vip_ann_date_fetch_includes_f_ann_only_restatements() -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    df = source.fetch_financial_pit_by_ann_date(date(2021, 2, 28))
+
+    restated = _row(
+        df,
+        instrument_id="XSHE:002450",
+        report_period_end=date(2018, 12, 31),
+        field="revenue",
+        update_flag=1,
+        report_type="1",
+    )
+    assert restated["value"] == pytest.approx(2_725_300_000.0)
+    income_filters = [
+        kw
+        for name, kw in client.calls
+        if name == "income_vip" and kw.get("report_type") == "1"
+    ]
+    assert any(kw.get("ann_date") == "20210228" for kw in income_filters)
+    assert any(kw.get("f_ann_date") == "20210228" for kw in income_filters)
+    pk_cols = ["instrument_id", "field", "report_period", "ann_date", "update_flag"]
+    assert not df.duplicated(subset=pk_cols).any()
+
+
 def test_dirty_rows_are_dropped_and_warned_never_fabricated(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -863,10 +891,10 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
     cfg = load_sources_config()
     store = DataStore(tmp_path / "store", sources_config=cfg)
     store.write_canonical("trade_cal", _trade_cal_df(_vip_client_weekend_cal_rows()))
-    client = FakeFinancialTushareClient()
+    fixture_data = _load_financial_fixture()
+    client = FakeFinancialTushareClient(data=fixture_data)
     source = TushareSource(client=client, financial_batch_mode="vip")
 
-    # Friday update fetches Friday announcements and sets watermark
     report_fri = update(
         store,
         {"tushare": source},
@@ -884,7 +912,13 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
     assert "XSHG:600333" in set(canonical_fri["instrument_id"])
     assert "XSHG:600111" not in set(canonical_fri["instrument_id"])
 
-    # Monday update catches Saturday + Sunday announcements via natural-day watermark
+    late_friday_row = next(
+        row for row in fixture_data["income"] if row["ts_code"] == "600333.SH"
+    ).copy()
+    late_friday_row["ts_code"] = "600444.SH"
+    fixture_data["income"].append(late_friday_row)
+
+    # Monday refreshes the watermark day as well as newly reached natural days.
     calls_before_monday = len(client.calls)
     report_mon = update(
         store,
@@ -898,15 +932,17 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
         for name, kw in client.calls[calls_before_monday:]
         if name == "income_vip" and "ann_date" in kw
     }
-    assert monday_ann_dates == {"20240427", "20240428", "20240429"}
+    assert monday_ann_dates == {"20240426", "20240427", "20240428", "20240429"}
     assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-27")
     assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-28")
     assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-29")
     watermark_mon = store.get_checkpoint("financial_pit", "vip_ann_watermark")
     assert watermark_mon is not None and watermark_mon.note == "2024-04-29"
     canonical_mon = store.read_canonical("financial_pit")
-    assert {"XSHG:600111", "XSHG:600222"} <= set(canonical_mon["instrument_id"])
-    assert report_mon.completed_count == 3
+    assert {"XSHG:600111", "XSHG:600222", "XSHG:600444"} <= set(
+        canonical_mon["instrument_id"]
+    )
+    assert report_mon.completed_count == 4
 
     # Closed-day explicit datasets=["financial_pit"] still executes
     store_closed = DataStore(tmp_path / "closed", sources_config=cfg)
@@ -1022,24 +1058,22 @@ def test_update_default_vip_includes_financial_and_by_symbol_skips(
     )
 
 
-def test_akshare_qmt_and_sync_route_financial_pit_raise_source_unsupported(
+def test_akshare_and_sync_route_financial_pit_raise_source_unsupported(
     tmp_path: Path,
 ) -> None:
     ak = AKShareSource()
-    qmt = QmtExportDataSource(export_dir=None)
-    for adapter in (ak, qmt):
-        with pytest.raises(QuantError) as exc_resolve:
-            adapter.resolve_financial_batch_mode()
-        assert exc_resolve.value.code == SOURCE_UNSUPPORTED
-        with pytest.raises(QuantError) as exc_period:
-            adapter.fetch_financial_pit_by_period(date(2024, 3, 31))
-        assert exc_period.value.code == SOURCE_UNSUPPORTED
-        with pytest.raises(QuantError) as exc_ann:
-            adapter.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
-        assert exc_ann.value.code == SOURCE_UNSUPPORTED
-        with pytest.raises(QuantError) as exc_symbol:
-            adapter.fetch_financial_pit_by_symbol("XSHG:600000")
-        assert exc_symbol.value.code == SOURCE_UNSUPPORTED
+    with pytest.raises(QuantError) as exc_resolve:
+        ak.resolve_financial_batch_mode()
+    assert exc_resolve.value.code == SOURCE_UNSUPPORTED
+    with pytest.raises(QuantError) as exc_period:
+        ak.fetch_financial_pit_by_period(date(2024, 3, 31))
+    assert exc_period.value.code == SOURCE_UNSUPPORTED
+    with pytest.raises(QuantError) as exc_ann:
+        ak.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
+    assert exc_ann.value.code == SOURCE_UNSUPPORTED
+    with pytest.raises(QuantError) as exc_symbol:
+        ak.fetch_financial_pit_by_symbol("XSHG:600000")
+    assert exc_symbol.value.code == SOURCE_UNSUPPORTED
 
     custom_cfg = SourcesConfig(
         datasets={
