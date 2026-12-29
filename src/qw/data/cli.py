@@ -308,12 +308,14 @@ def _handle_sync(
     runs_dir = _resolve_runs_dir(args, load_runtime_paths())
     datasets = _parse_str_list(args.datasets)
     index_ids = _parse_str_list(args.index_ids) or []
+    instruments = _parse_str_list(args.instruments)
     params: dict[str, Any] = {
         "start": args.start,
         "end": args.end,
         "resume": not bool(args.no_resume),
         "datasets": datasets,
         "index_ids": index_ids,
+        "instruments": instruments,
         "fill_fallback": bool(args.fill_fallback),
         "skip_quality": bool(args.skip_quality),
         "sources_config": str(Path(args.sources_config)),
@@ -333,6 +335,7 @@ def _handle_sync(
             end_d,
             datasets=datasets,
             index_ids=index_ids,
+            instruments=instruments,
             resume=not bool(args.no_resume),
             fill_missing_from_fallback=bool(args.fill_fallback),
         )
@@ -396,11 +399,13 @@ def _handle_update(
     runs_dir = _resolve_runs_dir(args, load_runtime_paths())
     datasets = _parse_str_list(args.datasets)
     index_ids = _parse_str_list(args.index_ids) or []
+    instruments = _parse_str_list(args.instruments)
     params: dict[str, Any] = {
         "date": args.date,
         "refresh_metadata": bool(args.refresh_metadata),
         "datasets": datasets,
         "index_ids": index_ids,
+        "instruments": instruments,
         "fill_fallback": bool(args.fill_fallback),
         "skip_quality": bool(args.skip_quality),
         "sources_config": str(Path(args.sources_config)),
@@ -418,6 +423,7 @@ def _handle_update(
             trade_d,
             datasets=datasets,
             index_ids=index_ids,
+            instruments=instruments,
             fill_missing_from_fallback=bool(args.fill_fallback),
             refresh_metadata=bool(args.refresh_metadata),
         )
@@ -732,6 +738,14 @@ def register_data_subcommands(
         help="Index IDs to sync when syncing index_daily",
     )
     sync_parser.add_argument(
+        "--instruments",
+        nargs="+",
+        help=(
+            "Instrument IDs to sync (used by financial_pit by_symbol mode; "
+            "space- or comma-separated)"
+        ),
+    )
+    sync_parser.add_argument(
         "--fill-fallback",
         action="store_true",
         help="Fill missing primary rows from configured fallback sources",
@@ -766,6 +780,14 @@ def register_data_subcommands(
         "--index-ids",
         nargs="+",
         help="Index IDs to update when updating index_daily",
+    )
+    update_parser.add_argument(
+        "--instruments",
+        nargs="+",
+        help=(
+            "Instrument IDs to update (used by financial_pit by_symbol mode; "
+            "space- or comma-separated)"
+        ),
     )
     update_parser.add_argument(
         "--fill-fallback",

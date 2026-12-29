@@ -82,6 +82,19 @@ INDUSTRY_MAP_COLS: list[str] = [
     "pit_quality",
     "source",
 ]
+FINANCIAL_PIT_COLS: list[str] = [
+    "instrument_id",
+    "report_period_end",
+    "report_period",
+    "ann_date",
+    "update_flag",
+    "report_type",
+    "statement",
+    "field",
+    "metric_kind",
+    "value",
+    "source",
+]
 
 
 def today_shanghai() -> date:

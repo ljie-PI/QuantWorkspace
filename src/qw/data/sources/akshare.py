@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 
@@ -217,6 +217,37 @@ class AKShareSource:
 
     def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
         raise self._unsupported("suspend", "daily suspend list requires tushare or qmt_export")
+
+    # --- Financial PIT protocol methods (explicitly unsupported, ADR-0006) ---
+
+    def resolve_financial_batch_mode(self) -> Literal["vip", "by_symbol"]:
+        raise self._unsupported(
+            "financial_pit",
+            "ADR-0006 requires tushare as the sole financial PIT primary source",
+        )
+
+    def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
+        raise self._unsupported(
+            "financial_pit",
+            "ADR-0006 requires tushare as the sole financial PIT primary source",
+        )
+
+    def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
+        raise self._unsupported(
+            "financial_pit",
+            "ADR-0006 requires tushare as the sole financial PIT primary source",
+        )
+
+    def fetch_financial_pit_by_symbol(
+        self,
+        instrument_id: str,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        raise self._unsupported(
+            "financial_pit",
+            "ADR-0006 requires tushare as the sole financial PIT primary source",
+        )
 
     # --- Supported endpoints ---
 

@@ -18,7 +18,10 @@
 2. **`financial_pit` 严格单源禁混（Tushare 唯一主源）与自适应批量模式**：
    - `financial_pit` 路由固定 `primary: tushare`、`fallback: []`、`forbid_cross_source_mix: true`，拒绝 AKShare/QMT 混入无修订史的数据；
    - Tushare 适配器内置 `financial_batch_mode`（默认 `auto`）：有 5,000 积分 `*_vip` 权限时自动走按报告期/公告日全市场批量拉取，2,000 积分时自动降级为按 `stock_basic`（含退市股）逐股断点续传，且非 VIP 模式下不阻塞每日默认增量更新；
-   - 默认以合并报表（`report_type == '1'`）与标准季末报告期（`03-31 / 06-30 / 09-30 / 12-31`）为基线，并在规范层保留 `report_type` 字段；正式锁定修订解析规则前须用真实 Tushare 重述样本核验 `report_type`（`1`/`4`/`5`）与 `update_flag`（`0`/`1`）的实际返回形态。原始披露取 `f_ann_date`（`fina_indicator` 等无此列时取 `ann_date`），更正/重述强制取 `ann_date` 绝不回填首次公告日，缺失或早于报告期末日的脏公告日直接剔除；
+   - 默认以标准季末报告期（`03-31 / 06-30 / 09-30 / 12-31`）为基线并在规范层保留 `report_type` 字段；2026-12-29 用真实 2,000 积分 Tushare 样本（`600518.SH`/`002450.SZ` 等）完成预检并锁定修订解析规则（取代早期草案的 `update_flag=0` 取 `f_ann_date`、`update_flag=1` 取 `ann_date` 规则）：三大表全部查询并保留 `report_type ∈ {"1","4","5"}`（`5` 为调整前原报表保留原始披露值，`4` 为调整合并报表含追溯调整中间版本），规范主键碰撞优先级固定 `report_type="4" > "1" > "5"`（跨批次合并同样禁止低优先级覆盖高优先级且不得污染修订日志）；
+   - 保守披露日规则：`report_type ∈ {"1","4"}` 取 `max(ann_date, f_ann_date)`（单侧缺失取另一非空值，两侧缺失剔除告警），`report_type == "5"` 取 `ann_date`（缺失回退 `f_ann_date`）；实测 `f_ann_date` 与 `ann_date` 无固定大小关系（`600518.SH 20201231`/`002450.SZ 20181231` 存在 `f_ann_date > ann_date`，`600518.SH 20061231` 存在 `f_ann_date < ann_date` 的历史重述），因此草案规则会把事后重述值反向泄漏到原披露日之前；
+   - 实测 `fina_indicator` 响应无 `report_type`/`f_ann_date`/`update_flag` 列（若未来或模拟数据提供 `update_flag` 则按 0/1 解析并纳入业务键保留 0/1 修订），固定 `report_type="1"`、缺列时 `update_flag=0`、披露日取 `ann_date`；同 `(instrument_id, report_period_end, ann_date, update_flag)` 重复行优先保留 6 个映射指标中非空有限值最多的一行（确定性平局打破）；
+   - 2,000 积分单次返回硬上限 100 行且相邻页边界可能重叠：全部四表在 VIP 批量与逐股模式均按 `limit=100, offset=0,100,...` 分页并做跨页重叠去重与重复页保护；缺失披露日、披露日早于报告期末日的脏行一律剔除并统计告警，严禁伪造公告日；
    - 质检日志通过 `scope`（`"market"` / `"financial_pit"`）隔离行情与财报 Layer 1 状态，避免同一交易日两类质检在 `latest_only` 查询中互相覆盖。
 3. **保守披露偏移（默认 `ann_date_shift_sessions = 1`）**：
    - 贯彻“宁可延期、绝不前视泄漏”原则：写入 Qlib `.data` 的 `effective_date` 默认将交易日公告沿交易日历顺延 1 个开市交易日（非交易日公告顺延至下一个开市交易日）；偏移量作为显式可配参数并固化进 `export_manifest.json`。

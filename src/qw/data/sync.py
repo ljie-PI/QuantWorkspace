@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import pandas as pd
 
@@ -20,7 +20,8 @@ from qw.core.errors import (
     SOURCE_UNSUPPORTED,
     QuantError,
 )
-from qw.data.sources.base import DataSource
+from qw.core.models import normalize_instrument_id
+from qw.data.sources.base import DataSource, FinancialPitDataSource
 from qw.data.store import DataStore, MergeResult
 
 logger = logging.getLogger(__name__)
@@ -36,11 +37,17 @@ _BY_DATE_DATASETS: tuple[str, ...] = (
     "stk_limit",
     "suspend",
 )
+_FINANCIAL_DATASET: str = "financial_pit"
+_VIP_ANN_WATERMARK_KEY: str = "vip_ann_watermark"
 _ALL_SYNC_DATASETS: tuple[str, ...] = (
     "trade_cal",
     *_STATIC_DATASETS,
     *_RANGE_DATASETS,
     *_BY_DATE_DATASETS,
+    _FINANCIAL_DATASET,
+)
+_DEFAULT_SYNC_DATASETS: tuple[str, ...] = tuple(
+    ds for ds in _ALL_SYNC_DATASETS if ds != _FINANCIAL_DATASET
 )
 _FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
     {
@@ -94,6 +101,31 @@ class SyncReport:
 
 def _safe_raw_key(value: str) -> str:
     return value.replace(":", "_").replace("..", "_")
+
+
+def _quarter_end_dates(start: date, end: date) -> list[date]:
+    """Enumerate standard quarter-ends from ``(start.year - 2)-03-31`` through ``end``."""
+    first = date(start.year - 2, 3, 31)
+    if first > end:
+        return []
+    dates: list[date] = []
+    for year in range(first.year, end.year + 1):
+        for month, day in ((3, 31), (6, 30), (9, 30), (12, 31)):
+            candidate = date(year, month, day)
+            if first <= candidate <= end:
+                dates.append(candidate)
+    return dates
+
+
+def _natural_days_after(start_exclusive: date, end_inclusive: date) -> list[date]:
+    if start_exclusive >= end_inclusive:
+        return []
+    days: list[date] = []
+    cursor = start_exclusive + timedelta(days=1)
+    while cursor <= end_inclusive:
+        days.append(cursor)
+        cursor += timedelta(days=1)
+    return days
 
 
 def _aggregate_merge_results(results: Sequence[MergeResult]) -> MergeResult | None:
@@ -197,6 +229,111 @@ class DataSyncer:
                 continue
             cal_map[td] = cal_map.get(td, False) or bool(flag)
         return cal_map
+
+    def _normalize_instruments(
+        self, instruments: Sequence[str] | None
+    ) -> list[str] | None:
+        if instruments is None:
+            return None
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in instruments:
+            try:
+                canonical = normalize_instrument_id(str(raw))
+            except ValueError as exc:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=f"invalid instrument_id in instruments: {raw!r}",
+                    details={"instrument": str(raw)},
+                ) from exc
+            if canonical not in seen:
+                normalized.append(canonical)
+                seen.add(canonical)
+        return normalized
+
+    def _resolve_financial_mode(
+        self,
+    ) -> tuple[DataSource, Literal["vip", "by_symbol"]]:
+        route = self._get_route(_FINANCIAL_DATASET)
+        adapter = self.sources.get(route.primary)
+        if adapter is None or not isinstance(adapter, FinancialPitDataSource):
+            raise QuantError(
+                code=SOURCE_UNSUPPORTED,
+                message=(
+                    f"data source {route.primary!r} does not implement FinancialPitDataSource "
+                    "for dataset 'financial_pit'"
+                ),
+                details={
+                    "dataset": _FINANCIAL_DATASET,
+                    "primary": route.primary,
+                    "registered": adapter is not None,
+                },
+            )
+        return adapter, adapter.resolve_financial_batch_mode()
+
+    def _financial_symbol_list(
+        self, normalized_instruments: list[str] | None
+    ) -> list[str]:
+        if normalized_instruments is not None:
+            return list(normalized_instruments)
+        if not self.store.canonical_path("stock_basic").is_file():
+            return []
+        stock_basic = self.store.read_canonical("stock_basic")
+        if stock_basic.empty or "instrument_id" not in stock_basic.columns:
+            return []
+        statuses: list[str] = []
+        if "list_status" in stock_basic.columns:
+            statuses = [str(v).strip().upper() for v in stock_basic["list_status"].tolist()]
+        symbols: list[str] = []
+        malformed = 0
+        for idx, raw_id in enumerate(stock_basic["instrument_id"].tolist()):
+            if raw_id is None or (isinstance(raw_id, float) and pd.isna(raw_id)):
+                malformed += 1
+                continue
+            raw_text = str(raw_id).strip()
+            if not raw_text:
+                malformed += 1
+                continue
+            try:
+                canonical = normalize_instrument_id(raw_text)
+            except ValueError:
+                malformed += 1
+                continue
+            if statuses and statuses[idx] not in ("L", "D", "P"):
+                continue
+            if canonical not in symbols:
+                symbols.append(canonical)
+        if malformed:
+            logger.warning(
+                "financial_pit by_symbol skipped %d malformed stock_basic instrument_id row(s)",
+                malformed,
+            )
+        return sorted(symbols)
+
+    def _should_include_financial_in_default_update(self) -> bool:
+        route = self.sources_config.datasets.get(_FINANCIAL_DATASET)
+        if route is None:
+            return False
+        adapter = self.sources.get(route.primary)
+        if adapter is None or not isinstance(adapter, FinancialPitDataSource):
+            return False
+        try:
+            mode = adapter.resolve_financial_batch_mode()
+        except QuantError as exc:
+            logger.warning(
+                "Skipping financial_pit in default update(): failed to resolve financial "
+                "batch mode: [%s] %s",
+                exc.code,
+                exc.message,
+            )
+            return False
+        if mode == "vip":
+            return True
+        logger.warning(
+            "Skipping financial_pit in default update(): resolved financial batch mode is "
+            "'by_symbol'; pass datasets=['financial_pit'] explicitly to refresh by symbol"
+        )
+        return False
 
     def _run_routed_step(
         self,
@@ -507,6 +644,233 @@ class DataSyncer:
                     )
                 )
 
+    def _run_financial_by_symbol(
+        self,
+        report: SyncReport,
+        *,
+        symbols: list[str],
+        start: date | None,
+        end: date | None,
+        checkpoint_suffix: str | None,
+        resume: bool,
+        fill_missing_from_fallback: bool,
+    ) -> None:
+        for instrument_id in symbols:
+            if checkpoint_suffix is not None:
+                checkpoint_key = f"{instrument_id}:{checkpoint_suffix}"
+            else:
+                checkpoint_key = instrument_id
+
+            def _fetch_symbol(
+                src: DataSource,
+                target_instrument: str = instrument_id,
+                start_bound: date | None = start,
+                end_bound: date | None = end,
+            ) -> pd.DataFrame:
+                return cast(
+                    FinancialPitDataSource, src
+                ).fetch_financial_pit_by_symbol(
+                    target_instrument, start=start_bound, end=end_bound
+                )
+
+            report.steps.append(
+                self._run_routed_step(
+                    dataset=_FINANCIAL_DATASET,
+                    checkpoint_key=checkpoint_key,
+                    raw_key=_safe_raw_key(checkpoint_key),
+                    fetcher=_fetch_symbol,
+                    resume=resume,
+                    fill_missing_from_fallback=fill_missing_from_fallback,
+                )
+            )
+
+    def _run_financial_sync(
+        self,
+        report: SyncReport,
+        *,
+        start: date,
+        end: date,
+        normalized_instruments: list[str] | None,
+        resume: bool,
+        fill_missing_from_fallback: bool,
+    ) -> None:
+        _adapter, mode = self._resolve_financial_mode()
+        if mode == "vip":
+            for period in _quarter_end_dates(start, end):
+                period_key = period.isoformat()
+
+                def _fetch_period(
+                    src: DataSource, target_period: date = period
+                ) -> pd.DataFrame:
+                    return cast(
+                        FinancialPitDataSource, src
+                    ).fetch_financial_pit_by_period(target_period)
+
+                report.steps.append(
+                    self._run_routed_step(
+                        dataset=_FINANCIAL_DATASET,
+                        checkpoint_key=period_key,
+                        raw_key=period_key,
+                        fetcher=_fetch_period,
+                        resume=resume,
+                        fill_missing_from_fallback=fill_missing_from_fallback,
+                    )
+                )
+            return
+
+        symbols = self._financial_symbol_list(normalized_instruments)
+        if not symbols:
+            logger.warning(
+                "financial_pit by_symbol sync has no instruments to fetch "
+                "(canonical stock_basic missing/empty and instruments not provided)"
+            )
+            return
+        self._run_financial_by_symbol(
+            report,
+            symbols=symbols,
+            start=start,
+            end=end,
+            checkpoint_suffix=f"{start.isoformat()}_{end.isoformat()}",
+            resume=resume,
+            fill_missing_from_fallback=fill_missing_from_fallback,
+        )
+
+    def _previous_open_session(
+        self, trade_date: date, cal_map: Mapping[date, bool] | None
+    ) -> date | None:
+        if not cal_map:
+            return None
+        open_before = [
+            td for td, is_open in cal_map.items() if is_open and td < trade_date
+        ]
+        return max(open_before) if open_before else None
+
+    def _run_financial_update_vip(
+        self,
+        report: SyncReport,
+        *,
+        trade_date: date,
+        cal_map: Mapping[date, bool] | None,
+        adapter_name: str,
+        fill_missing_from_fallback: bool,
+    ) -> None:
+        watermark_cp = self.store.get_checkpoint(
+            _FINANCIAL_DATASET, _VIP_ANN_WATERMARK_KEY
+        )
+        watermark: date | None = None
+        if (
+            watermark_cp is not None
+            and watermark_cp.status == "completed"
+            and watermark_cp.note
+        ):
+            try:
+                watermark = date.fromisoformat(watermark_cp.note.strip()[:10])
+            except ValueError:
+                logger.warning(
+                    "ignoring invalid vip_ann_watermark note %r", watermark_cp.note
+                )
+                watermark = None
+
+        if watermark is not None:
+            start_exclusive = watermark
+        else:
+            previous_open = self._previous_open_session(trade_date, cal_map)
+            if previous_open is None and "trade_cal" in self.sources_config.datasets:
+                lookback_start = trade_date - timedelta(days=30)
+                lookback_key = (
+                    f"lookback:{lookback_start.isoformat()}_{trade_date.isoformat()}"
+                )
+                lookback_step = self._run_routed_step(
+                    dataset="trade_cal",
+                    checkpoint_key=lookback_key,
+                    raw_key=_safe_raw_key(lookback_key),
+                    fetcher=lambda src: src.fetch_trade_cal(lookback_start, trade_date),
+                    resume=False,
+                    fill_missing_from_fallback=fill_missing_from_fallback,
+                )
+                report.steps.append(lookback_step)
+                refreshed_cal = self._read_trade_cal_status()
+                if refreshed_cal is not None:
+                    cal_map = refreshed_cal
+                previous_open = self._previous_open_session(trade_date, cal_map)
+            if previous_open is not None:
+                start_exclusive = previous_open
+            else:
+                logger.warning(
+                    "financial_pit VIP update found no prior open session before %s "
+                    "after trade_cal lookback; falling back to target natural day only",
+                    trade_date.isoformat(),
+                )
+                start_exclusive = trade_date - timedelta(days=1)
+
+        days = _natural_days_after(start_exclusive, trade_date)
+        day_row_total = 0
+        for day in days:
+            ann_key = f"ann:{day.isoformat()}"
+
+            def _fetch_ann(src: DataSource, target_day: date = day) -> pd.DataFrame:
+                return cast(
+                    FinancialPitDataSource, src
+                ).fetch_financial_pit_by_ann_date(target_day)
+
+            step = self._run_routed_step(
+                dataset=_FINANCIAL_DATASET,
+                checkpoint_key=ann_key,
+                raw_key=_safe_raw_key(ann_key),
+                fetcher=_fetch_ann,
+                resume=True,
+                fill_missing_from_fallback=fill_missing_from_fallback,
+            )
+            report.steps.append(step)
+            day_row_total += step.row_count
+
+        if watermark is None or trade_date > watermark:
+            self.store.record_checkpoint(
+                _FINANCIAL_DATASET,
+                _VIP_ANN_WATERMARK_KEY,
+                status="completed",
+                source=adapter_name,
+                row_count=day_row_total,
+                note=trade_date.isoformat(),
+            )
+
+    def _run_financial_update(
+        self,
+        report: SyncReport,
+        *,
+        trade_date: date,
+        cal_map: Mapping[date, bool] | None,
+        normalized_instruments: list[str] | None,
+        fill_missing_from_fallback: bool,
+    ) -> None:
+        adapter, mode = self._resolve_financial_mode()
+        if mode == "vip":
+            self._run_financial_update_vip(
+                report,
+                trade_date=trade_date,
+                cal_map=cal_map,
+                adapter_name=adapter.name,
+                fill_missing_from_fallback=fill_missing_from_fallback,
+            )
+            return
+
+        symbols = self._financial_symbol_list(normalized_instruments)
+        if not symbols:
+            logger.warning(
+                "financial_pit by_symbol update has no instruments to fetch "
+                "(canonical stock_basic missing/empty and instruments not provided)"
+            )
+            return
+        self._run_financial_by_symbol(
+            report,
+            symbols=symbols,
+            start=None,
+            end=trade_date,
+            checkpoint_suffix=None,
+            resume=False,
+            fill_missing_from_fallback=fill_missing_from_fallback,
+        )
+
     def sync(
         self,
         start: date,
@@ -514,6 +878,7 @@ class DataSyncer:
         *,
         datasets: Sequence[str] | None = None,
         index_ids: Sequence[str] = (),
+        instruments: Sequence[str] | None = None,
         resume: bool = True,
         fill_missing_from_fallback: bool = False,
     ) -> SyncReport:
@@ -525,9 +890,10 @@ class DataSyncer:
                 details={"start": start.isoformat(), "end": end.isoformat()},
             )
 
+        normalized_instruments = self._normalize_instruments(instruments)
         target_datasets = self._resolve_target_datasets(
             datasets,
-            default_order=_ALL_SYNC_DATASETS,
+            default_order=_DEFAULT_SYNC_DATASETS,
             index_ids=index_ids,
         )
         report = SyncReport(start=start, end=end)
@@ -603,6 +969,17 @@ class DataSyncer:
                         )
                     )
 
+        # 5. Financial PIT (explicitly requested only; never part of default sync).
+        if _FINANCIAL_DATASET in target_datasets:
+            self._run_financial_sync(
+                report,
+                start=start,
+                end=end,
+                normalized_instruments=normalized_instruments,
+                resume=resume,
+                fill_missing_from_fallback=fill_missing_from_fallback,
+            )
+
         return report
 
     def update(
@@ -611,13 +988,17 @@ class DataSyncer:
         *,
         datasets: Sequence[str] | None = None,
         index_ids: Sequence[str] = (),
+        instruments: Sequence[str] | None = None,
         fill_missing_from_fallback: bool = False,
         refresh_metadata: bool = False,
     ) -> SyncReport:
         """Incrementally update canonical tables for a single ``trade_date``."""
+        normalized_instruments = self._normalize_instruments(instruments)
         default_update: list[str] = list(_BY_DATE_DATASETS) + ["dividend", "index_daily"]
         if refresh_metadata:
             default_update = ["trade_cal", *_STATIC_DATASETS, *default_update]
+        if datasets is None and self._should_include_financial_in_default_update():
+            default_update.append(_FINANCIAL_DATASET)
 
         target_datasets = self._resolve_target_datasets(
             datasets,
@@ -626,6 +1007,9 @@ class DataSyncer:
         )
         report = SyncReport(start=trade_date, end=trade_date)
         day_key = trade_date.isoformat()
+        financial_only = (
+            datasets is not None and set(datasets) == {_FINANCIAL_DATASET}
+        )
 
         trade_cal_refreshed = False
         if "trade_cal" in target_datasets:
@@ -642,7 +1026,8 @@ class DataSyncer:
             trade_cal_refreshed = True
 
         cal_map = self._read_trade_cal_status()
-        if cal_map is None or trade_date not in cal_map:
+        calendar_covers = cal_map is not None and trade_date in cal_map
+        if not calendar_covers:
             if not trade_cal_refreshed and "trade_cal" in self.sources_config.datasets:
                 report.steps.append(
                     self._run_routed_step(
@@ -656,8 +1041,9 @@ class DataSyncer:
                 )
                 trade_cal_refreshed = True
                 cal_map = self._read_trade_cal_status()
+                calendar_covers = cal_map is not None and trade_date in cal_map
 
-            if cal_map is None or trade_date not in cal_map:
+            if not calendar_covers:
                 if not cal_map:
                     message = (
                         "canonical trade_cal.parquet not found or empty; "
@@ -679,13 +1065,25 @@ class DataSyncer:
                     },
                 )
 
-        if not cal_map[trade_date]:
+        if cal_map is None:
+            raise QuantError(
+                code=CFG_INVALID,
+                message="canonical trade_cal.parquet unavailable after update guard",
+                details={"trade_date": trade_date.isoformat()},
+            )
+        report.is_trading_day = bool(cal_map[trade_date])
+
+        if not report.is_trading_day and not financial_only:
             logger.info(
                 "Skipping incremental update for closed non-trading date %s",
                 trade_date.isoformat(),
             )
-            report.is_trading_day = False
             return report
+        if not report.is_trading_day and financial_only:
+            logger.info(
+                "Executing financial_pit-only update on closed non-trading date %s",
+                trade_date.isoformat(),
+            )
 
         self._sync_non_daily_datasets(
             report,
@@ -710,6 +1108,15 @@ class DataSyncer:
                     )
                 )
 
+        if _FINANCIAL_DATASET in target_datasets:
+            self._run_financial_update(
+                report,
+                trade_date=trade_date,
+                cal_map=cal_map,
+                normalized_instruments=normalized_instruments,
+                fill_missing_from_fallback=fill_missing_from_fallback,
+            )
+
         return report
 
 
@@ -722,6 +1129,7 @@ def sync(
     *,
     datasets: Sequence[str] | None = None,
     index_ids: Sequence[str] = (),
+    instruments: Sequence[str] | None = None,
     resume: bool = True,
     fill_missing_from_fallback: bool = False,
 ) -> SyncReport:
@@ -731,6 +1139,7 @@ def sync(
         end,
         datasets=datasets,
         index_ids=index_ids,
+        instruments=instruments,
         resume=resume,
         fill_missing_from_fallback=fill_missing_from_fallback,
     )
@@ -744,6 +1153,7 @@ def update(
     *,
     datasets: Sequence[str] | None = None,
     index_ids: Sequence[str] = (),
+    instruments: Sequence[str] | None = None,
     fill_missing_from_fallback: bool = False,
     refresh_metadata: bool = False,
 ) -> SyncReport:
@@ -752,6 +1162,7 @@ def update(
         trade_date,
         datasets=datasets,
         index_ids=index_ids,
+        instruments=instruments,
         fill_missing_from_fallback=fill_missing_from_fallback,
         refresh_metadata=refresh_metadata,
     )
