@@ -28,7 +28,7 @@ from qw.core.errors import (
 from qw.core.models import Board, QualityReport
 from qw.core.run_log import RunLogger
 from qw.data._canonical_io import store_workflow
-from qw.data.qlib_export import export_qlib
+from qw.data.qlib_export import _export_qlib_with_guidance
 from qw.data.quality_evidence import policy_fingerprint
 from qw.data.readiness import CheckLayer, CheckScope, DataReadiness
 from qw.data.sources._common import redact_token
@@ -204,7 +204,7 @@ def _sync_guidance_config_path(
     sources_cfg: SourcesConfig,
 ) -> str | None:
     if (
-        raw_sources_config != "config/sources.yaml"
+        Path(raw_sources_config) != Path("config/sources.yaml")
         or policy_fingerprint("market", sources_cfg) != policy_fingerprint("market", None)
     ):
         return raw_sources_config
@@ -616,7 +616,7 @@ def _handle_export_qlib(
         )
         data_dir = _resolve_data_dir(args, runtime_paths)
         store = DataStore(data_dir, sources_config=sources_cfg)
-        res = export_qlib(
+        res = _export_qlib_with_guidance(
             store,
             output_dir,
             start=start_d,

@@ -271,7 +271,7 @@ class DataReadiness:
         if scope == "financial_pit":
             return f"qw data check --layer 1 --scope financial_pit --date {date_text}"
         cmd = f"qw data check --layer 1 --date {date_text}"
-        if self._sources_config_path is not None:
+        if self._sources_config_path is not None and self.sources_config is not None:
             cmd += f" --sources-config {self._sources_config_path}"
         return cmd
 

@@ -38,13 +38,10 @@ _BY_DATE_DATASETS: tuple[str, ...] = (
     "stk_limit",
     "suspend",
 )
-_EXPLICIT_NON_DAILY_MARKET_DATASETS: frozenset[str] = frozenset(
+_EXPLICIT_NON_DAILY_BY_DATE_MARKET_DATASETS: frozenset[str] = frozenset(
     {
-        "trade_cal",
         "adj_factor",
-        "dividend",
         "daily_basic",
-        "index_daily",
         "stk_limit",
         "suspend",
     }
@@ -1156,7 +1153,7 @@ class DataSyncer:
                             daily_sessions.append(td)
                         elif (
                             explicit_requested
-                            and ds in _EXPLICIT_NON_DAILY_MARKET_DATASETS
+                            and ds in _EXPLICIT_NON_DAILY_BY_DATE_MARKET_DATASETS
                         ):
                             explicit_non_daily_steps.append(step)
 
@@ -1360,7 +1357,7 @@ class DataSyncer:
                         daily_sessions.append(trade_date)
                     elif (
                         explicit_requested
-                        and ds in _EXPLICIT_NON_DAILY_MARKET_DATASETS
+                        and ds in _EXPLICIT_NON_DAILY_BY_DATE_MARKET_DATASETS
                     ):
                         explicit_non_daily_steps.append(step)
 

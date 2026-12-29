@@ -240,15 +240,12 @@ def _write_weekday_calendar(
     end: date,
     *,
     holidays: set[date] | None = None,
-    seed_qa: bool = False,
 ) -> list[date]:
     """Write a canonical ``trade_cal`` with Mon–Fri open excluding ``holidays``.
 
     Per Q9, this helper does NOT pre-seed financial QA on the first open date;
     each test registers Layer 1 QA at its actual cutoff after writing canonical data.
-    ``seed_qa`` is kept solely for signature compatibility and is ignored.
     """
-    _ = seed_qa
     closed = holidays or set()
     rows: list[dict[str, Any]] = []
     open_dates: list[date] = []
@@ -1525,7 +1522,7 @@ def _make_standalone_qa_store(
     rows: list[dict[str, Any]] | None = None,
 ) -> DataStore:
     store = DataStore(tmp_path / name)
-    _write_weekday_calendar(store, date(2024, 1, 2), date(2024, 12, 31), seed_qa=False)
+    _write_weekday_calendar(store, date(2024, 1, 2), date(2024, 12, 31))
     if rows is None:
         rows = [
             _make_fin_row(

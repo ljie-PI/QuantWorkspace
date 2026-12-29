@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import pytest
 import yaml
 from conftest import seed_layer1_qa_records
 
+from qw.core.calendar import TradingCalendar
 from qw.core.config import (
     DatasetRouteConfig,
     QualityThresholdsConfig,
@@ -63,6 +65,7 @@ from qw.data.readiness import (
 )
 from qw.data.store import CANONICAL_SPECS, DataStore
 from qw.data.sync import DataSyncer
+from qw.data.universe import UniversePolicy
 
 
 def _empty_canonical(dataset: str) -> pd.DataFrame:
@@ -200,6 +203,94 @@ def _make_adj_df(
     )
 
 
+def _make_daily_basic_df(
+    trade_date: date,
+    instruments: Sequence[str],
+    *,
+    turnover_rate: float = 1.5,
+    source: str = "tushare",
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "trade_date": trade_date,
+                "instrument_id": inst,
+                "turnover_rate": float(turnover_rate),
+                "circ_mv_cny": 1e10,
+                "total_mv_cny": 1.2e10,
+                "pe_ttm": 12.5,
+                "pb": 1.4,
+                "source": source,
+            }
+            for inst in instruments
+        ]
+    )
+
+
+def _make_stk_limit_df(
+    trade_date: date,
+    instruments: Sequence[str],
+    *,
+    up_limit: float = 11.0,
+    down_limit: float = 9.0,
+    source: str = "tushare",
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "trade_date": trade_date,
+                "instrument_id": inst,
+                "up_limit": float(up_limit),
+                "down_limit": float(down_limit),
+                "source": source,
+            }
+            for inst in instruments
+        ]
+    )
+
+
+def _make_suspend_df(
+    trade_date: date,
+    instruments: Sequence[str],
+    *,
+    suspend_type: str = "S",
+    source: str = "tushare",
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "trade_date": trade_date,
+                "instrument_id": inst,
+                "suspend_type": suspend_type,
+                "source": source,
+            }
+            for inst in instruments
+        ]
+    )
+
+
+def _make_index_daily_df(
+    trade_date: date,
+    index_id: str = "XSHG:000300",
+    *,
+    close: float = 3500.0,
+    source: str = "tushare",
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "trade_date": trade_date,
+                "index_id": index_id,
+                "open": float(close),
+                "high": float(close * 1.01),
+                "low": float(close * 0.99),
+                "close": float(close),
+                "source": source,
+            }
+        ]
+    )
+
+
 def _make_dividend_df(
     instrument_id: str,
     ex_date: date,
@@ -330,6 +421,10 @@ class _FakeSource:
         stock_basic: pd.DataFrame | None = None,
         daily_by_date: Mapping[date, pd.DataFrame] | None = None,
         adj_by_date: Mapping[date, pd.DataFrame] | None = None,
+        daily_basic_by_date: Mapping[date, pd.DataFrame] | None = None,
+        stk_limit_by_date: Mapping[date, pd.DataFrame] | None = None,
+        suspend_by_date: Mapping[date, pd.DataFrame] | None = None,
+        index_daily_by_id: Mapping[str, pd.DataFrame] | None = None,
         dividends: pd.DataFrame | None = None,
         financial_by_ann: Mapping[date, pd.DataFrame] | None = None,
         financial_by_period: Mapping[date, pd.DataFrame] | None = None,
@@ -341,6 +436,10 @@ class _FakeSource:
         self.stock_basic = stock_basic if stock_basic is not None else pd.DataFrame()
         self.daily_by_date: dict[date, pd.DataFrame] = dict(daily_by_date or {})
         self.adj_by_date: dict[date, pd.DataFrame] = dict(adj_by_date or {})
+        self.daily_basic_by_date: dict[date, pd.DataFrame] = dict(daily_basic_by_date or {})
+        self.stk_limit_by_date: dict[date, pd.DataFrame] = dict(stk_limit_by_date or {})
+        self.suspend_by_date: dict[date, pd.DataFrame] = dict(suspend_by_date or {})
+        self.index_daily_by_id: dict[str, pd.DataFrame] = dict(index_daily_by_id or {})
         self.dividends = dividends if dividends is not None else pd.DataFrame()
         self.financial_by_ann: dict[date, pd.DataFrame] = dict(financial_by_ann or {})
         self.financial_by_period: dict[date, pd.DataFrame] = dict(financial_by_period or {})
@@ -380,15 +479,18 @@ class _FakeSource:
 
     def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame:
         self.calls.append(("fetch_daily_basic_by_date", trade_date))
-        return _empty_canonical("daily_basic")
+        df = self.daily_basic_by_date.get(trade_date)
+        return df.copy() if df is not None and not df.empty else _empty_canonical("daily_basic")
 
     def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
         self.calls.append(("fetch_stk_limit_by_date", trade_date))
-        return _empty_canonical("stk_limit")
+        df = self.stk_limit_by_date.get(trade_date)
+        return df.copy() if df is not None and not df.empty else _empty_canonical("stk_limit")
 
     def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
         self.calls.append(("fetch_suspend_by_date", trade_date))
-        return _empty_canonical("suspend")
+        df = self.suspend_by_date.get(trade_date)
+        return df.copy() if df is not None and not df.empty else _empty_canonical("suspend")
 
     def fetch_dividends(self, start: date, end: date) -> pd.DataFrame:
         self.calls.append(("fetch_dividends", (start, end)))
@@ -400,7 +502,12 @@ class _FakeSource:
 
     def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
         self.calls.append(("fetch_index_daily", (index_id, start, end)))
-        return _empty_canonical("index_daily")
+        df = self.index_daily_by_id.get(index_id)
+        if df is None or df.empty:
+            return _empty_canonical("index_daily")
+        mask = (df["trade_date"] >= start) & (df["trade_date"] <= end)
+        out = df.loc[mask].copy()
+        return out if not out.empty else _empty_canonical("index_daily")
 
     def fetch_industry_map(self) -> pd.DataFrame:
         self.calls.append(("fetch_industry_map", None))
@@ -1363,6 +1470,7 @@ def test_e2e6_financial_refetch_reuses_valid_evidence_and_runs_when_missing_or_s
 def test_cli_policy_symmetry_custom_cwd_yaml_builtin_layer1_vs_custom_external_routing_and_spot_tol(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     # 6 open sessions: prior 5 have 10 instruments; d_clean has all 10 with a 30% jump on one
     # symbol so Layer 3 actually calls fallback; d_drop has 9 instruments (10% drop: blocks
@@ -1576,6 +1684,10 @@ def test_cli_policy_symmetry_custom_cwd_yaml_builtin_layer1_vs_custom_external_r
     )
     assert rc_exp_builtin == EXIT_OK
 
+    # Public export_qlib signature stays locked to p1.6 §2.4 (sources_config only, no path kwarg)
+    assert "sources_config" in inspect.signature(export_qlib).parameters
+    assert "sources_config_path" not in inspect.signature(export_qlib).parameters
+
     # Explicit --sources-config on export-qlib rejects built-in evidence AND guidance preserves PATH
     out_custom = tmp_path / "out_custom"
     with pytest.raises(QuantError) as custom_exp_exc:
@@ -1586,13 +1698,45 @@ def test_cli_policy_symmetry_custom_cwd_yaml_builtin_layer1_vs_custom_external_r
             end=d_clean,
             include_financial=False,
             sources_config=custom_cfg,
-            sources_config_path=str(custom_yaml),
             now_fn=_fixed_now(),
         )
     assert custom_exp_exc.value.code == DATA_QUALITY_BLOCKER
-    assert f"--sources-config {custom_yaml}" in custom_exp_exc.value.details["recheck_command"]
+    assert custom_exp_exc.value.details["stale_reasons"] == ["policy_mismatch"]
 
-    # Built-in policy guidance omits --sources-config
+    capsys.readouterr()
+    rc_custom_blocked = run_data_cli(
+        [
+            "export-qlib",
+            "--output",
+            str(out_custom),
+            "--start",
+            sessions[0].isoformat(),
+            "--end",
+            d_clean.isoformat(),
+            "--skip-financial",
+            "--sources-config",
+            str(custom_yaml),
+            "--data-dir",
+            str(store.root),
+            "--runs-dir",
+            str(tmp_path / "runs_exp_custom_blocked"),
+        ],
+        now_fn=_fixed_now(),
+    )
+    assert rc_custom_blocked == EXIT_BLOCKED
+    assert f"--sources-config {custom_yaml}" in capsys.readouterr().err
+    assert not out_custom.exists()
+
+    # Built-in policy guidance omits --sources-config even if a path was passed alongside None cfg
+    with pytest.raises(QuantError) as builtin_guard_exc:
+        DataReadiness(
+            store,
+            sources_config=None,
+            sources_config_path=str(custom_yaml),
+            now_fn=_fixed_now(),
+        ).require_export(ExportReadiness(market_dates=(d_drop,)))
+    assert "--sources-config" not in builtin_guard_exc.value.details["recheck_command"]
+
     with pytest.raises(QuantError) as builtin_guide_exc:
         export_qlib(
             store,
@@ -1879,6 +2023,42 @@ def test_lazy_external_context_skipped_when_unneeded_and_preserves_l1_artifacts_
     assert str(stale_csv) not in arts_l2
     assert len(arts_l2) == len(set(arts_l2))
 
+    # 4. External Layer 2 integrity DATA_QUALITY_BLOCKER (not DATA_SPOT_MISMATCH) exits 2
+    #    (blocked) and preserves all Layer 1 URIs registered via on_artifacts_written.
+    runs_l2_integrity = tmp_path / "runs_l2_integrity"
+    integrity_err = QuantError(
+        code=DATA_QUALITY_BLOCKER,
+        message="external spot feed integrity violation",
+    )
+    rc_l2_int = run_data_cli(
+        [
+            "check",
+            "--date",
+            d1.isoformat(),
+            "--scope",
+            "market",
+            "--layer",
+            "all",
+            "--data-dir",
+            str(store.root),
+            "--runs-dir",
+            str(runs_l2_integrity),
+        ],
+        source_factory=lambda _c, _p: {
+            "akshare": _FakeSource("akshare", spot_error=integrity_err)
+        },
+        now_fn=_fixed_now(),
+    )
+    assert rc_l2_int == EXIT_BLOCKED
+    meta_l2_int = _latest_run_meta(runs_l2_integrity)
+    assert meta_l2_int["status"] == "blocked"
+    assert meta_l2_int["error_code"] == DATA_QUALITY_BLOCKER
+    arts_l2_int = meta_l2_int["artifacts"]
+    assert str(store.canonical_path("quality_log")) in arts_l2_int
+    assert any("layer1_ex_dividend_consistency_" in u for u in arts_l2_int)
+    assert str(stale_csv) not in arts_l2_int
+    assert len(arts_l2_int) == len(set(arts_l2_int))
+
 
 # ---------------------------------------------------------------------------
 # Section D: Artifact Handoff & Multi-Blocker report_uri Tie-Breaking
@@ -2076,9 +2256,83 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
     assert cold_res.operator_guidance == ()
     assert cold_store.read_quality_log().empty
 
-    # 2. stock_basic-only sync triggers implicit trade_cal refresh -> exit 0 & ZERO QA
-    #    (even when store already has observed stale market dates!)
+    # 2. stock_basic-only update when local trade_cal is MISSING target date T triggers
+    #    update()'s implicit trade_cal refresh -> returns 0, ZERO QA, and does NOT trigger
+    #    Class 4 recovery on existing stale observed dates!
     obs_dates = [date(2026, 6, 1), date(2026, 6, 2), date(2026, 6, 3)]
+    imp_store = _seed_minimal_store(
+        tmp_path / "imp_store",
+        obs_dates,
+        instruments=instruments,
+        cal_start=date(2026, 6, 1),
+        cal_end=date(2026, 6, 3),  # intentionally missing 2026-06-04 and 2026-06-05!
+    )
+    imp_readiness = DataReadiness(
+        imp_store, sources_config=cfg, now_fn=_fixed_now(now_june10)
+    )
+    for td in obs_dates:
+        imp_readiness.check(td, scope="market", layer="1").require_ready()
+    # Make obs_dates[1] stale on purpose so any erroneous Class 4 fanout would be caught.
+    seed_layer1_qa_records(
+        imp_store, [obs_dates[1]], scope="market", checked_at=now_june10, data_generation=0
+    )
+    rows_before_sb = len(imp_store.read_quality_log(layer="layer1", latest_only=False))
+
+    t_missing_1 = date(2026, 6, 4)
+    sb_src = _FakeSource(
+        "tushare",
+        trade_cal=_make_trade_cal_df(date(2026, 6, 1), date(2026, 6, 20)),
+        stock_basic=_make_stock_basic_df(instruments),
+    )
+    sb_rep = DataSyncer(imp_store, {"tushare": sb_src}, cfg).update(
+        t_missing_1, datasets=["stock_basic"]
+    )
+    assert ("fetch_trade_cal", (t_missing_1, t_missing_1)) in sb_src.calls
+    assert ("fetch_stock_basic", None) in sb_src.calls
+    assert t_missing_1 in sb_rep.bumped_market_calendar_dates
+    assert sb_rep.explicit_market_resumed_or_unchanged is False
+    sb_res = imp_readiness.after_sync(sb_rep)
+    sb_res.require_ready()
+    assert sb_res.reports == ()
+    assert sb_res.market_skip_reason == "no_market_candidates"
+    assert len(imp_store.read_quality_log(layer="layer1", latest_only=False)) == rows_before_sb
+
+    # Verify the same missing-target-date implicit refresh through CLI `qw data update`
+    t_missing_2 = date(2026, 6, 5)
+    sb_cli_src = _FakeSource(
+        "tushare",
+        trade_cal=_make_trade_cal_df(date(2026, 6, 1), date(2026, 6, 20)),
+        stock_basic=_make_stock_basic_df(instruments),
+    )
+    runs_sb_cli = tmp_path / "runs_sb_implicit_cal"
+    rc_sb_cli = run_data_cli(
+        [
+            "update",
+            "--date",
+            t_missing_2.isoformat(),
+            "--datasets",
+            "stock_basic",
+            "--sources-config",
+            str(cfg_path),
+            "--data-dir",
+            str(imp_store.root),
+            "--runs-dir",
+            str(runs_sb_cli),
+        ],
+        source_factory=lambda _c, _p: {"tushare": sb_cli_src},
+        now_fn=_fixed_now(now_june10),
+    )
+    assert rc_sb_cli == EXIT_OK
+    assert ("fetch_trade_cal", (t_missing_2, t_missing_2)) in sb_cli_src.calls
+    assert len(imp_store.read_quality_log(layer="layer1", latest_only=False)) == rows_before_sb
+    meta_sb = _latest_run_meta(runs_sb_cli)
+    assert meta_sb["status"] == "success"
+    assert meta_sb["params"]["layer1_quality"] == {}
+    assert meta_sb["params"]["layer1_quality_by_scope"] == {}
+    assert meta_sb["params"]["market_quality_skip_reason"] == "no_market_candidates"
+    assert meta_sb["artifacts"] == [str(imp_store.root)]
+
+    # Seed main observed store (covering 2026-06-01..2026-06-20) for steps 3..7
     store = _seed_minimal_store(
         tmp_path / "obs_store",
         obs_dates,
@@ -2089,27 +2343,6 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
     readiness = DataReadiness(store, sources_config=cfg, now_fn=_fixed_now(now_june10))
     for td in obs_dates:
         readiness.check(td, scope="market", layer="1").require_ready()
-    # Make obs_dates[1] stale on purpose, then run stock_basic-only (implicit trade_cal)
-    seed_layer1_qa_records(
-        store, [obs_dates[1]], scope="market", checked_at=now_june10, data_generation=0
-    )
-    rows_before_sb = len(store.read_quality_log(layer="layer1", latest_only=False))
-    sb_src = _FakeSource(
-        "tushare",
-        trade_cal=_make_trade_cal_df(date(2026, 6, 1), date(2026, 6, 20)),
-        stock_basic=_make_stock_basic_df(instruments),
-    )
-    sb_rep = DataSyncer(store, {"tushare": sb_src}, cfg).sync(
-        date(2026, 6, 1), date(2026, 6, 3), datasets=["stock_basic"], resume=False
-    )
-    assert sb_rep.explicit_market_resumed_or_unchanged is False
-    sb_res = readiness.after_sync(sb_rep)
-    sb_res.require_ready()
-    assert sb_res.reports == ()
-    assert len(store.read_quality_log(layer="layer1", latest_only=False)) == rows_before_sb
-
-    # Recover obs_dates[1] so all obs_dates are valid before testing calendar revision
-    readiness.check(obs_dates[1], scope="market", layer="1").require_ready()
 
     # 3. Historical calendar revision on observed store -> bumps observed date & auto-rechecks!
     #    Flipping 2026-06-01 to closed while daily bars still exist triggers layer1_trade_cal_open.
@@ -2350,6 +2583,102 @@ def test_explicit_financial_sync_with_future_end_date_caps_to_today_shanghai(
     }
     assert l1_list[0]["trade_date"] == today_sh.isoformat()
     assert l1_list[0]["scope"] == "financial_pit"
+
+
+@pytest.mark.parametrize(
+    "dataset",
+    ["daily_basic", "index_daily", "stk_limit", "suspend"],
+)
+def test_extended_market_tables_single_dataset_update_bumps_and_auto_qa_without_fanout(
+    tmp_path: Path,
+    dataset: str,
+) -> None:
+    """Each of the 4 extended market tables bumps only its updated trade_date, triggers
+    automatic Layer 1 market QA for that date only, and has zero cross-day fanout.
+    """
+    d1 = date(2026, 6, 1)
+    d2 = date(2026, 6, 2)
+    d3 = date(2026, 6, 3)
+    instruments = ("XSHG:600000", "XSHE:000001")
+    store = _seed_minimal_store(
+        tmp_path / f"store_{dataset}",
+        [d1, d2, d3],
+        instruments=instruments,
+    )
+    cfg = _make_sources_config(include_financial=False)
+    readiness = DataReadiness(store, sources_config=cfg, now_fn=_fixed_now())
+    for td in (d1, d2, d3):
+        readiness.check(td, scope="market", layer="1").require_ready()
+
+    gen_before = {td: store.current_generation("market", td) for td in (d1, d2, d3)}
+    qlog_rows_before = len(
+        store.read_quality_log(layer="layer1", scope="market", latest_only=False)
+    )
+
+    src_kwargs: dict[str, Any] = {
+        "trade_cal": _make_trade_cal_df(d1, d3),
+        "stock_basic": _make_stock_basic_df(instruments),
+    }
+    index_ids: tuple[str, ...] = ()
+    if dataset == "daily_basic":
+        src_kwargs["daily_basic_by_date"] = {
+            d2: _make_daily_basic_df(d2, instruments, turnover_rate=2.3)
+        }
+    elif dataset == "index_daily":
+        index_ids = ("XSHG:000300",)
+        src_kwargs["index_daily_by_id"] = {
+            "XSHG:000300": _make_index_daily_df(d2, "XSHG:000300", close=3520.0)
+        }
+    elif dataset == "stk_limit":
+        src_kwargs["stk_limit_by_date"] = {
+            d2: _make_stk_limit_df(d2, instruments, up_limit=11.0, down_limit=9.0)
+        }
+    elif dataset == "suspend":
+        src_kwargs["suspend_by_date"] = {
+            d2: _make_suspend_df(d2, (instruments[0],), suspend_type="S")
+        }
+
+    src = _FakeSource("tushare", **src_kwargs)
+    report = DataSyncer(store, {"tushare": src}, cfg).update(
+        d2,
+        datasets=[dataset],
+        index_ids=index_ids,
+    )
+    assert report.bumped_market_non_calendar_dates == (d2,)
+    assert report.bumped_market_calendar_dates == ()
+    assert store.current_generation("market", d2) == gen_before[d2] + 1
+    assert store.current_generation("market", d1) == gen_before[d1]
+    assert store.current_generation("market", d3) == gen_before[d3]
+
+    res = readiness.after_sync(report)
+    res.require_ready()
+    assert len(res.reports) == 1
+    assert res.reports[0].trade_date == d2
+    assert res.reports[0].scope == "market"
+    assert res.reports[0].status == "pass"
+
+    qlog_all = store.read_quality_log(layer="layer1", scope="market", latest_only=False)
+    assert len(qlog_all) == qlog_rows_before + 1
+    latest = store.read_quality_log(layer="layer1", scope="market", latest_only=True)
+    latest_gen = {
+        row["trade_date"]: int(row["data_generation"])
+        for row in latest.to_dict(orient="records")
+    }
+    assert latest_gen[d2] == gen_before[d2] + 1
+    assert latest_gen[d1] == gen_before[d1]
+    assert latest_gen[d3] == gen_before[d3]
+    readiness.require_export(ExportReadiness(market_dates=(d1, d2, d3)))
+
+    # Repeating identical single-dataset update is idempotent: zero bump, zero QA
+    report_again = DataSyncer(store, {"tushare": src}, cfg).update(
+        d2,
+        datasets=[dataset],
+        index_ids=index_ids,
+    )
+    assert report_again.bumped_market_non_calendar_dates == ()
+    res_again = readiness.after_sync(report_again)
+    res_again.require_ready()
+    assert res_again.reports == ()
 
 
 # ---------------------------------------------------------------------------
@@ -2619,6 +2948,135 @@ def test_financial_window_coverage_rules_and_friday_vs_sunday_shift_behavior(
     assert pit_mon_s1[-1][0] == 20260608
     assert pit_mon_s1[-1][1] == 202601
     assert pit_mon_s1[-1][2] == pytest.approx(555.0)
+
+
+def test_calendar_gap_external_trading_calendar_predecessor_1000_bar_flip_blocks_stale_export(
+    tmp_path: Path,
+) -> None:
+    """When local trade_cal omits target date T, T has prior pass evidence, and an explicit
+    external TradingCalendar includes T, flipping a closed predecessor day P with 1,000 real
+    daily bars from closed -> open bumps market:<T> and default export refuses stale without
+    modifying any pre-existing export files or mtimes.
+    """
+    p_day = date(2026, 6, 1)  # predecessor in trailing-5 window, initially closed w/ 1,000 bars
+    d2 = date(2026, 6, 2)
+    d3 = date(2026, 6, 3)
+    d4 = date(2026, 6, 4)
+    t_day = date(2026, 6, 5)  # target date MISSING from local trade_cal
+
+    many_instruments = tuple(f"XSHG:{600000 + i:06d}" for i in range(1000))
+    core_instruments = many_instruments[:2]
+
+    store = DataStore(tmp_path / "store")
+    # Local trade_cal covers p_day..d4 ONLY (omits t_day), with p_day initially closed!
+    store.write_canonical(
+        "trade_cal",
+        _make_trade_cal_df(p_day, d4, closed_dates={p_day}),
+    )
+    store.write_canonical("stock_basic", _make_stock_basic_df(many_instruments))
+    # 1,000 real daily bars on predecessor p_day
+    store.write_canonical("daily", _make_daily_df(p_day, many_instruments, close=10.0))
+    store.write_canonical("adj_factor", _make_adj_df(p_day, many_instruments, factor=1.0))
+    for td in (d2, d3, d4, t_day):
+        store.write_canonical("daily", _make_daily_df(td, core_instruments, close=10.0))
+        store.write_canonical("adj_factor", _make_adj_df(td, core_instruments, factor=1.0))
+
+    # Seed valid current-generation pass evidence for d2..d4 and t_day
+    seed_layer1_qa_records(
+        store,
+        [d2, d3, d4, t_day],
+        scope="market",
+        checked_at=_DEFAULT_NOW,
+    )
+
+    external_cal = TradingCalendar([d2, d3, d4, t_day])
+    uni_policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=0.0,
+        require_full_adv_window=False,
+    )
+    out_dir = tmp_path / "qlib_out"
+    export_qlib(
+        store,
+        out_dir,
+        start=d2,
+        end=t_day,
+        universe_policy=uni_policy,
+        calendar=external_cal,
+        include_financial=False,
+        now_fn=_fixed_now(),
+    )
+    bytes_before = _snapshot_tree(out_dir)
+    mtimes_before = {
+        str(p.relative_to(out_dir)): p.stat().st_mtime_ns
+        for p in sorted(out_dir.rglob("*"))
+        if p.is_file()
+    }
+    assert bytes_before
+
+    gen_t_before = store.current_generation("market", t_day)
+
+    # Flip 1,000-bar predecessor p_day from closed -> open; local trade_cal STILL omits t_day
+    mr = store.write_canonical(
+        "trade_cal",
+        _make_trade_cal_df(p_day, p_day, open_overrides={p_day}),
+    )
+    assert t_day in mr.bumped_market_dates
+    assert store.current_generation("market", t_day) == gen_t_before + 1
+    assert t_day not in set(store.read_canonical("trade_cal")["trade_date"])
+
+    # Default export_qlib with explicit external TradingCalendar rejects stale & preserves output
+    with pytest.raises(QuantError) as exc_stale:
+        export_qlib(
+            store,
+            out_dir,
+            start=d2,
+            end=t_day,
+            universe_policy=uni_policy,
+            calendar=external_cal,
+            include_financial=False,
+            now_fn=_fixed_now(),
+        )
+    assert exc_stale.value.code == DATA_QUALITY_BLOCKER
+    assert t_day.isoformat() in exc_stale.value.details["sample_stale_dates"]
+    assert "generation_mismatch" in exc_stale.value.details["stale_reasons"]
+    assert _snapshot_tree(out_dir) == bytes_before
+    mtimes_after = {
+        str(p.relative_to(out_dir)): p.stat().st_mtime_ns
+        for p in sorted(out_dir.rglob("*"))
+        if p.is_file()
+    }
+    assert mtimes_after == mtimes_before
+
+    # Even after re-verifying d2..d4 (leaving ONLY calendar-gap target T stale), export still blocks
+    seed_layer1_qa_records(
+        store,
+        [d2, d3, d4],
+        scope="market",
+        checked_at=_DEFAULT_NOW + timedelta(minutes=5),
+    )
+    with pytest.raises(QuantError) as exc_t_only:
+        export_qlib(
+            store,
+            out_dir,
+            start=d2,
+            end=t_day,
+            universe_policy=uni_policy,
+            calendar=external_cal,
+            include_financial=False,
+            now_fn=_fixed_now(),
+        )
+    assert exc_t_only.value.code == DATA_QUALITY_BLOCKER
+    assert exc_t_only.value.details["stale_count"] == 1
+    assert exc_t_only.value.details["sample_stale_dates"] == [t_day.isoformat()]
+    assert exc_t_only.value.details["stale_reasons"] == ["generation_mismatch"]
+    assert _snapshot_tree(out_dir) == bytes_before
+    assert {
+        str(p.relative_to(out_dir)): p.stat().st_mtime_ns
+        for p in sorted(out_dir.rglob("*"))
+        if p.is_file()
+    } == mtimes_before
 
 
 # ---------------------------------------------------------------------------

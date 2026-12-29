@@ -624,13 +624,43 @@ def export_qlib(
     include_financial: bool = True,
     ann_date_shift_sessions: int = 1,
     sources_config: SourcesConfig | None = None,
-    sources_config_path: Path | str | None = None,
 ) -> QlibExportResult:
     """Export canonical PIT-adjusted A-share data to a standalone Qlib provider directory.
 
     Strictly zero ``pyqlib`` dependency: binary feature files are written directly as
     little-endian float32 (``<f4``) with element ``0`` holding the 0-based calendar start index.
     """
+    return _export_qlib_with_guidance(
+        store,
+        output_dir,
+        start=start,
+        end=end,
+        universe_policy=universe_policy,
+        calendar=calendar,
+        now_fn=now_fn,
+        require_qa_passed=require_qa_passed,
+        include_financial=include_financial,
+        ann_date_shift_sessions=ann_date_shift_sessions,
+        sources_config=sources_config,
+        sources_config_path=None,
+    )
+
+
+def _export_qlib_with_guidance(
+    store: DataStore,
+    output_dir: Path | str,
+    *,
+    start: date | None = None,
+    end: date | None = None,
+    universe_policy: UniversePolicy | None = None,
+    calendar: TradingCalendar | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    require_qa_passed: bool = True,
+    include_financial: bool = True,
+    ann_date_shift_sessions: int = 1,
+    sources_config: SourcesConfig | None = None,
+    sources_config_path: Path | str | None = None,
+) -> QlibExportResult:
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
     with store_workflow(store.root):
         return _export_qlib_unlocked(
