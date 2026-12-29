@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ from qw.core.config import (
 )
 from qw.core.errors import (
     CFG_INVALID,
+    FROZEN_ERROR_CODES,
+    SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
     QuantError,
@@ -35,6 +38,53 @@ from qw.data.store import DataStore
 from qw.data.sync import sync, update
 
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "data"
+
+_FINANCIAL_ENDPOINT_ALLOWED_KWARGS: dict[str, frozenset[str]] = {
+    "income": frozenset(
+        {
+            "ts_code",
+            "ann_date",
+            "f_ann_date",
+            "period",
+            "report_type",
+            "limit",
+            "offset",
+            "fields",
+        }
+    ),
+    "balancesheet": frozenset(
+        {
+            "ts_code",
+            "ann_date",
+            "period",
+            "report_type",
+            "limit",
+            "offset",
+            "fields",
+        }
+    ),
+    "cashflow": frozenset(
+        {
+            "ts_code",
+            "ann_date",
+            "f_ann_date",
+            "period",
+            "report_type",
+            "limit",
+            "offset",
+            "fields",
+        }
+    ),
+    "fina_indicator": frozenset(
+        {"ts_code", "ann_date", "period", "limit", "offset", "fields"}
+    ),
+}
+
+
+_FINANCIAL_ENDPOINT_NAMES = frozenset(
+    set(_FINANCIAL_ENDPOINT_ALLOWED_KWARGS)
+    | {f"{base}_vip" for base in _FINANCIAL_ENDPOINT_ALLOWED_KWARGS}
+)
 
 
 def _load_financial_fixture() -> dict[str, list[dict[str, Any]]]:
@@ -66,8 +116,19 @@ class FakeFinancialTushareClient:
         self.trade_cal_rows: list[dict[str, Any]] = []
         self.stock_basic_by_status: dict[str, list[dict[str, Any]]] = {}
 
+    def add_financial_row(self, statement: str, row: dict[str, Any]) -> None:
+        self._data.setdefault(statement, []).append(dict(row))
+
     def _record_and_check(self, endpoint: str, kwargs: dict[str, Any]) -> None:
         self.calls.append((endpoint, dict(kwargs)))
+        base = endpoint[:-4] if endpoint.endswith("_vip") else endpoint
+        allowed = _FINANCIAL_ENDPOINT_ALLOWED_KWARGS.get(base)
+        if allowed is not None:
+            unexpected = sorted(set(kwargs) - allowed)
+            if unexpected:
+                raise TypeError(
+                    f"unexpected keyword argument(s) {unexpected} for endpoint {endpoint!r}"
+                )
         exc = self.endpoint_errors.get(endpoint)
         if exc is not None:
             raise exc
@@ -95,12 +156,10 @@ class FakeFinancialTushareClient:
             rows = [r for r in rows if str(r.get("end_date")) == str(period)]
         ann_date = kwargs.get("ann_date")
         if ann_date:
-            rows = [
-                r
-                for r in rows
-                if str(r.get("ann_date")) == str(ann_date)
-                or str(r.get("f_ann_date")) == str(ann_date)
-            ]
+            rows = [r for r in rows if str(r.get("ann_date")) == str(ann_date)]
+        f_ann_date = kwargs.get("f_ann_date")
+        if f_ann_date:
+            rows = [r for r in rows if str(r.get("f_ann_date")) == str(f_ann_date)]
         if "limit" in kwargs:
             limit = int(kwargs.get("limit"))
             offset = int(kwargs.get("offset", 0))
@@ -216,6 +275,42 @@ def _trade_cal_df(rows: list[tuple[date, bool]]) -> pd.DataFrame:
             "is_open": [flag for _, flag in rows],
         }
     )
+
+
+def _vip_cal_rows_full_week() -> list[tuple[date, bool]]:
+    return [
+        (date(2024, 4, 22), True),
+        (date(2024, 4, 23), True),
+        (date(2024, 4, 24), True),
+        (date(2024, 4, 25), True),
+        (date(2024, 4, 26), True),
+        (date(2024, 4, 27), False),
+        (date(2024, 4, 28), False),
+        (date(2024, 4, 29), True),
+        (date(2024, 4, 30), True),
+    ]
+
+
+def _late_income_row(
+    ts_code: str, ann_date: str, revenue: float
+) -> dict[str, Any]:
+    return {
+        "ts_code": ts_code,
+        "ann_date": ann_date,
+        "f_ann_date": ann_date,
+        "end_date": "20240331",
+        "report_type": "1",
+        "update_flag": "0",
+        "revenue": revenue,
+    }
+
+
+def _ann_query_dates(calls: list[tuple[str, dict[str, Any]]]) -> set[str]:
+    return {
+        str(kw["ann_date"])
+        for name, kw in calls
+        if name == "income_vip" and "ann_date" in kw
+    }
 
 
 def _stock_basic_df(rows: list[tuple[str, str, str]]) -> pd.DataFrame:
@@ -866,7 +961,7 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
     client = FakeFinancialTushareClient()
     source = TushareSource(client=client, financial_batch_mode="vip")
 
-    # Friday update fetches Friday announcements and sets watermark
+    # Friday update fetches previous-open/Friday overlap and sets watermark
     report_fri = update(
         store,
         {"tushare": source},
@@ -874,7 +969,8 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
         date(2024, 4, 26),
         datasets=["financial_pit"],
     )
-    assert report_fri.completed_count == 1
+    assert _ann_query_dates(client.calls) == {"20240425", "20240426"}
+    assert report_fri.completed_count == 2
     watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
     assert watermark is not None
     assert watermark.status == "completed"
@@ -884,7 +980,7 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
     assert "XSHG:600333" in set(canonical_fri["instrument_id"])
     assert "XSHG:600111" not in set(canonical_fri["instrument_id"])
 
-    # Monday update catches Saturday + Sunday announcements via natural-day watermark
+    # Monday update re-fetches the forced Friday-overlap plus uncovered weekend days
     calls_before_monday = len(client.calls)
     report_mon = update(
         store,
@@ -898,7 +994,14 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
         for name, kw in client.calls[calls_before_monday:]
         if name == "income_vip" and "ann_date" in kw
     }
-    assert monday_ann_dates == {"20240427", "20240428", "20240429"}
+    assert monday_ann_dates == {"20240426", "20240427", "20240428", "20240429"}
+    monday_statuses = {step.checkpoint_key: step.status for step in report_mon.steps}
+    assert monday_statuses == {
+        "ann:2024-04-26": "completed",
+        "ann:2024-04-27": "completed",
+        "ann:2024-04-28": "completed",
+        "ann:2024-04-29": "completed",
+    }
     assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-27")
     assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-28")
     assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-29")
@@ -906,7 +1009,7 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
     assert watermark_mon is not None and watermark_mon.note == "2024-04-29"
     canonical_mon = store.read_canonical("financial_pit")
     assert {"XSHG:600111", "XSHG:600222"} <= set(canonical_mon["instrument_id"])
-    assert report_mon.completed_count == 3
+    assert report_mon.completed_count == 4
 
     # Closed-day explicit datasets=["financial_pit"] still executes
     store_closed = DataStore(tmp_path / "closed", sources_config=cfg)
@@ -924,7 +1027,11 @@ def test_update_vip_weekend_watermark_and_closed_day_explicit(
         datasets=["financial_pit"],
     )
     assert report_closed.is_trading_day is False
-    assert report_closed.completed_count == 1
+    assert report_closed.completed_count == 2
+    assert [step.checkpoint_key for step in report_closed.steps] == [
+        "ann:2024-04-26",
+        "ann:2024-04-27",
+    ]
     assert "XSHG:600111" in set(
         store_closed.read_canonical("financial_pit")["instrument_id"]
     )
@@ -1283,18 +1390,472 @@ def test_update_vip_cold_start_lookback_refreshes_trade_cal(tmp_path: Path) -> N
     assert report.is_trading_day is True
     lookback_calls = [kw for name, kw in client.calls if name == "trade_cal"]
     assert lookback_calls
-    assert lookback_calls[0]["start_date"] == "20240330"
+    assert lookback_calls[0]["start_date"] == "20240315"
     assert lookback_calls[0]["end_date"] == "20240429"
     ann_dates = {
         kw["ann_date"]
         for name, kw in client.calls
         if name == "income_vip" and "ann_date" in kw
     }
-    assert ann_dates == {"20240427", "20240428", "20240429"}
+    assert ann_dates == {"20240426", "20240427", "20240428", "20240429"}
     canonical = store.read_canonical("financial_pit")
-    assert {"XSHG:600111", "XSHG:600222"} <= set(canonical["instrument_id"])
+    assert {"XSHG:600111", "XSHG:600222", "XSHG:600333"} <= set(
+        canonical["instrument_id"]
+    )
     watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
     assert watermark is not None and watermark.note == "2024-04-29"
+
+
+def test_update_vip_first_monday_after_period_sync_fetches_friday_overlap_late_row(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    # Historical period sync writes completed period checkpoints but no watermark.
+    sync(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+    )
+    assert store.is_checkpoint_completed("financial_pit", "2024-03-31")
+    assert store.get_checkpoint("financial_pit", "vip_ann_watermark") is None
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+
+    client.add_financial_row(
+        "income", _late_income_row("601999.SH", "20240426", 777000.0)
+    )
+    client.calls.clear()
+
+    report = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+    assert [step.checkpoint_key for step in report.steps] == [
+        "ann:2024-04-26",
+        "ann:2024-04-27",
+        "ann:2024-04-28",
+        "ann:2024-04-29",
+    ]
+    assert all(step.status == "completed" for step in report.steps)
+    canonical = store.read_canonical("financial_pit")
+    late = canonical.loc[
+        (canonical["instrument_id"] == "XSHG:601999")
+        & (canonical["field"] == "revenue")
+    ]
+    assert len(late) == 1
+    assert late.iloc[0]["ann_date"] == date(2024, 4, 26)
+    assert late.iloc[0]["value"] == pytest.approx(777000.0)
+    watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark is not None and watermark.note == "2024-04-29"
+
+
+def test_update_vip_saturday_watermark_still_refetches_friday_late_row(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 26),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {"20240425", "20240426"}
+    watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark is not None and watermark.note == "2024-04-26"
+
+    client.calls.clear()
+    report_sat = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 27),
+        datasets=["financial_pit"],
+    )
+    assert report_sat.is_trading_day is False
+    assert _ann_query_dates(client.calls) == {"20240426", "20240427"}
+    watermark_sat = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_sat is not None and watermark_sat.note == "2024-04-27"
+
+    # Late Friday announcement appears only after Saturday's closed-day update.
+    client.add_financial_row(
+        "income", _late_income_row("601998.SH", "20240426", 888000.0)
+    )
+    client.calls.clear()
+    report_mon = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+    statuses = {step.checkpoint_key: step.status for step in report_mon.steps}
+    assert statuses == {
+        "ann:2024-04-26": "completed",
+        "ann:2024-04-27": "completed",
+        "ann:2024-04-28": "completed",
+        "ann:2024-04-29": "completed",
+    }
+    canonical = store.read_canonical("financial_pit")
+    late = canonical.loc[
+        (canonical["instrument_id"] == "XSHG:601998")
+        & (canonical["field"] == "revenue")
+    ]
+    assert len(late) == 1
+    assert late.iloc[0]["ann_date"] == date(2024, 4, 26)
+    assert late.iloc[0]["value"] == pytest.approx(888000.0)
+    watermark_mon = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_mon is not None and watermark_mon.note == "2024-04-29"
+
+
+def test_update_vip_same_day_repeat_refetches_overlap_without_duplicate_pks(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    canonical_before = store.read_canonical("financial_pit")
+    assert _ann_query_dates(client.calls) == {
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+
+    client.calls.clear()
+    report_repeat = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+    assert [step.checkpoint_key for step in report_repeat.steps] == [
+        "ann:2024-04-26",
+        "ann:2024-04-27",
+        "ann:2024-04-28",
+        "ann:2024-04-29",
+    ]
+    assert all(step.status == "completed" for step in report_repeat.steps)
+    canonical_after = store.read_canonical("financial_pit")
+    pk_cols = ["instrument_id", "field", "report_period", "ann_date", "update_flag"]
+    assert not canonical_after.duplicated(subset=pk_cols).any()
+    assert len(canonical_after) == len(canonical_before)
+
+
+def test_update_vip_failed_required_day_keeps_watermark_then_retry_succeeds(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    client = FakeFinancialTushareClient()
+    source = TushareSource(
+        client=client,
+        financial_batch_mode="vip",
+        retry_times=0,
+        sleep_fn=lambda _sec: None,
+    )
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 26),
+        datasets=["financial_pit"],
+    )
+    watermark_before = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_before is not None and watermark_before.note == "2024-04-26"
+
+    client.raise_once[("income_vip", "20240428")] = "network down"
+    client.calls.clear()
+    with pytest.raises(QuantError):
+        update(
+            store,
+            {"tushare": source},
+            cfg,
+            date(2024, 4, 29),
+            datasets=["financial_pit"],
+        )
+    watermark_failed = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_failed is not None and watermark_failed.note == "2024-04-26"
+    assert not store.is_checkpoint_completed("financial_pit", "ann:2024-04-28")
+
+    client.calls.clear()
+    report_retry = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+    assert all(step.status == "completed" for step in report_retry.steps)
+    watermark_retry = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_retry is not None and watermark_retry.note == "2024-04-29"
+
+
+def test_update_vip_backward_target_refreshes_without_regressing_watermark(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 26),
+        datasets=["financial_pit"],
+    )
+    client.add_financial_row(
+        "income", _late_income_row("601997.SH", "20240425", 555000.0)
+    )
+    client.calls.clear()
+    report = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 25),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {"20240424", "20240425"}
+    assert [step.checkpoint_key for step in report.steps] == [
+        "ann:2024-04-24",
+        "ann:2024-04-25",
+    ]
+    canonical = store.read_canonical("financial_pit")
+    late = canonical.loc[
+        (canonical["instrument_id"] == "XSHG:601997")
+        & (canonical["field"] == "revenue")
+    ]
+    assert len(late) == 1
+    assert late.iloc[0]["ann_date"] == date(2024, 4, 25)
+    assert late.iloc[0]["value"] == pytest.approx(555000.0)
+    watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark is not None and watermark.note == "2024-04-26"
+
+
+def test_update_vip_normal_tuesday_overlap_is_bounded(tmp_path: Path) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    assert store.get_checkpoint("financial_pit", "vip_ann_watermark").note == "2024-04-29"  # type: ignore[union-attr]
+    client.calls.clear()
+    report = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 30),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {"20240429", "20240430"}
+    assert [step.checkpoint_key for step in report.steps] == [
+        "ann:2024-04-29",
+        "ann:2024-04-30",
+    ]
+    assert all(step.status == "completed" for step in report.steps)
+
+
+def test_update_vip_missing_policy_skipped_day_fails_closed_without_advancing_watermark(
+    tmp_path: Path,
+) -> None:
+    cfg = SourcesConfig(
+        datasets={
+            "financial_pit": DatasetRouteConfig(
+                primary="tushare",
+                fallback=[],
+                forbid_cross_source_mix=True,
+                missing_policy="derive_in_backtest",
+            )
+        }
+    )
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 26),
+        datasets=["financial_pit"],
+    )
+    watermark_before = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_before is not None and watermark_before.note == "2024-04-26"
+
+    client.endpoint_errors["income_vip"] = RuntimeError("permission denied: no access")
+    client.calls.clear()
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},
+            cfg,
+            date(2024, 4, 29),
+            datasets=["financial_pit"],
+        )
+    assert exc_info.value.code == SOURCE_DATA_NOT_READY
+    assert exc_info.value.code in FROZEN_ERROR_CODES
+    watermark_after = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_after is not None and watermark_after.note == "2024-04-26"
+    assert watermark_after.status == "completed"
+    skipped_cp = store.get_checkpoint("financial_pit", "ann:2024-04-26")
+    assert skipped_cp is not None and skipped_cp.status == "skipped"
+
+    # Restoring the source lets the retry complete and only then advance the watermark.
+    client.endpoint_errors.clear()
+    client.calls.clear()
+    report_retry = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+    assert all(step.status == "completed" for step in report_retry.steps)
+    watermark_retry = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_retry is not None and watermark_retry.note == "2024-04-29"
+
+
+def test_update_vip_allows_resumed_non_overlap_uncovered_day_and_advances_watermark(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    store.record_checkpoint(
+        "financial_pit",
+        "vip_ann_watermark",
+        status="completed",
+        source="tushare",
+        row_count=0,
+        note="2024-04-22",
+    )
+    store.record_checkpoint(
+        "financial_pit",
+        "ann:2024-04-23",
+        status="completed",
+        source="tushare",
+        row_count=0,
+    )
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    report = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    statuses = {step.checkpoint_key: step.status for step in report.steps}
+    assert statuses == {
+        "ann:2024-04-23": "resumed",
+        "ann:2024-04-24": "completed",
+        "ann:2024-04-25": "completed",
+        "ann:2024-04-26": "completed",
+        "ann:2024-04-27": "completed",
+        "ann:2024-04-28": "completed",
+        "ann:2024-04-29": "completed",
+    }
+    assert _ann_query_dates(client.calls) == {
+        "20240424",
+        "20240425",
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+    watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark is not None and watermark.note == "2024-04-29"
+
+
+def test_update_vip_fails_closed_when_no_previous_open_session_exists(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(date(2024, 4, 29), True)]))
+    client = FakeFinancialTushareClient()
+    client.trade_cal_rows = [{"exchange": "SSE", "cal_date": "20240429", "is_open": 1}]
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},
+            cfg,
+            date(2024, 4, 29),
+            datasets=["financial_pit"],
+        )
+    assert exc_info.value.code == CFG_INVALID
+    assert not any(name.startswith("income") for name, _ in client.calls)
+    assert store.get_checkpoint("financial_pit", "vip_ann_watermark") is None
 
 
 def test_malformed_flags_non_finite_and_stock_basic_ids_warn(
@@ -1381,6 +1942,293 @@ def test_malformed_flags_non_finite_and_stock_basic_ids_warn(
         "XSHG:600000:2024-01-01_2024-03-31"
     ]
     assert "malformed" in "\n".join(rec.message for rec in caplog.records)
+
+
+def test_by_ann_date_query_matrix_is_endpoint_safe_and_bounded() -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    df = source.fetch_financial_pit_by_ann_date(date(2020, 6, 18))
+
+    financial_calls = [
+        (name, kw) for name, kw in client.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    ]
+    assert len(financial_calls) == 14
+    counts = Counter(name for name, _ in financial_calls)
+    assert counts == {
+        "income_vip": 5,
+        "cashflow_vip": 5,
+        "balancesheet_vip": 3,
+        "fina_indicator_vip": 1,
+    }
+    for _name, kw in financial_calls:
+        assert "period" not in kw
+        assert "ts_code" not in kw
+        assert kw.get("ann_date") == "20200618" or kw.get("f_ann_date") == "20200618"
+        assert not ("ann_date" in kw and "f_ann_date" in kw)
+        assert kw.get("limit") == 100
+        assert kw.get("offset") == 0
+
+    income_calls = [kw for name, kw in financial_calls if name == "income_vip"]
+    assert {kw["report_type"] for kw in income_calls if "ann_date" in kw} == {
+        "1",
+        "4",
+        "5",
+    }
+    assert {kw["report_type"] for kw in income_calls if "f_ann_date" in kw} == {
+        "1",
+        "4",
+    }
+    cashflow_calls = [kw for name, kw in financial_calls if name == "cashflow_vip"]
+    assert {kw["report_type"] for kw in cashflow_calls if "ann_date" in kw} == {
+        "1",
+        "4",
+        "5",
+    }
+    assert {kw["report_type"] for kw in cashflow_calls if "f_ann_date" in kw} == {
+        "1",
+        "4",
+    }
+    balancesheet_calls = [
+        kw for name, kw in financial_calls if name == "balancesheet_vip"
+    ]
+    assert balancesheet_calls
+    assert all("f_ann_date" not in kw for kw in balancesheet_calls)
+    assert {kw["report_type"] for kw in balancesheet_calls} == {"1", "4", "5"}
+    fina_calls = [
+        kw for name, kw in financial_calls if name == "fina_indicator_vip"
+    ]
+    assert len(fina_calls) == 1
+    assert "f_ann_date" not in fina_calls[0]
+    assert "report_type" not in fina_calls[0]
+    assert fina_calls[0]["ann_date"] == "20200618"
+
+    late = df.loc[
+        (df["instrument_id"] == "XSHG:600518")
+        & (df["report_period_end"] == date(2018, 12, 31))
+    ]
+    income_rev = late.loc[
+        (late["statement"] == "income")
+        & (late["field"] == "revenue")
+        & (late["report_type"] == "1")
+    ]
+    assert len(income_rev) == 1
+    assert income_rev.iloc[0]["ann_date"] == date(2020, 6, 18)
+    assert income_rev.iloc[0]["value"] == pytest.approx(17_065_000_000.0)
+    cashflow_ocf = late.loc[
+        (late["statement"] == "cashflow")
+        & (late["field"] == "ocf")
+        & (late["report_type"] == "1")
+    ]
+    assert len(cashflow_ocf) == 1
+    assert cashflow_ocf.iloc[0]["ann_date"] == date(2020, 6, 18)
+    assert cashflow_ocf.iloc[0]["value"] == pytest.approx(123_000_000.0)
+
+
+def test_financial_query_validator_rejects_rt5_f_ann_before_client_call() -> None:
+    from qw.data.sources.tushare import FINANCIAL_STATEMENT_CAPABILITIES
+
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    for statement in ("income", "cashflow"):
+        capability = next(
+            cap
+            for cap in FINANCIAL_STATEMENT_CAPABILITIES
+            if cap.statement == statement
+        )
+        with pytest.raises(QuantError) as exc_info:
+            source._fetch_financial_statement_records(
+                capability,
+                vip=True,
+                report_type="5",
+                filters={"f_ann_date": "20240430"},
+            )
+        assert exc_info.value.code == CFG_INVALID
+    assert client.calls == []
+
+
+def test_f_ann_only_income_and_cashflow_enter_canonical_without_duplicate_pks(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical(
+        "trade_cal",
+        _trade_cal_df([(date(2020, 6, 17), True), (date(2020, 6, 18), True)]),
+    )
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2020, 6, 18),
+        datasets=["financial_pit"],
+    )
+    canonical = store.read_canonical("financial_pit")
+    late = canonical.loc[
+        (canonical["instrument_id"] == "XSHG:600518")
+        & (canonical["report_period_end"] == date(2018, 12, 31))
+        & (canonical["ann_date"] == date(2020, 6, 18))
+    ]
+    income_rev = late.loc[
+        (late["statement"] == "income")
+        & (late["field"] == "revenue")
+        & (late["report_type"] == "1")
+    ]
+    assert len(income_rev) == 1
+    assert income_rev.iloc[0]["value"] == pytest.approx(17_065_000_000.0)
+    cashflow_ocf = late.loc[
+        (late["statement"] == "cashflow")
+        & (late["field"] == "ocf")
+        & (late["report_type"] == "1")
+    ]
+    assert len(cashflow_ocf) == 1
+    assert cashflow_ocf.iloc[0]["value"] == pytest.approx(123_000_000.0)
+    pk_cols = ["instrument_id", "field", "report_period", "ann_date", "update_flag"]
+    assert not canonical.duplicated(subset=pk_cols).any()
+
+
+def test_balancesheet_f_ann_only_restatement_recovered_via_period_and_symbol_sync(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    # Daily ann-date filtering cannot reach balancesheet f_ann-only restatements.
+    day_df = source.fetch_financial_pit_by_ann_date(date(2021, 10, 30))
+    bs_calls = [kw for name, kw in client.calls if name == "balancesheet_vip"]
+    assert bs_calls and all("f_ann_date" not in kw for kw in bs_calls)
+    assert day_df.loc[
+        (day_df["statement"] == "balancesheet")
+        & (day_df["instrument_id"] == "XSHG:600518")
+    ].empty
+
+    # VIP period sync safely repairs it without sending f_ann_date to balancesheet.
+    store_period = DataStore(tmp_path / "period", sources_config=cfg)
+    client.calls.clear()
+    sync(
+        store_period,
+        {"tushare": source},
+        cfg,
+        date(2021, 1, 1),
+        date(2021, 3, 31),
+        datasets=["financial_pit"],
+    )
+    canonical_period = store_period.read_canonical("financial_pit")
+    repaired = canonical_period.loc[
+        (canonical_period["instrument_id"] == "XSHG:600518")
+        & (canonical_period["statement"] == "balancesheet")
+        & (canonical_period["report_period_end"] == date(2021, 3, 31))
+        & (canonical_period["update_flag"] == 1)
+        & (canonical_period["field"] == "total_assets")
+    ]
+    assert len(repaired) == 1
+    assert repaired.iloc[0]["ann_date"] == date(2021, 10, 30)
+    assert repaired.iloc[0]["value"] == pytest.approx(32_789_000_000.0)
+    period_calls = [
+        (name, kw) for name, kw in client.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    ]
+    assert period_calls
+    assert all(
+        "f_ann_date" not in kw
+        for name, kw in period_calls
+        if name.startswith("balancesheet")
+    )
+    assert all(
+        kw.get("limit") == 100
+        and (
+            "period" in kw
+            or "ann_date" in kw
+            or "f_ann_date" in kw
+            or "ts_code" in kw
+        )
+        for _, kw in period_calls
+    )
+
+    # by_symbol sync also repairs the same row with a ts_code-filtered query.
+    store_symbol = DataStore(tmp_path / "symbol", sources_config=cfg)
+    client_symbol = FakeFinancialTushareClient()
+    source_symbol = TushareSource(client=client_symbol, financial_batch_mode="by_symbol")
+    sync(
+        store_symbol,
+        {"tushare": source_symbol},
+        cfg,
+        date(2021, 1, 1),
+        date(2021, 3, 31),
+        datasets=["financial_pit"],
+        instruments=["600518.SH"],
+    )
+    canonical_symbol = store_symbol.read_canonical("financial_pit")
+    repaired_symbol = canonical_symbol.loc[
+        (canonical_symbol["instrument_id"] == "XSHG:600518")
+        & (canonical_symbol["statement"] == "balancesheet")
+        & (canonical_symbol["report_period_end"] == date(2021, 3, 31))
+        & (canonical_symbol["update_flag"] == 1)
+        & (canonical_symbol["field"] == "total_assets")
+    ]
+    assert len(repaired_symbol) == 1
+    assert repaired_symbol.iloc[0]["ann_date"] == date(2021, 10, 30)
+    symbol_calls = [
+        (name, kw) for name, kw in client_symbol.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    ]
+    assert symbol_calls
+    assert all(
+        "f_ann_date" not in kw
+        for name, kw in symbol_calls
+        if name.startswith("balancesheet")
+    )
+    assert all("ts_code" in kw and kw.get("limit") == 100 for _, kw in symbol_calls)
+
+
+def test_vip_update_query_counts_are_bounded_for_single_day_and_overlap(
+    tmp_path: Path,
+) -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    source.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
+    single_counts = Counter(
+        name for name, _ in client.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    )
+    assert single_counts == {
+        "income_vip": 5,
+        "cashflow_vip": 5,
+        "balancesheet_vip": 3,
+        "fina_indicator_vip": 1,
+    }
+    assert sum(single_counts.values()) == 14
+
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    overlap_client = FakeFinancialTushareClient()
+    overlap_source = TushareSource(client=overlap_client, financial_batch_mode="vip")
+    update(
+        store,
+        {"tushare": overlap_source},
+        cfg,
+        date(2024, 4, 26),
+        datasets=["financial_pit"],
+    )
+    overlap_client.calls.clear()
+    update(
+        store,
+        {"tushare": overlap_source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    overlap_counts = Counter(
+        name for name, _ in overlap_client.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    )
+    assert overlap_counts == {
+        "income_vip": 20,
+        "cashflow_vip": 20,
+        "balancesheet_vip": 12,
+        "fina_indicator_vip": 4,
+    }
+    assert sum(overlap_counts.values()) == 56
 
 
 # ---------------------------------------------------------------------------

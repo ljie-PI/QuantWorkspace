@@ -39,6 +39,7 @@ _BY_DATE_DATASETS: tuple[str, ...] = (
 )
 _FINANCIAL_DATASET: str = "financial_pit"
 _VIP_ANN_WATERMARK_KEY: str = "vip_ann_watermark"
+_TRADE_CAL_LOOKBACK_DAYS: int = 45
 _ALL_SYNC_DATASETS: tuple[str, ...] = (
     "trade_cal",
     *_STATIC_DATASETS,
@@ -122,6 +123,17 @@ def _natural_days_after(start_exclusive: date, end_inclusive: date) -> list[date
         return []
     days: list[date] = []
     cursor = start_exclusive + timedelta(days=1)
+    while cursor <= end_inclusive:
+        days.append(cursor)
+        cursor += timedelta(days=1)
+    return days
+
+
+def _natural_days_inclusive(start_inclusive: date, end_inclusive: date) -> list[date]:
+    if start_inclusive > end_inclusive:
+        return []
+    days: list[date] = []
+    cursor = start_inclusive
     while cursor <= end_inclusive:
         days.append(cursor)
         cursor += timedelta(days=1)
@@ -771,41 +783,47 @@ class DataSyncer:
                 )
                 watermark = None
 
-        if watermark is not None:
-            start_exclusive = watermark
-        else:
+        previous_open = self._previous_open_session(trade_date, cal_map)
+        if previous_open is None and "trade_cal" in self.sources_config.datasets:
+            lookback_start = trade_date - timedelta(days=_TRADE_CAL_LOOKBACK_DAYS)
+            lookback_key = (
+                f"lookback:{lookback_start.isoformat()}_{trade_date.isoformat()}"
+            )
+            lookback_step = self._run_routed_step(
+                dataset="trade_cal",
+                checkpoint_key=lookback_key,
+                raw_key=_safe_raw_key(lookback_key),
+                fetcher=lambda src: src.fetch_trade_cal(lookback_start, trade_date),
+                resume=False,
+                fill_missing_from_fallback=fill_missing_from_fallback,
+            )
+            report.steps.append(lookback_step)
+            refreshed_cal = self._read_trade_cal_status()
+            if refreshed_cal is not None:
+                cal_map = refreshed_cal
             previous_open = self._previous_open_session(trade_date, cal_map)
-            if previous_open is None and "trade_cal" in self.sources_config.datasets:
-                lookback_start = trade_date - timedelta(days=30)
-                lookback_key = (
-                    f"lookback:{lookback_start.isoformat()}_{trade_date.isoformat()}"
-                )
-                lookback_step = self._run_routed_step(
-                    dataset="trade_cal",
-                    checkpoint_key=lookback_key,
-                    raw_key=_safe_raw_key(lookback_key),
-                    fetcher=lambda src: src.fetch_trade_cal(lookback_start, trade_date),
-                    resume=False,
-                    fill_missing_from_fallback=fill_missing_from_fallback,
-                )
-                report.steps.append(lookback_step)
-                refreshed_cal = self._read_trade_cal_status()
-                if refreshed_cal is not None:
-                    cal_map = refreshed_cal
-                previous_open = self._previous_open_session(trade_date, cal_map)
-            if previous_open is not None:
-                start_exclusive = previous_open
-            else:
-                logger.warning(
-                    "financial_pit VIP update found no prior open session before %s "
-                    "after trade_cal lookback; falling back to target natural day only",
-                    trade_date.isoformat(),
-                )
-                start_exclusive = trade_date - timedelta(days=1)
+        if previous_open is None:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    "financial_pit VIP update requires a prior open session before "
+                    f"{trade_date.isoformat()} to enforce the overlap completeness "
+                    "invariant; refresh trade_cal covering the lookback window first"
+                ),
+                details={
+                    "trade_date": trade_date.isoformat(),
+                    "lookback_days": _TRADE_CAL_LOOKBACK_DAYS,
+                    "calendar_available": bool(cal_map),
+                },
+            )
 
-        days = _natural_days_after(start_exclusive, trade_date)
+        overlap_days = set(_natural_days_inclusive(previous_open, trade_date))
+        uncovered_days = (
+            _natural_days_after(watermark, trade_date) if watermark is not None else []
+        )
+        required_days = sorted(overlap_days | set(uncovered_days))
         day_row_total = 0
-        for day in days:
+        for day in required_days:
             ann_key = f"ann:{day.isoformat()}"
 
             def _fetch_ann(src: DataSource, target_day: date = day) -> pd.DataFrame:
@@ -813,15 +831,38 @@ class DataSyncer:
                     FinancialPitDataSource, src
                 ).fetch_financial_pit_by_ann_date(target_day)
 
+            in_overlap = day in overlap_days
             step = self._run_routed_step(
                 dataset=_FINANCIAL_DATASET,
                 checkpoint_key=ann_key,
                 raw_key=_safe_raw_key(ann_key),
                 fetcher=_fetch_ann,
-                resume=True,
+                # The overlap band is always re-fetched so completed ann:* checkpoints
+                # cannot hide late announcements; only genuinely new uncovered days
+                # outside the overlap band may reuse resumable checkpoints.
+                resume=not in_overlap,
                 fill_missing_from_fallback=fill_missing_from_fallback,
             )
             report.steps.append(step)
+            allowed_statuses = {"completed"} if in_overlap else {"completed", "resumed"}
+            if step.status not in allowed_statuses:
+                raise QuantError(
+                    code=SOURCE_DATA_NOT_READY,
+                    message=(
+                        "financial_pit VIP update cannot advance watermark: required day "
+                        f"{day.isoformat()} returned non-acceptable status {step.status!r}; "
+                        "missing_policy skips are not allowed for required financial days"
+                    ),
+                    details={
+                        "trade_date": trade_date.isoformat(),
+                        "required_day": day.isoformat(),
+                        "checkpoint_key": ann_key,
+                        "status": step.status,
+                        "overlap": in_overlap,
+                        "allowed_statuses": sorted(allowed_statuses),
+                        "watermark": watermark.isoformat() if watermark is not None else None,
+                    },
+                )
             day_row_total += step.row_count
 
         if watermark is None or trade_date > watermark:

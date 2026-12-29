@@ -113,16 +113,66 @@ _DIVIDEND_FIELDS = (
 )
 
 _FINANCIAL_PAGE_SIZE = 100
-_FINANCIAL_REPORT_TYPES: tuple[str, ...] = ("1", "4", "5")
 _REPORT_TYPE_PRIORITY: dict[str, int] = {"4": 3, "1": 2, "5": 1}
 _STANDARD_QUARTER_ENDS: frozenset[tuple[int, int]] = frozenset(
     {(3, 31), (6, 30), (9, 30), (12, 31)}
 )
-_FINANCIAL_STATEMENTS: tuple[str, ...] = (
-    "income",
-    "balancesheet",
-    "cashflow",
-    "fina_indicator",
+@dataclass(frozen=True)
+class FinancialStatementCapability:
+    """Declarative Tushare financial statement input contract."""
+
+    statement: str
+    supports_ann_date: bool
+    supports_f_ann_date: bool
+    supports_period: bool
+    report_types: tuple[str, ...]
+    f_ann_date_report_types: tuple[str, ...] = ()
+
+    @property
+    def supports_report_type(self) -> bool:
+        return bool(self.report_types)
+
+    def endpoint(self, *, vip: bool) -> str:
+        return f"{self.statement}_vip" if vip else self.statement
+
+
+FINANCIAL_STATEMENT_CAPABILITIES: tuple[FinancialStatementCapability, ...] = (
+    FinancialStatementCapability(
+        statement="income",
+        supports_ann_date=True,
+        supports_f_ann_date=True,
+        supports_period=True,
+        report_types=("1", "4", "5"),
+        f_ann_date_report_types=("1", "4"),
+    ),
+    FinancialStatementCapability(
+        statement="balancesheet",
+        supports_ann_date=True,
+        supports_f_ann_date=False,
+        supports_period=True,
+        report_types=("1", "4", "5"),
+        f_ann_date_report_types=(),
+    ),
+    FinancialStatementCapability(
+        statement="cashflow",
+        supports_ann_date=True,
+        supports_f_ann_date=True,
+        supports_period=True,
+        report_types=("1", "4", "5"),
+        f_ann_date_report_types=("1", "4"),
+    ),
+    FinancialStatementCapability(
+        statement="fina_indicator",
+        supports_ann_date=True,
+        supports_f_ann_date=False,
+        supports_period=True,
+        report_types=(),
+        f_ann_date_report_types=(),
+    ),
+)
+
+_FINANCIAL_STATEMENTS: tuple[str, ...] = tuple(
+    capability.statement for capability in FINANCIAL_STATEMENT_CAPABILITIES
 )
 
 
@@ -1123,13 +1173,102 @@ class TushareSource:
         self._resolved_financial_mode = "vip"
         return "vip"
 
-    def _fetch_financial_endpoint_records(
+    def _validate_financial_query(
         self,
-        endpoint: str,
+        capability: FinancialStatementCapability,
         *,
         report_type: str | None,
         filters: dict[str, Any],
+    ) -> None:
+        unexpected_filters = set(filters) - {"ts_code", "ann_date", "f_ann_date", "period"}
+        if unexpected_filters:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    f"unexpected financial_pit filter(s) for {capability.statement!r}: "
+                    f"{sorted(unexpected_filters)}"
+                ),
+                details={
+                    "statement": capability.statement,
+                    "unexpected_filters": sorted(unexpected_filters),
+                },
+            )
+        if "ann_date" in filters and not capability.supports_ann_date:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"financial statement {capability.statement!r} does not support ann_date",
+                details={"statement": capability.statement, "filter": "ann_date"},
+            )
+        if "f_ann_date" in filters and not capability.supports_f_ann_date:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    f"financial statement {capability.statement!r} does not support "
+                    "f_ann_date input"
+                ),
+                details={"statement": capability.statement, "filter": "f_ann_date"},
+            )
+        if "f_ann_date" in filters and (
+            report_type is None
+            or report_type not in capability.f_ann_date_report_types
+        ):
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    f"financial statement {capability.statement!r} does not allow "
+                    f"f_ann_date input for report_type {report_type!r}"
+                ),
+                details={
+                    "statement": capability.statement,
+                    "filter": "f_ann_date",
+                    "report_type": report_type,
+                    "supported_f_ann_date_report_types": list(
+                        capability.f_ann_date_report_types
+                    ),
+                },
+            )
+        if "period" in filters and not capability.supports_period:
+            raise QuantError(
+                code=CFG_INVALID,
+                message=f"financial statement {capability.statement!r} does not support period",
+                details={"statement": capability.statement, "filter": "period"},
+            )
+        if report_type is not None:
+            if not capability.supports_report_type:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=(
+                        f"financial statement {capability.statement!r} does not support "
+                        "report_type input"
+                    ),
+                    details={"statement": capability.statement, "report_type": report_type},
+                )
+            if report_type not in capability.report_types:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=(
+                        f"report_type {report_type!r} is not supported for financial "
+                        f"statement {capability.statement!r}"
+                    ),
+                    details={
+                        "statement": capability.statement,
+                        "report_type": report_type,
+                        "supported_report_types": list(capability.report_types),
+                    },
+                )
+
+    def _fetch_financial_statement_records(
+        self,
+        capability: FinancialStatementCapability,
+        *,
+        vip: bool,
+        report_type: str | None,
+        filters: dict[str, Any],
     ) -> list[dict[str, Any]]:
+        self._validate_financial_query(
+            capability, report_type=report_type, filters=filters
+        )
+        endpoint = capability.endpoint(vip=vip)
         kwargs = dict(filters)
         if report_type is not None:
             kwargs["report_type"] = report_type
@@ -1163,23 +1302,59 @@ class TushareSource:
         filters: dict[str, Any],
     ) -> list[tuple[str, dict[str, Any], str | None]]:
         records: list[tuple[str, dict[str, Any], str | None]] = []
-        for statement in _FINANCIAL_STATEMENTS:
-            endpoint = f"{statement}_vip" if vip else statement
-            if statement == "fina_indicator":
-                recs = self._fetch_financial_endpoint_records(
-                    endpoint,
-                    report_type=None,
+        for capability in FINANCIAL_STATEMENT_CAPABILITIES:
+            query_report_types: tuple[str | None, ...] = (
+                capability.report_types if capability.report_types else (None,)
+            )
+            for report_type in query_report_types:
+                recs = self._fetch_financial_statement_records(
+                    capability,
+                    vip=vip,
+                    report_type=report_type,
                     filters=filters,
                 )
-                records.extend((statement, rec, None) for rec in recs)
-            else:
-                for report_type in _FINANCIAL_REPORT_TYPES:
-                    recs = self._fetch_financial_endpoint_records(
-                        endpoint,
+                records.extend(
+                    (capability.statement, rec, report_type) for rec in recs
+                )
+        return records
+
+    def _collect_financial_records_by_ann_date(
+        self,
+        *,
+        vip: bool,
+        target: date,
+    ) -> list[tuple[str, dict[str, Any], str | None]]:
+        target_text = fmt_date(target)
+        records: list[tuple[str, dict[str, Any], str | None]] = []
+        for capability in FINANCIAL_STATEMENT_CAPABILITIES:
+            query_report_types: tuple[str | None, ...] = (
+                capability.report_types if capability.report_types else (None,)
+            )
+            for report_type in query_report_types:
+                ann_recs = self._fetch_financial_statement_records(
+                    capability,
+                    vip=vip,
+                    report_type=report_type,
+                    filters={"ann_date": target_text},
+                )
+                records.extend(
+                    (capability.statement, rec, report_type) for rec in ann_recs
+                )
+                if (
+                    report_type is not None
+                    and capability.supports_f_ann_date
+                    and report_type in capability.f_ann_date_report_types
+                ):
+                    f_ann_records = self._fetch_financial_statement_records(
+                        capability,
+                        vip=vip,
                         report_type=report_type,
-                        filters=filters,
+                        filters={"f_ann_date": target_text},
                     )
-                    records.extend((statement, rec, report_type) for rec in recs)
+                    records.extend(
+                        (capability.statement, rec, report_type)
+                        for rec in f_ann_records
+                    )
         return records
 
     def _normalize_financial_pit_rows(
@@ -1433,14 +1608,19 @@ class TushareSource:
         date_field: Literal["period", "ann_date"],
         target: date,
     ) -> pd.DataFrame:
-        filters: dict[str, Any] = {date_field: fmt_date(target)}
-        records = self._collect_financial_records(vip=True, filters=filters)
         filtered: list[tuple[str, dict[str, Any], str | None]] = []
-        for statement, rec, rt in records:
-            if date_field == "period":
+        if date_field == "period":
+            records = self._collect_financial_records(
+                vip=True, filters={"period": fmt_date(target)}
+            )
+            for statement, rec, rt in records:
                 if _parse_financial_date(rec.get("end_date")) == target:
                     filtered.append((statement, rec, rt))
-            else:
+        else:
+            records = self._collect_financial_records_by_ann_date(
+                vip=True, target=target
+            )
+            for statement, rec, rt in records:
                 ann_raw = _parse_financial_date(rec.get("ann_date"))
                 f_ann_raw = _parse_financial_date(rec.get("f_ann_date"))
                 if ann_raw == target or f_ann_raw == target:
