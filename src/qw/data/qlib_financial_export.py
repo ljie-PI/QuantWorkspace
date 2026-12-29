@@ -16,7 +16,7 @@ import struct
 import uuid
 from bisect import bisect_right
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, cast, get_args
@@ -94,6 +94,27 @@ class QlibFinancialExportResult:
     files_written: list[Path]
 
 
+@dataclass(frozen=True)
+class PreparedFinancialExport:
+    """Pure in-memory validated/prepared Qlib financial export ready for disk writing."""
+
+    as_of_date: date
+    ann_date_shift_sessions: int
+    instrument_count: int
+    series_count: int
+    record_count: int
+    series_metadata: dict[str, FinancialSeriesMetadata]
+    _active_inst_ids: tuple[str, ...] = field(repr=False)
+    _symbol_map: dict[str, tuple[str, str]] = field(repr=False)
+    _serialized_by_inst: dict[str, tuple[tuple[str, bytes, bytes, int], ...]] = field(
+        repr=False
+    )
+
+    @property
+    def has_exportable_records(self) -> bool:
+        return self.instrument_count > 0 and self.series_count > 0
+
+
 class _DedupCandidate(NamedTuple):
     update_flag: int
     ann_date: date
@@ -126,8 +147,8 @@ def _resolve_exported_at(now_fn: Callable[[], datetime] | None) -> datetime:
     return raw_now.astimezone(SHANGHAI_TZ)
 
 
-def _validate_shift_sessions(value: int) -> int:
-    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+def validate_ann_date_shift_sessions(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise QuantError(
             code=CFG_INVALID,
             message=(
@@ -548,7 +569,9 @@ def _prune_stale_financial_entries(
             child.unlink()
 
 
-def _remove_financial_dir(financial_root: Path) -> None:
+def remove_financial_dir(financial_dir: Path | str) -> None:
+    """Remove a Qlib ``financial/`` directory (or stray file) if present."""
+    financial_root = Path(financial_dir)
     if not financial_root.exists():
         return
     if financial_root.is_dir():
@@ -557,29 +580,23 @@ def _remove_financial_dir(financial_root: Path) -> None:
         financial_root.unlink()
 
 
-def export_qlib_financial(
+def prepare_qlib_financial_export(
     store: DataStore,
-    output_dir: Path | str,
     *,
     as_of_date: date,
     ann_date_shift_sessions: int = 1,
     calendar: TradingCalendar | None = None,
-    now_fn: Callable[[], datetime] | None = None,
-) -> QlibFinancialExportResult:
-    """Export canonical ``financial_pit`` records to Qlib native ``financial/`` binaries.
+) -> PreparedFinancialExport:
+    """Prepare a Qlib financial PIT export purely in memory (zero disk mutation).
 
-    Strictly zero ``pyqlib`` dependency. Reads ALL historical ``financial_pit`` rows with
-    ``report_period_end <= as_of_date`` (never truncated by any start date), shifts each
-    disclosure ``ann_date`` conservatively along the trading calendar to ``effective_date``,
-    excludes any row with ``effective_date > as_of_date`` or past calendar end, and runs
-    the strict atomic-batch PIT state machine for ``flow_ytd`` single-quarter and TTM series.
+    Reads ALL historical ``financial_pit`` rows with ``report_period_end <= as_of_date``
+    (never truncated by any start date), validates and shifts each disclosure ``ann_date``
+    conservatively along the trading calendar to ``effective_date``, excludes rows with
+    ``effective_date > as_of_date`` or past calendar end, runs the strict atomic-batch PIT
+    state machine for ``flow_ytd`` single-quarter/TTM series, and pre-serializes binaries.
     """
     validate_date(as_of_date, label="as_of_date")
-    shift_sessions = _validate_shift_sessions(ann_date_shift_sessions)
-    exported_at = _resolve_exported_at(now_fn)
-
-    out_root = Path(output_dir)
-    financial_root = out_root / "financial"
+    shift_sessions = validate_ann_date_shift_sessions(ann_date_shift_sessions)
 
     open_dates: list[date] = (
         _load_open_dates(store, calendar) if shift_sessions > 0 else []
@@ -869,13 +886,68 @@ def export_qlib_financial(
     )
 
     if not active_inst_ids:
-        _remove_financial_dir(financial_root)
+        return PreparedFinancialExport(
+            as_of_date=as_of_date,
+            ann_date_shift_sessions=shift_sessions,
+            instrument_count=0,
+            series_count=0,
+            record_count=0,
+            series_metadata={},
+            _active_inst_ids=(),
+            _symbol_map={},
+            _serialized_by_inst={},
+        )
+
+    # Pre-serialize all payloads completely in memory so any overflow fails before disk I/O
+    serialized_by_inst: dict[str, tuple[tuple[str, bytes, bytes, int], ...]] = {}
+    total_series = 0
+    total_records = 0
+    for inst_id in active_inst_ids:
+        entries: list[tuple[str, bytes, bytes, int]] = []
+        for output_field in sorted(series_by_inst[inst_id]):
+            recs = series_by_inst[inst_id][output_field]
+            data_bytes, index_bytes = _serialize_pit_series(recs)
+            entries.append((output_field, data_bytes, index_bytes, len(recs)))
+            total_series += 1
+            total_records += len(recs)
+        serialized_by_inst[inst_id] = tuple(entries)
+
+    ordered_metadata = {k: series_metadata[k] for k in sorted(series_metadata)}
+    return PreparedFinancialExport(
+        as_of_date=as_of_date,
+        ann_date_shift_sessions=shift_sessions,
+        instrument_count=len(active_inst_ids),
+        series_count=total_series,
+        record_count=total_records,
+        series_metadata=ordered_metadata,
+        _active_inst_ids=tuple(active_inst_ids),
+        _symbol_map=dict(symbol_map),
+        _serialized_by_inst=serialized_by_inst,
+    )
+
+
+def write_qlib_financial_export(
+    prepared: PreparedFinancialExport,
+    output_dir: Path | str,
+    *,
+    exported_at: datetime | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> QlibFinancialExportResult:
+    """Persist a ``PreparedFinancialExport`` to Qlib ``financial/`` binaries atomically."""
+    timestamp = (
+        exported_at if exported_at is not None else _resolve_exported_at(now_fn)
+    )
+    out_root = Path(output_dir)
+    financial_root = out_root / "financial"
+
+    if not prepared.has_exportable_records:
+        remove_financial_dir(financial_root)
         return QlibFinancialExportResult(
             output_dir=out_root,
             financial_dir=financial_root,
-            as_of_date=as_of_date,
-            exported_at=exported_at,
-            ann_date_shift_sessions=shift_sessions,
+            as_of_date=prepared.as_of_date,
+            exported_at=timestamp,
+            ann_date_shift_sessions=prepared.ann_date_shift_sessions,
             instrument_count=0,
             series_count=0,
             record_count=0,
@@ -883,28 +955,17 @@ def export_qlib_financial(
             files_written=[],
         )
 
-    # Pre-serialize all payloads before touching disk so any overflow fails cleanly
-    serialized_by_inst: dict[str, list[tuple[str, bytes, bytes, int]]] = {}
-    for inst_id in active_inst_ids:
-        entries: list[tuple[str, bytes, bytes, int]] = []
-        for output_field in sorted(series_by_inst[inst_id]):
-            recs = series_by_inst[inst_id][output_field]
-            data_bytes, index_bytes = _serialize_pit_series(recs)
-            entries.append((output_field, data_bytes, index_bytes, len(recs)))
-        serialized_by_inst[inst_id] = entries
-
-    # Atomically write all .data and .index files
     files_written: list[Path] = []
     expected_files_by_dir: dict[str, frozenset[str]] = {}
-    total_series = 0
-    total_records = 0
 
-    for inst_id in active_inst_ids:
-        _, lower_dir = symbol_map[inst_id]
+    for inst_id in prepared._active_inst_ids:
+        _, lower_dir = prepared._symbol_map[inst_id]
         sym_dir = _ensure_exact_lowercase_dir(financial_root, lower_dir)
         expected_names: set[str] = set()
 
-        for output_field, data_bytes, index_bytes, rec_len in serialized_by_inst[inst_id]:
+        for output_field, data_bytes, index_bytes, _rec_len in prepared._serialized_by_inst[
+            inst_id
+        ]:
             data_name = f"{output_field}.data"
             index_name = f"{output_field}.index"
             data_path = _atomic_write_bytes(data_bytes, sym_dir / data_name)
@@ -913,26 +974,56 @@ def export_qlib_financial(
             files_written.append(index_path)
             expected_names.add(data_name)
             expected_names.add(index_name)
-            total_series += 1
-            total_records += rec_len
 
         expected_files_by_dir[lower_dir] = frozenset(expected_names)
 
     # Prune stale symbol directories & extraneous files after all new binaries succeed
     _prune_stale_financial_entries(financial_root, expected_files_by_dir)
 
-    ordered_metadata = {k: series_metadata[k] for k in sorted(series_metadata)}
     return QlibFinancialExportResult(
         output_dir=out_root,
         financial_dir=financial_root,
-        as_of_date=as_of_date,
-        exported_at=exported_at,
-        ann_date_shift_sessions=shift_sessions,
-        instrument_count=len(active_inst_ids),
-        series_count=total_series,
-        record_count=total_records,
-        series_metadata=ordered_metadata,
+        as_of_date=prepared.as_of_date,
+        exported_at=timestamp,
+        ann_date_shift_sessions=prepared.ann_date_shift_sessions,
+        instrument_count=prepared.instrument_count,
+        series_count=prepared.series_count,
+        record_count=prepared.record_count,
+        series_metadata=dict(prepared.series_metadata),
         files_written=files_written,
+    )
+
+
+def export_qlib_financial(
+    store: DataStore,
+    output_dir: Path | str,
+    *,
+    as_of_date: date,
+    ann_date_shift_sessions: int = 1,
+    calendar: TradingCalendar | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> QlibFinancialExportResult:
+    """Export canonical ``financial_pit`` records to Qlib native ``financial/`` binaries.
+
+    Strictly zero ``pyqlib`` dependency. Reads ALL historical ``financial_pit`` rows with
+    ``report_period_end <= as_of_date`` (never truncated by any start date), shifts each
+    disclosure ``ann_date`` conservatively along the trading calendar to ``effective_date``,
+    excludes any row with ``effective_date > as_of_date`` or past calendar end, and runs
+    the strict atomic-batch PIT state machine for ``flow_ytd`` single-quarter and TTM series.
+    """
+    validate_date(as_of_date, label="as_of_date")
+    validate_ann_date_shift_sessions(ann_date_shift_sessions)
+    exported_at = _resolve_exported_at(now_fn)
+    prepared = prepare_qlib_financial_export(
+        store,
+        as_of_date=as_of_date,
+        ann_date_shift_sessions=ann_date_shift_sessions,
+        calendar=calendar,
+    )
+    return write_qlib_financial_export(
+        prepared,
+        output_dir,
+        exported_at=exported_at,
     )
 
 
@@ -940,10 +1031,15 @@ __all__ = [
     "FinancialSeriesDerivation",
     "FinancialSeriesMetadata",
     "PER_SHARE_RAW_WARNING",
+    "PreparedFinancialExport",
     "QLIB_PIT_DATA_FORMAT",
     "QLIB_PIT_INDEX_FORMAT",
     "QLIB_PIT_NA_INDEX",
     "QLIB_PIT_RECORD_SIZE",
     "QlibFinancialExportResult",
     "export_qlib_financial",
+    "prepare_qlib_financial_export",
+    "remove_financial_dir",
+    "validate_ann_date_shift_sessions",
+    "write_qlib_financial_export",
 ]

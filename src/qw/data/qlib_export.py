@@ -29,8 +29,12 @@ from qw.data._pit_helpers import (
 from qw.data.adjust import compute_pit_adjusted_bars
 from qw.data.qlib_financial_export import (
     FinancialSeriesMetadata,
+    PreparedFinancialExport,
     QlibFinancialExportResult,
-    export_qlib_financial,
+    prepare_qlib_financial_export,
+    remove_financial_dir,
+    validate_ann_date_shift_sessions,
+    write_qlib_financial_export,
 )
 from qw.data.store import DataStore
 from qw.data.universe import UniversePolicy, build_universe
@@ -605,33 +609,6 @@ def _prune_stale_feature_entries(
             child.unlink()
 
 
-def _validate_ann_date_shift_sessions(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise QuantError(
-            code=CFG_INVALID,
-            message=(
-                "ann_date_shift_sessions must be a non-negative integer (not bool), "
-                f"got {value!r}"
-            ),
-            details={"ann_date_shift_sessions": repr(value)},
-        )
-    return value
-
-
-def _has_exportable_financial_rows(
-    financial_df: Any,
-    *,
-    resolved_end: date,
-) -> bool:
-    if financial_df.empty:
-        return False
-    for rec in financial_df.to_dict(orient="records"):
-        ann_date = coerce_optional_date(rec.get("ann_date"))
-        if ann_date is not None and ann_date <= resolved_end:
-            return True
-    return False
-
-
 def _enforce_financial_layer1_quality_gate(
     store: DataStore,
     *,
@@ -711,16 +688,6 @@ def _enforce_financial_layer1_quality_gate(
                 "status": selected_status,
             },
         )
-
-
-def _remove_stale_financial_dir(out_root: Path) -> None:
-    financial_root = out_root / "financial"
-    if not financial_root.exists():
-        return
-    if financial_root.is_dir():
-        shutil.rmtree(financial_root)
-    else:
-        financial_root.unlink()
 
 
 def _enforce_layer1_quality_gate(
@@ -831,7 +798,7 @@ def export_qlib(
     Strictly zero ``pyqlib`` dependency: binary feature files are written directly as
     little-endian float32 (``<f4``) with element ``0`` holding the 0-based calendar start index.
     """
-    _validate_ann_date_shift_sessions(ann_date_shift_sessions)
+    validate_ann_date_shift_sessions(ann_date_shift_sessions)
     out_root = Path(output_dir)
     exported_at = _resolve_exported_at(now_fn)
     cal = (
@@ -871,17 +838,19 @@ def export_qlib(
         require_qa_passed=require_qa_passed,
     )
 
-    # Financial PIT Layer 1 gate: only when financial export is included and canonical
-    # financial_pit has at least one exportable (ann_date <= resolved_end) row. Executes
-    # before ANY mutation to out_root, mirroring the market-data gate.
-    has_exportable_financial = False
+    # Financial PIT preparation/validation runs BEFORE the financial QA gate: rows are
+    # loaded, validated, disclosure-shifted and filtered by full-history/calendar cutoffs
+    # in memory. Only actual exportable records trigger the financial QA gate, and invalid
+    # rows (e.g. null ann_date) fail loudly before any output_dir mutation.
+    prepared_financial: PreparedFinancialExport | None = None
     if include_financial:
-        financial_df = store.read_canonical("financial_pit", end_date=resolved_end)
-        has_exportable_financial = _has_exportable_financial_rows(
-            financial_df,
-            resolved_end=resolved_end,
+        prepared_financial = prepare_qlib_financial_export(
+            store,
+            as_of_date=resolved_end,
+            ann_date_shift_sessions=ann_date_shift_sessions,
+            calendar=cal,
         )
-        if has_exportable_financial:
+        if prepared_financial.has_exportable_records:
             _enforce_financial_layer1_quality_gate(
                 store,
                 resolved_end=resolved_end,
@@ -1094,20 +1063,15 @@ def export_qlib(
                 active_policy.min_listed_sessions,
             )
 
-    # Financial PIT export runs after ALL daily in-memory validation and gates, but before
-    # writing daily pieces (the financial exporter validates all rows before touching disk).
+    # Financial PIT export reuses the already prepared/validated in-memory payload after
+    # ALL daily in-memory validation and gates, before writing daily pieces.
     financial_result: QlibFinancialExportResult | None = None
-    if include_financial and has_exportable_financial:
-        financial_result = export_qlib_financial(
-            store,
+    if prepared_financial is not None and prepared_financial.has_exportable_records:
+        financial_result = write_qlib_financial_export(
+            prepared_financial,
             out_root,
-            as_of_date=resolved_end,
-            ann_date_shift_sessions=ann_date_shift_sessions,
-            calendar=cal,
-            now_fn=now_fn,
+            exported_at=exported_at,
         )
-        if financial_result.instrument_count == 0:
-            _remove_stale_financial_dir(out_root)
 
     # 1. Write all feature .day.bin files FIRST
     features_root = out_root / "features"
@@ -1254,9 +1218,10 @@ def export_qlib(
     _prune_stale_feature_entries(features_root, expected_bins_by_dir)
 
     # Actively remove any stale financial/ directory once daily writes succeeded whenever
-    # financial export was skipped or produced no active instruments.
-    if financial_result is None or financial_result.instrument_count == 0:
-        _remove_stale_financial_dir(out_root)
+    # financial export was skipped because include_financial=False or preparation yielded
+    # zero exportable records (the writer owns its own cleanup when invoked).
+    if financial_result is None:
+        remove_financial_dir(out_root / "financial")
 
     # 3. Atomically finalize calendars, instruments, and export_manifest.json LAST
     calendar_path = _atomic_write_text(

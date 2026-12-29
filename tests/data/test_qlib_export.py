@@ -25,7 +25,13 @@ from qw.core.errors import (
     SOURCE_UNSUPPORTED,
     QuantError,
 )
-from qw.core.models import EndpointCapability, QualityLogRecord, QualityStatus, RunMeta
+from qw.core.models import (
+    EndpointCapability,
+    QualityLogRecord,
+    QualityScope,
+    QualityStatus,
+    RunMeta,
+)
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data.adjust import compute_holding_period_labels
 from qw.data.cli import EXIT_BLOCKED, EXIT_FAILED, EXIT_OK
@@ -103,7 +109,7 @@ def _seed_layer1_qa(
     *,
     status: QualityStatus = "pass",
     checked_at: datetime | None = None,
-    scope: str = "market",
+    scope: QualityScope = "market",
 ) -> None:
     """Append synthetic Layer 1 quality_log records for the given dates and scope."""
     base_dt = checked_at or datetime(2026, 7, 20, 16, 0, tzinfo=SHANGHAI_TZ)
@@ -111,7 +117,7 @@ def _seed_layer1_qa(
         QualityLogRecord(
             trade_date=td,
             layer="layer1",
-            scope=scope,  # type: ignore[arg-type]
+            scope=scope,
             status=status,
             checked_at=base_dt,
             available_at=base_dt,
@@ -3996,6 +4002,10 @@ def test_financial_qa_gate_blocked_unconditional_and_cli_allow_unverified_blocks
     assert rc == EXIT_BLOCKED
     assert DATA_QUALITY_BLOCKER in capsys.readouterr().err
     assert not out_cli.exists()
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].status == "blocked"
+    assert metas[0].error_code == DATA_QUALITY_BLOCKER
 
 
 def test_financial_qa_gate_selects_resolved_end_else_latest_le_resolved_end(
@@ -4654,6 +4664,192 @@ def test_issue66_offline_e2e_sync_quality_export_v11_and_pit_zero_lookahead(
     )
     assert rc_future == EXIT_OK
     assert _snapshot_tree_bytes(qlib_dir) == _snapshot_tree_bytes(qlib_future_dir)
+
+
+def test_financial_qa_gate_skipped_when_all_rows_ann_after_resolved_end(
+    tmp_path: Path,
+) -> None:
+    policy = _integration_policy()
+    for idx, qa_mode in enumerate(("blocked", "missing")):
+        store = DataStore(tmp_path / f"store_future_ann_{idx}")
+        _seed_qlib_export_store(store)
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        report_period=202601,
+                        ann_date=date(2026, 7, 20),
+                        value=123.0,
+                    )
+                ]
+            ),
+        )
+        if qa_mode == "blocked":
+            _seed_layer1_qa(
+                store,
+                [_CAL_DATES[-1]],
+                status="blocked",
+                scope="financial_pit",
+                checked_at=_INTEGRATION_NOW,
+            )
+        out_dir = tmp_path / f"out_future_ann_{idx}"
+        stale = out_dir / "financial" / "sh600000" / "old_q.data"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale")
+
+        res = export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            require_qa_passed=True,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+        assert res.manifest.financial_exported is False
+        assert res.manifest.financial_instrument_count == 0
+        assert res.manifest.financial_series == {}
+        assert res.financial_dir is None
+        assert res.financial_result is None
+        assert not (out_dir / "financial").exists()
+
+
+def test_financial_qa_gate_skipped_when_rows_filtered_by_shift_or_calendar_end(
+    tmp_path: Path,
+) -> None:
+    policy = _integration_policy()
+    for idx, qa_mode in enumerate(("blocked", "missing")):
+        store = DataStore(tmp_path / f"store_shift_filtrated_{idx}")
+        _seed_qlib_export_store(store)
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        report_period=202601,
+                        ann_date=_CAL_DATES[-1],
+                        value=123.0,
+                    )
+                ]
+            ),
+        )
+        if qa_mode == "blocked":
+            _seed_layer1_qa(
+                store,
+                [_CAL_DATES[-1]],
+                status="blocked",
+                scope="financial_pit",
+                checked_at=_INTEGRATION_NOW,
+            )
+        out_dir = tmp_path / f"out_shift_filtrated_{idx}"
+        stale = out_dir / "financial" / "sh600000" / "old_q.data"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale")
+
+        res = export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            require_qa_passed=True,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+        assert res.manifest.financial_exported is False
+        assert res.manifest.financial_instrument_count == 0
+        assert res.manifest.financial_series == {}
+        assert res.financial_dir is None
+        assert res.financial_result is None
+        assert not (out_dir / "financial").exists()
+
+
+def test_financial_qa_gate_unexpected_status_fails_closed_even_allow_unverified(
+    tmp_path: Path,
+) -> None:
+    store = DataStore(tmp_path / "store_unexpected_status")
+    _seed_qlib_export_store(store)
+    _seed_integrated_financial(store)
+    store.append_quality_log(
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": _CAL_DATES[-1],
+                    "layer": "layer1",
+                    "scope": "financial_pit",
+                    "status": "mystery",
+                    "blocker_count": 0,
+                    "warning_count": 0,
+                    "checked_at": _INTEGRATION_NOW,
+                    "available_at": _INTEGRATION_NOW,
+                    "availability_basis": "observed",
+                    "report_uri": None,
+                }
+            ]
+        )
+    )
+    policy = _integration_policy()
+    for require_qa in (True, False):
+        out_dir = tmp_path / f"out_unexpected_status_{require_qa}"
+        with pytest.raises(QuantError) as exc_info:
+            export_qlib(
+                store,
+                out_dir,
+                start=_CAL_DATES[0],
+                end=_CAL_DATES[-1],
+                universe_policy=policy,
+                require_qa_passed=require_qa,
+                now_fn=lambda: _INTEGRATION_NOW,
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details["scope"] == "financial_pit"
+        assert exc_info.value.details["status"] == "mystery"
+        assert not out_dir.exists()
+
+
+def test_non_empty_financial_pit_with_null_ann_date_blocks_without_mutating_output(
+    tmp_path: Path,
+) -> None:
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    policy = _integration_policy()
+    out_dir = tmp_path / "qlib_existing"
+    export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[-1],
+        universe_policy=policy,
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    snapshot = _snapshot_tree_bytes(out_dir)
+    assert snapshot
+
+    store.write_canonical(
+        "financial_pit",
+        pd.DataFrame(
+            [
+                _make_fin_row(
+                    report_period=202601,
+                    ann_date=None,
+                    value=100.0,
+                )
+            ]
+        ),
+    )
+    with pytest.raises(QuantError) as exc_info:
+        export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            require_qa_passed=False,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+    assert exc_info.value.code == DATA_QUALITY_BLOCKER
+    assert "ann_date" in exc_info.value.message
+    assert _snapshot_tree_bytes(out_dir) == snapshot
 
 
 
