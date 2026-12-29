@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import struct
 from datetime import date, datetime, timedelta, timezone
@@ -13,6 +14,7 @@ import pytest
 
 from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
+from qw.core.models import QualityLogRecord, QualityScope, QualityStatus
 from qw.data.qlib_financial_export import (
     QLIB_PIT_DATA_FORMAT,
     QLIB_PIT_INDEX_FORMAT,
@@ -213,14 +215,46 @@ def _make_fin_row(
     }
 
 
+def _seed_financial_qa(
+    store: DataStore,
+    dates: list[date],
+    *,
+    status: QualityStatus = "pass",
+    checked_at: datetime = _FIXED_NOW,
+    scope: QualityScope = "financial_pit",
+) -> None:
+    """Append synthetic Layer 1 quality_log records for the given dates and scope."""
+    records = [
+        QualityLogRecord(
+            trade_date=td,
+            layer="layer1",
+            scope=scope,
+            status=status,
+            checked_at=checked_at,
+            available_at=checked_at,
+            availability_basis="observed",
+            blocker_count=1 if status == "blocked" else 0,
+            warning_count=1 if status == "warning" else 0,
+        )
+        for td in dates
+    ]
+    store.append_quality_log(records)
+
+
 def _write_weekday_calendar(
     store: DataStore,
     start: date,
     end: date,
     *,
     holidays: set[date] | None = None,
+    seed_qa: bool = True,
 ) -> list[date]:
-    """Write a canonical ``trade_cal`` with Mon–Fri open excluding ``holidays``."""
+    """Write a canonical ``trade_cal`` with Mon–Fri open excluding ``holidays``.
+
+    By default also seeds a passing ``financial_pit`` Layer 1 QA record on the first
+    open date so unrelated exporter tests include the now-mandatory QA gate by default.
+    QA-gate-specific tests pass ``seed_qa=False``.
+    """
     closed = holidays or set()
     rows: list[dict[str, Any]] = []
     open_dates: list[date] = []
@@ -232,6 +266,8 @@ def _write_weekday_calendar(
             open_dates.append(cur)
         cur += timedelta(days=1)
     store.write_canonical("trade_cal", pd.DataFrame(rows))
+    if seed_qa and open_dates:
+        _seed_financial_qa(store, [open_dates[0]])
     return open_dates
 
 
@@ -554,6 +590,7 @@ class TestDisclosureShiftAndDedup:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [date(2024, 8, 22)])
 
         res0 = export_qlib_financial(
             store,
@@ -1129,6 +1166,7 @@ class TestStrictPitStateMachine:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [cal_dates[0]])
 
         res = export_qlib_financial(
             store,
@@ -1457,3 +1495,273 @@ class TestPitInvarianceAndStaleCleanup:
         assert res4.instrument_count == 0
         assert not (out_dir / "financial").exists()
         assert features_marker.read_bytes() == b"daily-marker"
+
+
+# ---------------------------------------------------------------------------
+# 6. Shared financial Layer 1 QA gate contract at the standalone public seam
+# ---------------------------------------------------------------------------
+
+
+_QA_AS_OF = date(2024, 5, 10)
+
+
+def _make_standalone_qa_store(
+    tmp_path: Path,
+    name: str,
+    *,
+    rows: list[dict[str, Any]] | None = None,
+) -> DataStore:
+    store = DataStore(tmp_path / name)
+    _write_weekday_calendar(store, date(2024, 1, 2), date(2024, 12, 31), seed_qa=False)
+    if rows is None:
+        rows = [
+            _make_fin_row(
+                report_period=202401,
+                ann_date=date(2024, 4, 25),
+                field="roe_wa",
+                metric_kind="ratio",
+                value=0.05,
+            )
+        ]
+    if rows:
+        store.write_canonical("financial_pit", pd.DataFrame(rows))
+    return store
+
+
+class TestStandaloneFinancialQaGate:
+    def test_blocked_qa_blocks_with_require_qa_passed_true_and_false(
+        self, tmp_path: Path
+    ) -> None:
+        store = _make_standalone_qa_store(tmp_path, "store_blocked")
+        _seed_financial_qa(store, [_QA_AS_OF], status="blocked")
+
+        for require_qa in (True, False):
+            out_dir = tmp_path / f"out_blocked_{require_qa}"
+            with pytest.raises(QuantError) as exc_info:
+                export_qlib_financial(
+                    store,
+                    out_dir,
+                    as_of_date=_QA_AS_OF,
+                    require_qa_passed=require_qa,
+                )
+            assert exc_info.value.code == DATA_QUALITY_BLOCKER
+            assert exc_info.value.details["scope"] == "financial_pit"
+            assert exc_info.value.details["status"] == "blocked"
+            assert not out_dir.exists()
+
+    def test_missing_qa_blocks_by_default_and_allows_unverified_with_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = _make_standalone_qa_store(tmp_path, "store_missing")
+
+        with pytest.raises(QuantError) as exc_missing:
+            export_qlib_financial(store, tmp_path / "out_missing", as_of_date=_QA_AS_OF)
+        assert exc_missing.value.code == DATA_QUALITY_BLOCKER
+        assert exc_missing.value.details["scope"] == "financial_pit"
+
+        with caplog.at_level(logging.WARNING, logger="qw.data.qlib_financial_export"):
+            res = export_qlib_financial(
+                store,
+                tmp_path / "out_unverified",
+                as_of_date=_QA_AS_OF,
+                require_qa_passed=False,
+            )
+        assert res.instrument_count > 0
+        assert any("financial_pit" in rec.message for rec in caplog.records)
+
+    def test_unexpected_status_always_blocks(self, tmp_path: Path) -> None:
+        store = _make_standalone_qa_store(tmp_path, "store_unexpected")
+        store.append_quality_log(
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": _QA_AS_OF,
+                        "layer": "layer1",
+                        "scope": "financial_pit",
+                        "status": "mystery",
+                        "blocker_count": 0,
+                        "warning_count": 0,
+                        "checked_at": _FIXED_NOW,
+                        "available_at": _FIXED_NOW,
+                        "availability_basis": "observed",
+                        "report_uri": None,
+                    }
+                ]
+            )
+        )
+
+        for require_qa in (True, False):
+            out_dir = tmp_path / f"out_unexpected_{require_qa}"
+            with pytest.raises(QuantError) as exc_info:
+                export_qlib_financial(
+                    store,
+                    out_dir,
+                    as_of_date=_QA_AS_OF,
+                    require_qa_passed=require_qa,
+                )
+            assert exc_info.value.code == DATA_QUALITY_BLOCKER
+            assert exc_info.value.details["scope"] == "financial_pit"
+            assert exc_info.value.details["status"] == "mystery"
+            assert not out_dir.exists()
+
+    def test_exact_end_wins_latest_le_used_and_future_records_ignored(
+        self, tmp_path: Path
+    ) -> None:
+        # Exact resolved_end pass overrides an older blocked record; future blocked ignored.
+        store_exact = _make_standalone_qa_store(tmp_path, "store_exact")
+        _seed_financial_qa(store_exact, [date(2024, 5, 1)], status="blocked")
+        _seed_financial_qa(
+            store_exact,
+            [_QA_AS_OF],
+            status="pass",
+            checked_at=_FIXED_NOW + timedelta(days=1),
+        )
+        _seed_financial_qa(
+            store_exact,
+            [date(2024, 5, 11)],
+            status="blocked",
+            checked_at=_FIXED_NOW + timedelta(days=2),
+        )
+        res_exact = export_qlib_financial(
+            store_exact, tmp_path / "out_exact", as_of_date=_QA_AS_OF
+        )
+        assert res_exact.instrument_count > 0
+
+        # No exact record: latest <= resolved_end (blocked) wins and blocks.
+        store_latest = _make_standalone_qa_store(tmp_path, "store_latest")
+        _seed_financial_qa(store_latest, [date(2024, 5, 1)], status="blocked")
+        with pytest.raises(QuantError) as exc_latest:
+            export_qlib_financial(
+                store_latest, tmp_path / "out_latest", as_of_date=_QA_AS_OF
+            )
+        assert exc_latest.value.code == DATA_QUALITY_BLOCKER
+        assert exc_latest.value.details["trade_date"] == date(2024, 5, 1).isoformat()
+
+        # Future blocked record strictly after resolved_end is ignored.
+        store_future = _make_standalone_qa_store(tmp_path, "store_future")
+        _seed_financial_qa(store_future, [date(2024, 5, 1)], status="pass")
+        _seed_financial_qa(store_future, [date(2024, 5, 11)], status="blocked")
+        res_future = export_qlib_financial(
+            store_future, tmp_path / "out_future", as_of_date=_QA_AS_OF
+        )
+        assert res_future.instrument_count > 0
+
+    @pytest.mark.parametrize("qa_mode", ["blocked", "missing"])
+    @pytest.mark.parametrize("row_mode", ["empty", "future_ann", "shifted_past_as_of"])
+    def test_empty_or_all_filtered_rows_skip_gate_and_clean_stale_financial_dir(
+        self,
+        tmp_path: Path,
+        qa_mode: str,
+        row_mode: str,
+    ) -> None:
+        if row_mode == "empty":
+            rows: list[dict[str, Any]] = []
+        elif row_mode == "future_ann":
+            rows = [
+                _make_fin_row(
+                    report_period=202401,
+                    ann_date=date(2024, 5, 20),
+                    field="roe_wa",
+                    metric_kind="ratio",
+                    value=0.05,
+                )
+            ]
+        else:
+            # ann_date == as_of shifts +1 open session past as_of and is filtered out.
+            rows = [
+                _make_fin_row(
+                    report_period=202401,
+                    ann_date=_QA_AS_OF,
+                    field="roe_wa",
+                    metric_kind="ratio",
+                    value=0.05,
+                )
+            ]
+        store = _make_standalone_qa_store(
+            tmp_path,
+            f"store_skip_{qa_mode}_{row_mode}",
+            rows=rows,
+        )
+        if qa_mode == "blocked":
+            _seed_financial_qa(store, [_QA_AS_OF], status="blocked")
+
+        out_dir = tmp_path / f"out_skip_{qa_mode}_{row_mode}"
+        stale = out_dir / "financial" / "sh600000" / "stale_q.data"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale-financial")
+        sibling = out_dir / "features" / "sh600000" / "close.day.bin"
+        sibling.parent.mkdir(parents=True)
+        sibling.write_bytes(b"daily-marker")
+
+        res = export_qlib_financial(
+            store,
+            out_dir,
+            as_of_date=_QA_AS_OF,
+            require_qa_passed=True,
+        )
+        assert res.instrument_count == 0
+        assert res.series_count == 0
+        assert res.record_count == 0
+        assert res.series_metadata == {}
+        assert res.files_written == []
+        assert not (out_dir / "financial").exists()
+        assert sibling.read_bytes() == b"daily-marker"
+
+    def test_non_empty_invalid_data_raises_validation_error_before_gate_and_writes(
+        self, tmp_path: Path
+    ) -> None:
+        store = _make_standalone_qa_store(
+            tmp_path,
+            "store_invalid",
+            rows=[
+                _make_fin_row(
+                    report_period=202401,
+                    ann_date=date(2024, 4, 25),
+                    field="eps",  # per_share_raw missing required _raw suffix
+                    metric_kind="per_share_raw",
+                    value=0.75,
+                )
+            ],
+        )
+        _seed_financial_qa(store, [_QA_AS_OF], status="blocked")
+        out_dir = tmp_path / "out_invalid"
+        existing = out_dir / "financial" / "sh600000" / "keep_q.data"
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"keep")
+        snapshot = _snapshot_tree_bytes(out_dir)
+
+        with pytest.raises(QuantError) as exc_info:
+            export_qlib_financial(
+                store,
+                out_dir,
+                as_of_date=_QA_AS_OF,
+                require_qa_passed=False,
+            )
+        assert exc_info.value.code == CFG_INVALID
+        assert _snapshot_tree_bytes(out_dir) == snapshot
+
+    def test_failed_gate_leaves_preexisting_output_tree_byte_for_byte_untouched(
+        self, tmp_path: Path
+    ) -> None:
+        store = _make_standalone_qa_store(tmp_path, "store_untouched")
+        _seed_financial_qa(store, [_QA_AS_OF], status="pass")
+        out_dir = tmp_path / "out_existing"
+        export_qlib_financial(store, out_dir, as_of_date=_QA_AS_OF)
+        snapshot = _snapshot_tree_bytes(out_dir)
+        assert snapshot
+
+        _seed_financial_qa(
+            store,
+            [_QA_AS_OF],
+            status="blocked",
+            checked_at=_FIXED_NOW + timedelta(days=1),
+        )
+        with pytest.raises(QuantError) as exc_blocked:
+            export_qlib_financial(
+                store,
+                out_dir,
+                as_of_date=_QA_AS_OF,
+                require_qa_passed=False,
+            )
+        assert exc_blocked.value.code == DATA_QUALITY_BLOCKER
+        assert _snapshot_tree_bytes(out_dir) == snapshot

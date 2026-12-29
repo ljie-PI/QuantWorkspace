@@ -14,7 +14,7 @@
 ## 决策
 
 1. **零 `pyqlib` 依赖直写 Qlib `financial/` 二进制格式**：
-   - 在本仓库内使用纯标准库与 NumPy 原子写出 Qlib 原生 20 字节定长小端记录（`<IIdI`：`date`、`period`、`value`、`_next` 同报告期修订链表字节偏移）与 `<I` 索引文件，全部统一以季报 `_q` 四槽格式存储（含 Q4 年报，不重复写 `_a`），并与日频 `features/` 共享同一导出截止日 `as_of <= resolved_end`。
+   - 在本仓库内使用纯标准库与 NumPy 原子写出 Qlib 原生 20 字节定长小端记录（`<IIdI`：`date`、`period`、`value`、`_next` 同报告期修订链表字节偏移）与 `<I` 索引文件，全部统一以季报 `_q` 四槽格式存储（含 Q4 年报，不重复写 `_a`），并与日频 `features/` 共享同一导出截止日 `as_of <= resolved_end`；统一 `export_qlib` 与独立 `export_qlib_financial` 共享同一 `scope="financial_pit"` Layer 1 质检门禁实现（默认 `require_qa_passed=True`，空/不可导出记录跳过门禁并清理残留 `financial/`，门禁失败不触碰已有输出），低层 `prepare_qlib_financial_export` / `write_qlib_financial_export` 仅作不加门禁的准备与落盘接缝。
 2. **`financial_pit` 严格单源禁混（Tushare 唯一主源）与自适应批量模式**：
    - `financial_pit` 路由固定 `primary: tushare`、`fallback: []`、`forbid_cross_source_mix: true`，拒绝 AKShare/QMT 混入无修订史的数据；
    - Tushare 适配器内置 `financial_batch_mode`（默认 `auto`）：有 5,000 积分 `*_vip` 权限时自动走按报告期/公告日全市场批量拉取，2,000 积分时自动降级为按 `stock_basic`（含退市股）逐股断点续传，且非 VIP 模式下不阻塞每日默认增量更新；

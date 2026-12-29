@@ -26,6 +26,7 @@ from qw.data._pit_helpers import (
     to_finite_float,
     validate_date,
 )
+from qw.data._qlib_quality import enforce_financial_layer1_quality_gate
 from qw.data.adjust import compute_pit_adjusted_bars
 from qw.data.qlib_financial_export import (
     FinancialSeriesMetadata,
@@ -609,87 +610,6 @@ def _prune_stale_feature_entries(
             child.unlink()
 
 
-def _enforce_financial_layer1_quality_gate(
-    store: DataStore,
-    *,
-    resolved_end: date,
-    require_qa_passed: bool,
-) -> None:
-    """Verify financial_pit scope Layer 1 status at (or latest <=) ``resolved_end``."""
-    qlog = store.read_quality_log(
-        layer="layer1",
-        scope="financial_pit",
-        latest_only=True,
-    )
-    candidates: list[tuple[date, str]] = []
-    if not qlog.empty:
-        for rec in qlog.to_dict(orient="records"):
-            td = coerce_optional_date(rec.get("trade_date"))
-            if td is None or td > resolved_end:
-                continue
-            raw_status = rec.get("status")
-            status = "" if is_null(raw_status) else str(raw_status).strip().lower()
-            candidates.append((td, status))
-
-    exact_end = [item for item in candidates if item[0] == resolved_end]
-    if exact_end:
-        selected_date, selected_status = exact_end[-1]
-    elif candidates:
-        selected_date, selected_status = max(candidates, key=lambda item: item[0])
-    else:
-        details = {
-            "scope": "financial_pit",
-            "trade_date": resolved_end.isoformat(),
-            "status": None,
-        }
-        if require_qa_passed:
-            raise QuantError(
-                code=DATA_QUALITY_BLOCKER,
-                message=(
-                    "refusing Qlib export: missing Layer 1 quality_log record for "
-                    f"scope='financial_pit' on or before {resolved_end.isoformat()}; "
-                    "run `qw data check --scope financial_pit` or pass --allow-unverified"
-                ),
-                details=details,
-            )
-        logger.warning(
-            "Exporting Qlib financial directory with require_qa_passed=False "
-            "(--allow-unverified): missing Layer 1 quality_log record for "
-            "scope='financial_pit' on or before %s",
-            resolved_end.isoformat(),
-        )
-        return
-
-    if selected_status == "blocked":
-        raise QuantError(
-            code=DATA_QUALITY_BLOCKER,
-            message=(
-                "refusing Qlib export: financial_pit Layer 1 quality status is 'blocked' "
-                f"for {selected_date.isoformat()}"
-            ),
-            details={
-                "scope": "financial_pit",
-                "trade_date": selected_date.isoformat(),
-                "status": "blocked",
-            },
-        )
-
-    if selected_status not in _ALLOWED_QA_STATUSES:
-        raise QuantError(
-            code=DATA_QUALITY_BLOCKER,
-            message=(
-                "refusing Qlib export: unexpected Layer 1 quality status for "
-                f"scope='financial_pit' on {selected_date.isoformat()}: "
-                f"{selected_status!r}"
-            ),
-            details={
-                "scope": "financial_pit",
-                "trade_date": selected_date.isoformat(),
-                "status": selected_status,
-            },
-        )
-
-
 def _enforce_layer1_quality_gate(
     store: DataStore,
     cal_dates: list[date],
@@ -851,10 +771,11 @@ def export_qlib(
             calendar=cal,
         )
         if prepared_financial.has_exportable_records:
-            _enforce_financial_layer1_quality_gate(
+            enforce_financial_layer1_quality_gate(
                 store,
                 resolved_end=resolved_end,
                 require_qa_passed=require_qa_passed,
+                logger=logger,
             )
 
     # Load PIT-safe data strictly <= resolved_end

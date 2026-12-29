@@ -8,6 +8,7 @@ single-quarter (``*_sq_q``) and rolling 4-quarter TTM (``*_ttm_q``) derivations.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -29,7 +30,10 @@ from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 from qw.core.models import FinancialMetricKind, to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data._pit_helpers import coerce_optional_date, is_null, to_finite_float, validate_date
+from qw.data._qlib_quality import enforce_financial_layer1_quality_gate
 from qw.data.store import DataStore
+
+logger = logging.getLogger(__name__)
 
 QLIB_PIT_DATA_FORMAT: Final[str] = "<IIdI"
 QLIB_PIT_RECORD_SIZE: Final[int] = struct.calcsize(QLIB_PIT_DATA_FORMAT)
@@ -587,7 +591,10 @@ def prepare_qlib_financial_export(
     ann_date_shift_sessions: int = 1,
     calendar: TradingCalendar | None = None,
 ) -> PreparedFinancialExport:
-    """Prepare a Qlib financial PIT export purely in memory (zero disk mutation).
+    """Low-level in-memory preparation seam for Qlib financial PIT exports (zero disk mutation).
+
+    This function does NOT run the financial Layer 1 QA gate; callers wanting the QA-safe
+    public export entry should use ``export_qlib_financial`` instead.
 
     Reads ALL historical ``financial_pit`` rows with ``report_period_end <= as_of_date``
     (never truncated by any start date), validates and shifts each disclosure ``ann_date``
@@ -933,7 +940,11 @@ def write_qlib_financial_export(
     exported_at: datetime | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> QlibFinancialExportResult:
-    """Persist a ``PreparedFinancialExport`` to Qlib ``financial/`` binaries atomically."""
+    """Low-level atomic writing seam for Qlib ``financial/`` binaries.
+
+    This function does NOT run the financial Layer 1 QA gate; callers wanting the QA-safe
+    public export entry should use ``export_qlib_financial`` instead.
+    """
     timestamp = (
         exported_at if exported_at is not None else _resolve_exported_at(now_fn)
     )
@@ -1002,14 +1013,21 @@ def export_qlib_financial(
     ann_date_shift_sessions: int = 1,
     calendar: TradingCalendar | None = None,
     now_fn: Callable[[], datetime] | None = None,
+    require_qa_passed: bool = True,
 ) -> QlibFinancialExportResult:
     """Export canonical ``financial_pit`` records to Qlib native ``financial/`` binaries.
 
-    Strictly zero ``pyqlib`` dependency. Reads ALL historical ``financial_pit`` rows with
-    ``report_period_end <= as_of_date`` (never truncated by any start date), shifts each
-    disclosure ``ann_date`` conservatively along the trading calendar to ``effective_date``,
-    excludes any row with ``effective_date > as_of_date`` or past calendar end, and runs
-    the strict atomic-batch PIT state machine for ``flow_ytd`` single-quarter and TTM series.
+    Strictly zero ``pyqlib`` dependency. Inputs are validated, the export is prepared in
+    memory, the shared ``scope='financial_pit'`` Layer 1 QA gate is enforced when there are
+    actual exportable records (identical contract to ``export_qlib``), and only then are
+    binaries written atomically. Empty/non-exportable data skips the gate and cleans any
+    stale ``financial/`` directory. Gate failures leave pre-existing output untouched.
+
+    Reads ALL historical ``financial_pit`` rows with ``report_period_end <= as_of_date``
+    (never truncated by any start date), shifts each disclosure ``ann_date`` conservatively
+    along the trading calendar to ``effective_date``, excludes any row with
+    ``effective_date > as_of_date`` or past calendar end, and runs the strict atomic-batch
+    PIT state machine for ``flow_ytd`` single-quarter and TTM series.
     """
     validate_date(as_of_date, label="as_of_date")
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
@@ -1020,6 +1038,13 @@ def export_qlib_financial(
         ann_date_shift_sessions=ann_date_shift_sessions,
         calendar=calendar,
     )
+    if prepared.has_exportable_records:
+        enforce_financial_layer1_quality_gate(
+            store,
+            resolved_end=prepared.as_of_date,
+            require_qa_passed=require_qa_passed,
+            logger=logger,
+        )
     return write_qlib_financial_export(
         prepared,
         output_dir,
