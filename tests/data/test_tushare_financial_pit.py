@@ -1,0 +1,1159 @@
+"""Offline TDD tests for Tushare Financial PIT collection & adaptive sync (T1.5.3 / #64)."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import pytest
+
+from qw.__main__ import main
+from qw.core.config import (
+    DatasetRouteConfig,
+    RuntimePathsConfig,
+    SourcesConfig,
+    load_capabilities_manifest,
+    load_sources_config,
+)
+from qw.core.errors import (
+    SOURCE_RATE_LIMITED,
+    SOURCE_UNSUPPORTED,
+    QuantError,
+)
+from qw.core.models import RunMeta
+from qw.data.cli import EXIT_OK
+from qw.data.sources._common import FINANCIAL_PIT_COLS
+from qw.data.sources.akshare import AKShareSource
+from qw.data.sources.qmt_export import QmtExportDataSource
+from qw.data.sources.tushare import TushareSource
+from qw.data.store import DataStore
+from qw.data.sync import sync, update
+
+FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "data"
+
+
+def _load_financial_fixture() -> dict[str, list[dict[str, Any]]]:
+    data: dict[str, list[dict[str, Any]]] = json.loads(
+        (FIXTURES_DIR / "tushare_financial_pit.json").read_text(encoding="utf-8")
+    )
+    return data
+
+
+class FakeFinancialTushareClient:
+    """Offline fake Tushare client with financial fixtures and 100-row page cap."""
+
+    def __init__(
+        self,
+        *,
+        denied_endpoints: set[str] | None = None,
+        page_cap: int | None = 100,
+        overlap: int = 0,
+        data: dict[str, list[dict[str, Any]]] | None = None,
+        endpoint_errors: dict[str, Exception] | None = None,
+    ) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.denied_endpoints = set(denied_endpoints or ())
+        self.page_cap = page_cap
+        self.overlap = overlap
+        self._data = _load_financial_fixture() if data is None else data
+        self.endpoint_errors = dict(endpoint_errors or {})
+        self.raise_once: dict[tuple[str, str | None], str] = {}
+        self.trade_cal_rows: list[dict[str, Any]] = []
+        self.stock_basic_by_status: dict[str, list[dict[str, Any]]] = {}
+
+    def _record_and_check(self, endpoint: str, kwargs: dict[str, Any]) -> None:
+        self.calls.append((endpoint, dict(kwargs)))
+        exc = self.endpoint_errors.get(endpoint)
+        if exc is not None:
+            raise exc
+        if endpoint in self.denied_endpoints:
+            raise RuntimeError(f"抱歉，您没有接口({endpoint})访问权限，需要更高积分")
+        filter_val = kwargs.get("ts_code") or kwargs.get("period") or kwargs.get("ann_date")
+        key = (endpoint, str(filter_val) if filter_val is not None else None)
+        if key in self.raise_once:
+            raise RuntimeError(self.raise_once.pop(key))
+
+    def _financial_rows(self, endpoint: str, kwargs: dict[str, Any]) -> pd.DataFrame:
+        self._record_and_check(endpoint, kwargs)
+        base = endpoint[:-4] if endpoint.endswith("_vip") else endpoint
+        if base not in self._data:
+            return pd.DataFrame()
+        rows = [dict(r) for r in self._data[base]]
+        ts_code = kwargs.get("ts_code")
+        if ts_code:
+            rows = [r for r in rows if r.get("ts_code") == ts_code]
+        report_type = kwargs.get("report_type")
+        if report_type is not None:
+            rows = [r for r in rows if str(r.get("report_type")) == str(report_type)]
+        period = kwargs.get("period")
+        if period:
+            rows = [r for r in rows if str(r.get("end_date")) == str(period)]
+        ann_date = kwargs.get("ann_date")
+        if ann_date:
+            rows = [
+                r
+                for r in rows
+                if str(r.get("ann_date")) == str(ann_date)
+                or str(r.get("f_ann_date")) == str(ann_date)
+            ]
+        if "limit" in kwargs:
+            limit = int(kwargs.get("limit"))
+            offset = int(kwargs.get("offset", 0))
+            cap = min(limit, self.page_cap) if self.page_cap is not None else limit
+            start = max(0, offset - self.overlap) if (self.overlap and offset > 0) else offset
+            rows = rows[start : start + cap]
+        return pd.DataFrame(rows)
+
+    # Financial endpoints (normal + VIP)
+    def income(self, **kwargs: Any) -> pd.DataFrame:
+        return self._financial_rows("income", kwargs)
+
+    def income_vip(self, **kwargs: Any) -> pd.DataFrame:
+        return self._financial_rows("income_vip", kwargs)
+
+    def balancesheet(self, **kwargs: Any) -> pd.DataFrame:
+        return self._financial_rows("balancesheet", kwargs)
+
+    def balancesheet_vip(self, **kwargs: Any) -> pd.DataFrame:
+        return self._financial_rows("balancesheet_vip", kwargs)
+
+    def cashflow(self, **kwargs: Any) -> pd.DataFrame:
+        return self._financial_rows("cashflow", kwargs)
+
+    def cashflow_vip(self, **kwargs: Any) -> pd.DataFrame:
+        return self._financial_rows("cashflow_vip", kwargs)
+
+    def fina_indicator(self, **kwargs: Any) -> pd.DataFrame:
+        return self._financial_rows("fina_indicator", kwargs)
+
+    def fina_indicator_vip(self, **kwargs: Any) -> pd.DataFrame:
+        return self._financial_rows("fina_indicator_vip", kwargs)
+
+    # Minimal market endpoints so probe / default update can run offline
+    def trade_cal(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("trade_cal", kwargs)
+        return pd.DataFrame(self.trade_cal_rows)
+
+    def stock_basic(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("stock_basic", kwargs)
+        status = str(kwargs.get("list_status", "L"))
+        return pd.DataFrame(self.stock_basic_by_status.get(status, []))
+
+    def namechange(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("namechange", kwargs)
+        return pd.DataFrame()
+
+    def daily(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("daily", kwargs)
+        return pd.DataFrame()
+
+    def adj_factor(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("adj_factor", kwargs)
+        return pd.DataFrame()
+
+    def daily_basic(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("daily_basic", kwargs)
+        return pd.DataFrame()
+
+    def stk_limit(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("stk_limit", kwargs)
+        return pd.DataFrame()
+
+    def suspend_d(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("suspend_d", kwargs)
+        return pd.DataFrame()
+
+    def dividend(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("dividend", kwargs)
+        return pd.DataFrame()
+
+    def index_daily(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("index_daily", kwargs)
+        return pd.DataFrame()
+
+    def index_member_all(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("index_member_all", kwargs)
+        return pd.DataFrame()
+
+
+def _row(
+    df: pd.DataFrame,
+    *,
+    instrument_id: str,
+    report_period_end: date,
+    field: str,
+    update_flag: int = 0,
+    ann_date: date | None = None,
+    report_type: str | None = None,
+) -> pd.Series:
+    mask = (
+        (df["instrument_id"] == instrument_id)
+        & (df["report_period_end"] == report_period_end)
+        & (df["field"] == field)
+        & (df["update_flag"] == update_flag)
+    )
+    if ann_date is not None:
+        mask &= df["ann_date"] == ann_date
+    if report_type is not None:
+        mask &= df["report_type"] == report_type
+    sub = df.loc[mask]
+    assert len(sub) == 1, (
+        f"expected 1 row for {instrument_id}/{report_period_end}/{field}, got {len(sub)}"
+    )
+    return sub.iloc[0]
+
+
+def _trade_cal_df(rows: list[tuple[date, bool]]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "exchange": ["XSHG"] * len(rows),
+            "trade_date": [d for d, _ in rows],
+            "is_open": [flag for _, flag in rows],
+        }
+    )
+
+
+def _stock_basic_df(rows: list[tuple[str, str, str]]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "instrument_id": [r[0] for r in rows],
+            "symbol": [r[0].split(":")[1] for r in rows],
+            "exchange": [r[0].split(":")[0] for r in rows],
+            "board": ["main"] * len(rows),
+            "list_status": [r[1] for r in rows],
+            "list_date": [date(1999, 1, 1)] * len(rows),
+            "delist_date": [r[2] for r in rows],  # type: ignore[list-item]
+        }
+    )
+
+
+def _load_all_run_metas(runs_dir: Path) -> list[RunMeta]:
+    metas = [
+        RunMeta.model_validate_json(p.read_text(encoding="utf-8"))
+        for p in runs_dir.glob("*/run_meta.json")
+    ]
+    return sorted(metas, key=lambda m: (m.started_at, m.finished_at, m.run_id))
+
+
+# ---------------------------------------------------------------------------
+# Adapter normalization tests
+# ---------------------------------------------------------------------------
+
+
+def test_all_21_field_mappings_units_and_canonical_columns() -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="by_symbol")
+
+    df_600000 = source.fetch_financial_pit_by_symbol("XSHG:600000")
+    df_600518 = source.fetch_financial_pit_by_symbol("600518.SH")
+    assert list(df_600000.columns) == FINANCIAL_PIT_COLS
+    assert list(df_600518.columns) == FINANCIAL_PIT_COLS
+    combined = pd.concat([df_600000, df_600518], ignore_index=True)
+    assert combined["value"].map(lambda v: isinstance(v, float)).all()
+    assert combined["value"].notna().all()
+    assert combined["report_period"].tolist() == combined["report_period"].astype(int).tolist()
+
+    # income: 600000 2024Q1 only non-null leaves; 600518 2018A has all 5 income fields
+    revenue = _row(
+        df_600000,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+    )
+    assert revenue["value"] == pytest.approx(12_000_000_000.0)
+    assert revenue["metric_kind"] == "flow_ytd"
+    assert revenue["statement"] == "income"
+    assert revenue["report_type"] == "1"
+    assert revenue["report_period"] == 202401
+    assert revenue["ann_date"] == date(2024, 4, 30)
+    assert revenue["source"] == "tushare"
+    for missing in ("oper_cost", "oper_profit"):
+        subset = df_600000.loc[
+            (df_600000["statement"] == "income")
+            & (df_600000["report_period_end"] == date(2024, 3, 31))
+            & (df_600000["field"] == missing)
+        ]
+        assert subset.empty
+
+    income_2018 = df_600518.loc[
+        (df_600518["statement"] == "income")
+        & (df_600518["report_period_end"] == date(2018, 12, 31))
+        & (df_600518["report_type"] == "1")
+    ].set_index("field")
+    assert set(income_2018.index) == {
+        "revenue",
+        "oper_cost",
+        "oper_profit",
+        "net_profit",
+        "net_profit_attr",
+    }
+    assert income_2018.loc["revenue", "value"] == pytest.approx(17_065_000_000.0)
+    assert income_2018.loc["oper_cost", "value"] == pytest.approx(10_000_000_000.0)
+    assert income_2018.loc["oper_profit", "value"] == pytest.approx(-500_000_000.0)
+    assert income_2018.loc["net_profit", "value"] == pytest.approx(-1_000_000_000.0)
+    assert income_2018.loc["net_profit_attr", "value"] == pytest.approx(-1_000_000_000.0)
+    assert set(income_2018["metric_kind"]) == {"flow_ytd"}
+
+    # balancesheet: all 7 fields
+    bs = df_600000.loc[
+        (df_600000["statement"] == "balancesheet")
+        & (df_600000["report_period_end"] == date(2024, 3, 31))
+    ].set_index("field")
+    expected_bs = {
+        "total_assets": 7_000_000_000.0,
+        "total_liab": 3_000_000_000.0,
+        "total_equity": 3_500_000_000.0,
+        "total_equity_incl_min_int": 4_000_000_000.0,
+        "total_cur_assets": 2_000_000_000.0,
+        "total_cur_liab": 1_500_000_000.0,
+        "money_cap": 800_000_000.0,
+    }
+    assert set(bs.index) == set(expected_bs)
+    for field, expected in expected_bs.items():
+        assert bs.loc[field, "value"] == pytest.approx(expected)
+        assert bs.loc[field, "metric_kind"] == "stock_point"
+
+    # cashflow: all 3 fields
+    cf = df_600000.loc[
+        (df_600000["statement"] == "cashflow")
+        & (df_600000["report_period_end"] == date(2024, 3, 31))
+    ].set_index("field")
+    assert set(cf.index) == {"ocf", "icf", "capex"}
+    assert cf.loc["ocf", "value"] == pytest.approx(1_500_000_000.0)
+    assert cf.loc["icf", "value"] == pytest.approx(-800_000_000.0)
+    assert cf.loc["capex", "value"] == pytest.approx(600_000_000.0)
+    assert set(cf["metric_kind"]) == {"flow_ytd"}
+
+    # fina_indicator: all 6 mapped fields with ratio * 0.01 (and ignore gross_margin trap)
+    fina = df_600000.loc[
+        (df_600000["statement"] == "fina_indicator")
+        & (df_600000["report_period_end"] == date(2024, 3, 31))
+    ].set_index("field")
+    assert set(fina.index) == {
+        "roe_wa",
+        "roa",
+        "gross_margin",
+        "net_margin",
+        "debt_to_assets",
+        "net_profit_dedt",
+    }
+    assert fina.loc["roe_wa", "value"] == pytest.approx(0.105)
+    assert fina.loc["roa", "value"] == pytest.approx(0.052)
+    assert fina.loc["gross_margin", "value"] == pytest.approx(0.30)
+    assert fina.loc["net_margin", "value"] == pytest.approx(0.15)
+    assert fina.loc["debt_to_assets", "value"] == pytest.approx(0.40)
+    assert fina.loc["net_profit_dedt", "value"] == pytest.approx(2_500_000_000.0)
+    assert fina.loc["roe_wa", "metric_kind"] == "ratio"
+    assert fina.loc["gross_margin", "value"] != pytest.approx(123_456_789.0)
+    assert fina.loc["net_profit_dedt", "metric_kind"] == "flow_ytd"
+
+    # Report period format and standard quarter-ends only
+    assert combined["ann_date"].ge(combined["report_period_end"]).all()
+    assert set(combined["report_period_end"].map(lambda d: (d.month, d.day))) <= {
+        (3, 31),
+        (6, 30),
+        (9, 30),
+        (12, 31),
+    }
+
+
+def test_report_type_priority_update_flag_and_conservative_disclosure_dates() -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="by_symbol")
+    df = pd.concat(
+        [
+            source.fetch_financial_pit_by_symbol("XSHG:600518"),
+            source.fetch_financial_pit_by_symbol("XSHE:002450"),
+        ],
+        ignore_index=True,
+    )
+
+    # 600518 2018A report_type 1/4/5 preserved with distinct disclosure dates
+    rt1 = _row(
+        df,
+        instrument_id="XSHG:600518",
+        report_period_end=date(2018, 12, 31),
+        field="revenue",
+        report_type="1",
+    )
+    assert rt1["value"] == pytest.approx(17_065_000_000.0)
+    assert rt1["ann_date"] == date(2020, 6, 18)  # max(2019-04-30, 2020-06-18)
+    rt4 = _row(
+        df,
+        instrument_id="XSHG:600518",
+        report_period_end=date(2018, 12, 31),
+        field="revenue",
+        report_type="4",
+    )
+    assert rt4["value"] == pytest.approx(17_500_000_000.0)
+    assert rt4["ann_date"] == date(2020, 4, 30)
+    rt5 = _row(
+        df,
+        instrument_id="XSHG:600518",
+        report_period_end=date(2018, 12, 31),
+        field="revenue",
+        report_type="5",
+    )
+    assert rt5["value"] == pytest.approx(19_356_000_000.0)
+    assert rt5["ann_date"] == date(2019, 4, 30)
+    assert (
+        _row(
+            df,
+            instrument_id="XSHG:600518",
+            report_period_end=date(2018, 12, 31),
+            field="oper_profit",
+            report_type="5",
+        )["value"]
+        == pytest.approx(1_358_800_000.0)
+    )
+
+    # f_ann_date > ann_date -> max (600518 2020A restatement)
+    restated = _row(
+        df,
+        instrument_id="XSHG:600518",
+        report_period_end=date(2020, 12, 31),
+        field="revenue",
+        update_flag=1,
+    )
+    assert restated["ann_date"] == date(2022, 4, 29)
+    assert restated["report_type"] == "1"
+
+    # f_ann_date < ann_date -> max still picks later ann_date (no lookahead)
+    old = _row(
+        df,
+        instrument_id="XSHG:600518",
+        report_period_end=date(2006, 12, 31),
+        field="revenue",
+    )
+    assert old["ann_date"] == date(2008, 2, 1)
+
+    # update_flag=0 and update_flag=1 both kept with distinct effective ann_date
+    bs0 = _row(
+        df,
+        instrument_id="XSHG:600518",
+        report_period_end=date(2021, 3, 31),
+        field="total_assets",
+        update_flag=0,
+    )
+    assert bs0["value"] == pytest.approx(36_120_000_000.0)
+    assert bs0["ann_date"] == date(2021, 4, 30)
+    bs1 = _row(
+        df,
+        instrument_id="XSHG:600518",
+        report_period_end=date(2021, 3, 31),
+        field="total_assets",
+        update_flag=1,
+    )
+    assert bs1["value"] == pytest.approx(32_789_000_000.0)
+    assert bs1["ann_date"] == date(2021, 10, 30)
+
+    # 002450 2018A: rt1 update_flag=1 ann=2019-04-30 f_ann=2021-02-28 -> max 2021-02-28
+    z1 = _row(
+        df,
+        instrument_id="XSHE:002450",
+        report_period_end=date(2018, 12, 31),
+        field="revenue",
+        update_flag=1,
+        report_type="1",
+    )
+    assert z1["value"] == pytest.approx(2_725_300_000.0)
+    assert z1["ann_date"] == date(2021, 2, 28)
+    assert (
+        _row(
+            df,
+            instrument_id="XSHE:002450",
+            report_period_end=date(2018, 12, 31),
+            field="revenue",
+            report_type="5",
+        )["value"]
+        == pytest.approx(9_150_300_000.0)
+    )
+    assert (
+        _row(
+            df,
+            instrument_id="XSHE:002450",
+            report_period_end=date(2018, 12, 31),
+            field="revenue",
+            report_type="4",
+        )["ann_date"]
+        == date(2021, 2, 28)
+    )
+
+    # 002450 2015A: rt=1 vs rt=4 collapse to the same key/effective date -> 4 > 1
+    collision = df.loc[
+        (df["instrument_id"] == "XSHE:002450")
+        & (df["report_period_end"] == date(2015, 12, 31))
+        & (df["field"] == "revenue")
+        & (df["ann_date"] == date(2021, 2, 28))
+        & (df["update_flag"] == 0)
+    ]
+    assert len(collision) == 1
+    assert collision.iloc[0]["report_type"] == "4"
+    assert collision.iloc[0]["value"] == pytest.approx(2_479_200_000.0)
+    rt5_2015 = _row(
+        df,
+        instrument_id="XSHE:002450",
+        report_period_end=date(2015, 12, 31),
+        field="revenue",
+        report_type="5",
+    )
+    assert rt5_2015["value"] == pytest.approx(7_459_400_000.0)
+    assert rt5_2015["ann_date"] == date(2016, 4, 25)
+
+    # Canonical PK uniqueness for all emitted rows
+    pk_cols = ["instrument_id", "field", "report_period", "ann_date", "update_flag"]
+    assert not df.duplicated(subset=pk_cols).any()
+
+
+def test_dirty_rows_are_dropped_and_warned_never_fabricated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="by_symbol")
+    with caplog.at_level(logging.WARNING, logger="qw.data.sources.tushare"):
+        df = source.fetch_financial_pit_by_symbol("XSHG:600000")
+
+    counts = source.last_financial_pit_dropped_counts
+    assert counts["missing_ann_date"] == 2
+    assert counts["ann_date_before_period_end"] == 2
+    assert counts["non_standard_period"] == 1
+    assert counts["b_share"] == 0
+    assert counts["invalid_instrument"] == 0
+    warning_text = "\n".join(rec.message for rec in caplog.records)
+    assert "missing_ann_date=2" in warning_text
+    assert "ann_date_before_period_end=2" in warning_text
+    assert "non_standard_period=1" in warning_text
+
+    assert not df.loc[df["report_period_end"] == date(2024, 3, 15)].shape[0]
+    assert df["ann_date"].notna().all()
+    assert df["ann_date"].ge(df["report_period_end"]).all()
+    assert df["ann_date"].ne(date(2023, 12, 30)).all()
+
+    # B-share rows are filtered consistently with fetch_stock_basic
+    client2 = FakeFinancialTushareClient()
+    source2 = TushareSource(client=client2, financial_batch_mode="by_symbol")
+    with caplog.at_level(logging.WARNING, logger="qw.data.sources.tushare"):
+        b_df = source2.fetch_financial_pit_by_symbol("XSHG:900901")
+    assert b_df.empty
+    assert list(b_df.columns) == FINANCIAL_PIT_COLS
+    assert source2.last_financial_pit_dropped_counts["b_share"] == 1
+
+
+def test_fina_indicator_duplicate_row_selection_and_nan_skipping() -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="by_symbol")
+    df = source.fetch_financial_pit_by_symbol("XSHG:600518")
+    fina = df.loc[
+        (df["statement"] == "fina_indicator")
+        & (df["report_period_end"] == date(2023, 9, 30))
+    ]
+    assert fina["update_flag"].tolist() == [0, 0, 0, 0, 0, 0]
+    assert set(fina["report_type"]) == {"1"}
+    assert set(fina["ann_date"]) == {date(2023, 10, 28)}
+    by_field = fina.set_index("field")
+    assert by_field.loc["roe_wa", "value"] == pytest.approx(-0.0215)
+    assert by_field.loc["roa", "value"] == pytest.approx(0.005)
+    assert by_field.loc["gross_margin", "value"] == pytest.approx(0.125)
+    assert by_field.loc["net_margin", "value"] == pytest.approx(-0.03)
+    assert by_field.loc["debt_to_assets", "value"] == pytest.approx(0.45)
+    assert by_field.loc["net_profit_dedt", "value"] == pytest.approx(-313_853_081.39)
+    assert len(fina) == 6
+    assert df["value"].notna().all()
+
+
+def test_pagination_limit_100_offset_overlap_dedupe() -> None:
+    rows: list[dict[str, Any]] = []
+    year = 1930
+    sequence = 0
+    while sequence < 235:
+        for month, day in ((3, 31), (6, 30), (9, 30), (12, 31)):
+            if sequence >= 235:
+                break
+            end = date(year, month, day)
+            ann = end + timedelta(days=30)
+            rows.append(
+                {
+                    "ts_code": "600000.SH",
+                    "ann_date": ann.strftime("%Y%m%d"),
+                    "f_ann_date": ann.strftime("%Y%m%d"),
+                    "end_date": end.strftime("%Y%m%d"),
+                    "report_type": "1",
+                    "update_flag": "0",
+                    "revenue": float(sequence),
+                }
+            )
+            sequence += 1
+        year += 1
+
+    client = FakeFinancialTushareClient(
+        page_cap=100,
+        overlap=1,
+        data={"income": rows, "balancesheet": [], "cashflow": [], "fina_indicator": []},
+    )
+    source = TushareSource(client=client, financial_batch_mode="by_symbol")
+    df = source.fetch_financial_pit_by_symbol("XSHG:600000")
+    assert len(df) == 235
+    assert df["report_period"].nunique() == 235
+    income_calls = [
+        kw for name, kw in client.calls if name == "income" and kw.get("report_type") == "1"
+    ]
+    assert [kw["limit"] for kw in income_calls] == [100, 100, 100]
+    assert [kw["offset"] for kw in income_calls] == [0, 100, 200]
+
+
+def test_resolve_financial_batch_mode_auto_fallback_caching_and_probe() -> None:
+    denied_client = FakeFinancialTushareClient(denied_endpoints={"income_vip"})
+    auto_source = TushareSource(client=denied_client, financial_batch_mode="auto")
+    assert auto_source.resolve_financial_batch_mode() == "by_symbol"
+    vip_calls = [c for c in denied_client.calls if c[0] == "income_vip"]
+    assert len(vip_calls) == 1
+    assert vip_calls[0][1].get("limit") == 1
+    # Cached: no additional probe call
+    assert auto_source.resolve_financial_batch_mode() == "by_symbol"
+    assert len([c for c in denied_client.calls if c[0] == "income_vip"]) == 1
+
+    # probe() notes resolved by_symbol mode and verifies single-stock endpoint
+    probe_client = FakeFinancialTushareClient(denied_endpoints={"income_vip"})
+    probe_source = TushareSource(
+        client=probe_client,
+        financial_batch_mode="auto",
+        today_fn=lambda: date(2024, 4, 30),
+        probe_sample_date=date(2024, 4, 30),
+    )
+    caps = probe_source.probe()
+    assert caps["financial_pit"].status == "verified"
+    assert "mode=by_symbol" in caps["financial_pit"].note
+    assert len([c for c in probe_client.calls if c[0] == "income_vip"]) == 1
+    income_probe = [c for c in probe_client.calls if c[0] == "income"]
+    assert income_probe and income_probe[-1][1].get("ts_code") == "600000.SH"
+
+    # VIP allowed via auto: probe notes mode=vip without duplicate VIP probe call
+    vip_client = FakeFinancialTushareClient()
+    vip_source = TushareSource(
+        client=vip_client,
+        financial_batch_mode="auto",
+        today_fn=lambda: date(2024, 4, 30),
+        probe_sample_date=date(2024, 4, 30),
+    )
+    vip_caps = vip_source.probe()
+    assert vip_caps["financial_pit"].status == "verified"
+    assert "mode=vip" in vip_caps["financial_pit"].note
+    assert len([c for c in vip_client.calls if c[0] == "income_vip"]) == 1
+
+    # Explicit modes are honored without network probing
+    explicit_vip_client = FakeFinancialTushareClient()
+    explicit_vip = TushareSource(
+        client=explicit_vip_client, financial_batch_mode="vip"
+    )
+    assert explicit_vip.resolve_financial_batch_mode() == "vip"
+    assert explicit_vip_client.calls == []
+    explicit_sym_client = FakeFinancialTushareClient()
+    explicit_sym = TushareSource(
+        client=explicit_sym_client, financial_batch_mode="by_symbol"
+    )
+    assert explicit_sym.resolve_financial_batch_mode() == "by_symbol"
+    assert explicit_sym_client.calls == []
+
+    # Transient errors propagate instead of falling back
+    error_client = FakeFinancialTushareClient(
+        endpoint_errors={"income_vip": ConnectionError("network down")}
+    )
+    error_source = TushareSource(
+        client=error_client,
+        financial_batch_mode="auto",
+        retry_times=0,
+        sleep_fn=lambda _sec: None,
+    )
+    with pytest.raises(QuantError) as exc_info:
+        error_source.resolve_financial_batch_mode()
+    assert exc_info.value.code == SOURCE_RATE_LIMITED
+
+
+# ---------------------------------------------------------------------------
+# Sync / update orchestration tests
+# ---------------------------------------------------------------------------
+
+
+def _vip_client_weekend_cal_rows() -> list[tuple[date, bool]]:
+    return [
+        (date(2024, 4, 26), True),
+        (date(2024, 4, 27), False),
+        (date(2024, 4, 28), False),
+        (date(2024, 4, 29), True),
+    ]
+
+
+def test_sync_vip_prerolls_two_years_checkpoints_canonical_and_resume(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    report = sync(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+    )
+    period_keys = [step.checkpoint_key for step in report.steps]
+    assert period_keys[0] == "2022-03-31"
+    assert "2022-06-30" in period_keys
+    assert period_keys[-1] == "2024-03-31"
+    assert len(period_keys) == 9  # 2022Q1..Q4 + 2023Q1..Q4 + 2024Q1
+    assert store.is_checkpoint_completed("financial_pit", "2022-03-31")
+    assert store.is_checkpoint_completed("financial_pit", "2024-03-31")
+    assert any(
+        name == "income_vip" and kw.get("period") == "20220331"
+        for name, kw in client.calls
+    )
+    canonical = store.read_canonical("financial_pit")
+    assert len(canonical) > 0
+    assert {
+        "XSHG:600000",
+        "XSHE:000018",
+    } <= set(canonical["instrument_id"])
+
+    # Resume skips every completed period without any additional API calls
+    calls_before = len(client.calls)
+    report_resume = sync(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+        resume=True,
+    )
+    assert len(client.calls) == calls_before
+    assert report_resume.resumed_count == 9
+    assert report_resume.completed_count == 0
+
+
+def test_sync_by_symbol_covers_delisted_instruments_subset_and_resume(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+
+    # 1. Full stock_basic list (L + delisted D)
+    store_full = DataStore(tmp_path / "full", sources_config=cfg)
+    store_full.write_canonical(
+        "stock_basic",
+        _stock_basic_df(
+            [
+                ("XSHG:600000", "L", None),
+                ("XSHG:600111", "D", date(2024, 6, 20)),
+            ]
+        ),
+    )
+    client_full = FakeFinancialTushareClient()
+    source_full = TushareSource(client=client_full, financial_batch_mode="by_symbol")
+    report_full = sync(
+        store_full,
+        {"tushare": source_full},
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+    )
+    assert [step.checkpoint_key for step in report_full.steps] == [
+        "XSHG:600000",
+        "XSHG:600111",
+    ]
+    called_codes = {
+        kw.get("ts_code") for name, kw in client_full.calls if name == "income"
+    }
+    assert called_codes == {"600000.SH", "600111.SH"}
+    canonical = store_full.read_canonical("financial_pit")
+    assert {"XSHG:600000", "XSHG:600111"} <= set(canonical["instrument_id"])
+
+    # 2. --instruments subset
+    store_subset = DataStore(tmp_path / "subset", sources_config=cfg)
+    client_subset = FakeFinancialTushareClient()
+    source_subset = TushareSource(
+        client=client_subset, financial_batch_mode="by_symbol"
+    )
+    report_subset = sync(
+        store_subset,
+        {"tushare": source_subset},
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+        instruments=["600000.SH"],
+    )
+    assert [step.checkpoint_key for step in report_subset.steps] == ["XSHG:600000"]
+    subset_codes = {
+        kw.get("ts_code") for name, kw in client_subset.calls if name == "income"
+    }
+    assert subset_codes == {"600000.SH"}
+
+    # 3. Mid-symbol error then resume skips completed symbols without refetch
+    store_resume = DataStore(tmp_path / "resume", sources_config=cfg)
+    store_resume.write_canonical(
+        "stock_basic",
+        _stock_basic_df(
+            [
+                ("XSHG:600000", "L", None),
+                ("XSHG:600111", "D", date(2024, 6, 20)),
+            ]
+        ),
+    )
+    client_resume = FakeFinancialTushareClient()
+    client_resume.raise_once[("income", "600111.SH")] = "network down"
+    source_resume = TushareSource(
+        client=client_resume,
+        financial_batch_mode="by_symbol",
+        retry_times=0,
+        sleep_fn=lambda _sec: None,
+    )
+    with pytest.raises(QuantError):
+        sync(
+            store_resume,
+            {"tushare": source_resume},
+            cfg,
+            date(2024, 1, 1),
+            date(2024, 3, 31),
+            datasets=["financial_pit"],
+        )
+    assert store_resume.is_checkpoint_completed("financial_pit", "XSHG:600000")
+    cp_failed = store_resume.get_checkpoint("financial_pit", "XSHG:600111")
+    assert cp_failed is not None and cp_failed.status == "failed"
+
+    client_resume.calls.clear()
+    report_retry = sync(
+        store_resume,
+        {"tushare": source_resume},
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+        resume=True,
+    )
+    retry_codes = {
+        kw.get("ts_code") for name, kw in client_resume.calls if name == "income"
+    }
+    assert "600000.SH" not in retry_codes
+    assert "600111.SH" in retry_codes
+    statuses = {step.checkpoint_key: step.status for step in report_retry.steps}
+    assert statuses["XSHG:600000"] == "resumed"
+    assert statuses["XSHG:600111"] == "completed"
+
+
+def test_update_vip_weekend_watermark_and_closed_day_explicit(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_client_weekend_cal_rows()))
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    # Friday update fetches Friday announcements and sets watermark
+    report_fri = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 26),
+        datasets=["financial_pit"],
+    )
+    assert report_fri.completed_count == 1
+    watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark is not None
+    assert watermark.status == "completed"
+    assert watermark.note == "2024-04-26"
+    assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-26")
+    canonical_fri = store.read_canonical("financial_pit")
+    assert "XSHG:600333" in set(canonical_fri["instrument_id"])
+    assert "XSHG:600111" not in set(canonical_fri["instrument_id"])
+
+    # Monday update catches Saturday + Sunday announcements via natural-day watermark
+    calls_before_monday = len(client.calls)
+    report_mon = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    monday_ann_dates = {
+        kw["ann_date"]
+        for name, kw in client.calls[calls_before_monday:]
+        if name == "income_vip" and "ann_date" in kw
+    }
+    assert monday_ann_dates == {"20240427", "20240428", "20240429"}
+    assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-27")
+    assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-28")
+    assert store.is_checkpoint_completed("financial_pit", "ann:2024-04-29")
+    watermark_mon = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_mon is not None and watermark_mon.note == "2024-04-29"
+    canonical_mon = store.read_canonical("financial_pit")
+    assert {"XSHG:600111", "XSHG:600222"} <= set(canonical_mon["instrument_id"])
+    assert report_mon.completed_count == 3
+
+    # Closed-day explicit datasets=["financial_pit"] still executes
+    store_closed = DataStore(tmp_path / "closed", sources_config=cfg)
+    store_closed.write_canonical(
+        "trade_cal", _trade_cal_df(_vip_client_weekend_cal_rows())
+    )
+    source_closed = TushareSource(
+        client=FakeFinancialTushareClient(), financial_batch_mode="vip"
+    )
+    report_closed = update(
+        store_closed,
+        {"tushare": source_closed},
+        cfg,
+        date(2024, 4, 27),
+        datasets=["financial_pit"],
+    )
+    assert report_closed.is_trading_day is False
+    assert report_closed.completed_count == 1
+    assert "XSHG:600111" in set(
+        store_closed.read_canonical("financial_pit")["instrument_id"]
+    )
+
+    # Financial-only update also bypasses missing trade_cal guard
+    store_nocal = DataStore(tmp_path / "nocal", sources_config=cfg)
+    source_nocal = TushareSource(
+        client=FakeFinancialTushareClient(), financial_batch_mode="vip"
+    )
+    report_nocal = update(
+        store_nocal,
+        {"tushare": source_nocal},
+        cfg,
+        date(2024, 4, 27),
+        datasets=["financial_pit"],
+    )
+    assert report_nocal.completed_count == 1
+    assert "XSHG:600111" in set(
+        store_nocal.read_canonical("financial_pit")["instrument_id"]
+    )
+
+
+def test_update_default_vip_includes_financial_and_by_symbol_skips(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cfg = load_sources_config()
+    cal_rows = _vip_client_weekend_cal_rows()
+
+    # VIP default update includes financial_pit automatically
+    store_vip = DataStore(tmp_path / "vip", sources_config=cfg)
+    store_vip.write_canonical("trade_cal", _trade_cal_df(cal_rows))
+    source_vip = TushareSource(
+        client=FakeFinancialTushareClient(), financial_batch_mode="vip"
+    )
+    report_vip = update(
+        store_vip,
+        {"tushare": source_vip},
+        cfg,
+        date(2024, 4, 29),
+    )
+    assert any(step.dataset == "financial_pit" for step in report_vip.steps)
+    assert {"XSHG:600111", "XSHG:600222"} <= set(
+        store_vip.read_canonical("financial_pit")["instrument_id"]
+    )
+
+    # by_symbol default update skips financial_pit with a clear log and no financial calls
+    store_sym = DataStore(tmp_path / "sym", sources_config=cfg)
+    store_sym.write_canonical("trade_cal", _trade_cal_df(cal_rows))
+    client_sym = FakeFinancialTushareClient()
+    source_sym = TushareSource(client=client_sym, financial_batch_mode="by_symbol")
+    with caplog.at_level(logging.WARNING, logger="qw.data.sync"):
+        report_sym = update(
+            store_sym,
+            {"tushare": source_sym},
+            cfg,
+            date(2024, 4, 29),
+        )
+    assert not any(step.dataset == "financial_pit" for step in report_sym.steps)
+    financial_endpoints = {
+        "income",
+        "balancesheet",
+        "cashflow",
+        "fina_indicator",
+    }
+    assert not any(name in financial_endpoints for name, _ in client_sym.calls)
+    assert store_sym.read_canonical("financial_pit").empty
+    log_text = "\n".join(rec.message for rec in caplog.records)
+    assert "financial_pit" in log_text
+    assert "by_symbol" in log_text
+
+    # Explicit datasets=["financial_pit"] in by_symbol mode fetches only requested subset
+    store_explicit = DataStore(tmp_path / "explicit", sources_config=cfg)
+    store_explicit.write_canonical("trade_cal", _trade_cal_df(cal_rows))
+    client_explicit = FakeFinancialTushareClient()
+    source_explicit = TushareSource(
+        client=client_explicit, financial_batch_mode="by_symbol"
+    )
+    report_explicit = update(
+        store_explicit,
+        {"tushare": source_explicit},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+        instruments=["600000.SH"],
+    )
+    assert [step.checkpoint_key for step in report_explicit.steps] == ["XSHG:600000"]
+    assert "XSHG:600000" in set(
+        store_explicit.read_canonical("financial_pit")["instrument_id"]
+    )
+
+
+def test_akshare_qmt_and_sync_route_financial_pit_raise_source_unsupported(
+    tmp_path: Path,
+) -> None:
+    ak = AKShareSource()
+    qmt = QmtExportDataSource(export_dir=None)
+    for adapter in (ak, qmt):
+        with pytest.raises(QuantError) as exc_resolve:
+            adapter.resolve_financial_batch_mode()
+        assert exc_resolve.value.code == SOURCE_UNSUPPORTED
+        with pytest.raises(QuantError) as exc_period:
+            adapter.fetch_financial_pit_by_period(date(2024, 3, 31))
+        assert exc_period.value.code == SOURCE_UNSUPPORTED
+        with pytest.raises(QuantError) as exc_ann:
+            adapter.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
+        assert exc_ann.value.code == SOURCE_UNSUPPORTED
+        with pytest.raises(QuantError) as exc_symbol:
+            adapter.fetch_financial_pit_by_symbol("XSHG:600000")
+        assert exc_symbol.value.code == SOURCE_UNSUPPORTED
+
+    custom_cfg = SourcesConfig(
+        datasets={
+            "financial_pit": DatasetRouteConfig(
+                primary="akshare", fallback=[], forbid_cross_source_mix=True
+            )
+        }
+    )
+    store = DataStore(tmp_path / "ak", sources_config=custom_cfg)
+    with pytest.raises(QuantError) as exc_sync:
+        sync(
+            store,
+            {"akshare": ak},
+            custom_cfg,
+            date(2024, 1, 1),
+            date(2024, 3, 31),
+            datasets=["financial_pit"],
+        )
+    assert exc_sync.value.code == SOURCE_UNSUPPORTED
+
+
+# ---------------------------------------------------------------------------
+# CLI wiring tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_sync_and_update_instruments_wiring_and_run_meta(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    client = FakeFinancialTushareClient()
+
+    def _factory(
+        cfg: SourcesConfig, paths: RuntimePathsConfig
+    ) -> dict[str, Any]:
+        return {
+            "tushare": TushareSource(
+                client=client, financial_batch_mode="by_symbol"
+            )
+        }
+
+    rc_sync = main(
+        [
+            "data",
+            "sync",
+            "--start",
+            "2024-01-01",
+            "--end",
+            "2024-03-31",
+            "--datasets",
+            "financial_pit",
+            "--instruments",
+            "XSHG:600000",
+            "--data-dir",
+            str(data_dir),
+            "--runs-dir",
+            str(runs_dir),
+            "--skip-quality",
+        ],
+        source_factory=_factory,
+    )
+    assert rc_sync == EXIT_OK
+    store = DataStore(data_dir)
+    assert "XSHG:600000" in set(
+        store.read_canonical("financial_pit")["instrument_id"]
+    )
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].params["datasets"] == ["financial_pit"]
+    assert metas[0].params["instruments"] == ["XSHG:600000"]
+
+    # Closed natural day explicit financial_pit-only update via CLI (no trade_cal)
+    runs_dir2 = tmp_path / "runs2"
+    rc_update = main(
+        [
+            "data",
+            "update",
+            "--date",
+            "2024-04-27",
+            "--datasets",
+            "financial_pit",
+            "--instruments",
+            "XSHG:600000",
+            "--data-dir",
+            str(data_dir),
+            "--runs-dir",
+            str(runs_dir2),
+            "--skip-quality",
+        ],
+        source_factory=_factory,
+    )
+    assert rc_update == EXIT_OK
+    metas2 = _load_all_run_metas(runs_dir2)
+    assert len(metas2) == 1
+    assert metas2[0].params["date"] == "2024-04-27"
+    assert metas2[0].params["datasets"] == ["financial_pit"]
+    assert metas2[0].params["instruments"] == ["XSHG:600000"]
+
+
+def test_cli_probe_writes_financial_pit_mode_note(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "runs"
+    cap_out = tmp_path / "capabilities.yaml"
+    client = FakeFinancialTushareClient()
+    source = TushareSource(
+        client=client,
+        financial_batch_mode="by_symbol",
+        today_fn=lambda: date(2024, 4, 30),
+        probe_sample_date=date(2024, 4, 30),
+    )
+
+    def _factory(
+        cfg: SourcesConfig, paths: RuntimePathsConfig
+    ) -> dict[str, Any]:
+        return {"tushare": source}
+
+    rc = main(
+        [
+            "data",
+            "probe",
+            "--output",
+            str(cap_out),
+            "--runs-dir",
+            str(runs_dir),
+        ],
+        source_factory=_factory,
+    )
+    assert rc == EXIT_OK
+    manifest = load_capabilities_manifest(cap_out)
+    cap = manifest.providers["tushare"].datasets["financial_pit"]
+    assert cap.status == "verified"
+    assert "mode=by_symbol" in cap.note

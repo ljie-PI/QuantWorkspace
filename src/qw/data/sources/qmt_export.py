@@ -1037,6 +1037,25 @@ class QmtExportDataSource:
     def fetch_industry_map(self) -> pd.DataFrame:
         self._unsupported("fetch_industry_map")
 
+    # -- Financial PIT protocol methods (explicitly unsupported, ADR-0006) ----
+
+    def resolve_financial_batch_mode(self) -> Literal["vip", "by_symbol"]:
+        self._unsupported("financial_pit")
+
+    def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
+        self._unsupported("financial_pit")
+
+    def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
+        self._unsupported("financial_pit")
+
+    def fetch_financial_pit_by_symbol(
+        self,
+        instrument_id: str,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        self._unsupported("financial_pit")
+
 
 __all__ = [
     "DAILY_COLUMNS",

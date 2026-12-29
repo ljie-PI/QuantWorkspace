@@ -10,14 +10,15 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
-from qw.core.config import TushareSourceConfig
+from qw.core.config import FinancialBatchMode, TushareSourceConfig
 from qw.core.errors import (
     CFG_INVALID,
     SOURCE_AUTH_FAILED,
@@ -32,6 +33,7 @@ from qw.data.sources._common import (
     DAILY_BASIC_COLS,
     DAILY_COLS,
     DIVIDEND_COLS,
+    FINANCIAL_PIT_COLS,
     INDEX_DAILY_COLS,
     INDUSTRY_MAP_COLS,
     NAMECHANGE_COLS,
@@ -72,6 +74,7 @@ _MIC_TO_TS_SUFFIX: dict[str, str] = {
 }
 
 _AUTH_KEYWORDS: tuple[str, ...] = (
+    "40203",
     "没有接口访问权限",
     "没有权限",
     "权限",
@@ -108,6 +111,90 @@ _DIVIDEND_FIELDS = (
     "ts_code,end_date,ann_date,div_proc,stk_div,stk_bo_rate,stk_co_rate,"
     "cash_div,cash_div_tax,record_date,ex_date,pay_date,div_listdate"
 )
+
+_FINANCIAL_PAGE_SIZE = 100
+_FINANCIAL_REPORT_TYPES: tuple[str, ...] = ("1", "4", "5")
+_REPORT_TYPE_PRIORITY: dict[str, int] = {"4": 3, "1": 2, "5": 1}
+_STANDARD_QUARTER_ENDS: frozenset[tuple[int, int]] = frozenset(
+    {(3, 31), (6, 30), (9, 30), (12, 31)}
+)
+_FINANCIAL_STATEMENTS: tuple[str, ...] = (
+    "income",
+    "balancesheet",
+    "cashflow",
+    "fina_indicator",
+)
+
+
+@dataclass(frozen=True)
+class FinancialFieldMapping:
+    """Declarative Tushare source-field -> canonical financial_pit field mapping."""
+
+    statement: str
+    source_field: str
+    canonical_field: str
+    metric_kind: str
+    multiplier: float
+
+
+FINANCIAL_PIT_FIELD_MAPPINGS: tuple[FinancialFieldMapping, ...] = (
+    # income / income_vip
+    FinancialFieldMapping("income", "revenue", "revenue", "flow_ytd", 1.0),
+    FinancialFieldMapping("income", "oper_cost", "oper_cost", "flow_ytd", 1.0),
+    FinancialFieldMapping("income", "operate_profit", "oper_profit", "flow_ytd", 1.0),
+    FinancialFieldMapping("income", "n_income", "net_profit", "flow_ytd", 1.0),
+    FinancialFieldMapping("income", "n_income_attr_p", "net_profit_attr", "flow_ytd", 1.0),
+    # balancesheet / balancesheet_vip
+    FinancialFieldMapping("balancesheet", "total_assets", "total_assets", "stock_point", 1.0),
+    FinancialFieldMapping("balancesheet", "total_liab", "total_liab", "stock_point", 1.0),
+    FinancialFieldMapping(
+        "balancesheet",
+        "total_hldr_eqy_exc_min_int",
+        "total_equity",
+        "stock_point",
+        1.0,
+    ),
+    FinancialFieldMapping(
+        "balancesheet",
+        "total_hldr_eqy_inc_min_int",
+        "total_equity_incl_min_int",
+        "stock_point",
+        1.0,
+    ),
+    FinancialFieldMapping(
+        "balancesheet", "total_cur_assets", "total_cur_assets", "stock_point", 1.0
+    ),
+    FinancialFieldMapping(
+        "balancesheet", "total_cur_liab", "total_cur_liab", "stock_point", 1.0
+    ),
+    FinancialFieldMapping("balancesheet", "money_cap", "money_cap", "stock_point", 1.0),
+    # cashflow / cashflow_vip
+    FinancialFieldMapping("cashflow", "n_cashflow_act", "ocf", "flow_ytd", 1.0),
+    FinancialFieldMapping("cashflow", "n_cashflow_inv_act", "icf", "flow_ytd", 1.0),
+    FinancialFieldMapping(
+        "cashflow", "c_pay_acq_const_fiolta", "capex", "flow_ytd", 1.0
+    ),
+    # fina_indicator / fina_indicator_vip
+    FinancialFieldMapping("fina_indicator", "roe_waa", "roe_wa", "ratio", 0.01),
+    FinancialFieldMapping("fina_indicator", "roa", "roa", "ratio", 0.01),
+    FinancialFieldMapping(
+        "fina_indicator", "grossprofit_margin", "gross_margin", "ratio", 0.01
+    ),
+    FinancialFieldMapping(
+        "fina_indicator", "netprofit_margin", "net_margin", "ratio", 0.01
+    ),
+    FinancialFieldMapping(
+        "fina_indicator", "debt_to_assets", "debt_to_assets", "ratio", 0.01
+    ),
+    FinancialFieldMapping(
+        "fina_indicator", "profit_dedt", "net_profit_dedt", "flow_ytd", 1.0
+    ),
+)
+
+_FINANCIAL_MAPPINGS_BY_STATEMENT: dict[str, tuple[FinancialFieldMapping, ...]] = {
+    stmt: tuple(row for row in FINANCIAL_PIT_FIELD_MAPPINGS if row.statement == stmt)
+    for stmt in _FINANCIAL_STATEMENTS
+}
 
 
 def _to_tushare_code(instrument_id: str) -> str:
@@ -183,6 +270,70 @@ def _pages_equal(left: pd.DataFrame, right: pd.DataFrame) -> bool:
     )
 
 
+def _parse_financial_date(val: Any) -> date | None:
+    try:
+        return parse_optional_date(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_report_type(val: Any, default: str | None = None) -> str | None:
+    if _is_scalar_na(val):
+        return default
+    if isinstance(val, (bool, np.bool_)):
+        return default
+    if isinstance(val, (int, np.integer)):
+        return str(int(val))
+    if isinstance(val, (float, np.floating)):
+        numeric = float(val)
+        if math.isnan(numeric):
+            return default
+        if numeric.is_integer():
+            return str(int(numeric))
+        return str(numeric).strip()
+    text = str(val).strip()
+    if not text:
+        return default
+    if text.endswith(".0") and text[:-2].isdigit():
+        return text[:-2]
+    return text
+
+
+def _parse_update_flag(val: Any, default: int = 0) -> int:
+    if _is_scalar_na(val):
+        return default
+    if isinstance(val, (bool, np.bool_)):
+        return int(bool(val))
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        text = str(val).strip()
+        if text in ("0", "1"):
+            return int(text)
+        return default
+
+
+def _coerce_finite_float(val: Any) -> float | None:
+    if _is_scalar_na(val):
+        return None
+    try:
+        numeric = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric
+
+
+def _quarter_period_info(report_period_end: date) -> tuple[int, int] | None:
+    month_day = (report_period_end.month, report_period_end.day)
+    if month_day not in _STANDARD_QUARTER_ENDS:
+        return None
+    quarter = {3: 1, 6: 2, 9: 3, 12: 4}[report_period_end.month]
+    report_period = report_period_end.year * 100 + quarter
+    return report_period, quarter
+
+
 class TushareSource:
     """Tushare Pro adapter strictly fetching raw unadjusted prices by ``trade_date``."""
 
@@ -206,8 +357,25 @@ class TushareSource:
         today_fn: Callable[[], date] = today_shanghai,
         probe_sample_date: date | None = None,
         sdk_version: str | None = None,
+        financial_batch_mode: FinancialBatchMode | None = None,
     ) -> None:
         cfg = config or TushareSourceConfig()
+        resolved_batch_mode: FinancialBatchMode = (
+            cfg.financial_batch_mode if financial_batch_mode is None else financial_batch_mode
+        )
+        if resolved_batch_mode not in ("auto", "vip", "by_symbol"):
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    "financial_batch_mode must be one of 'auto', 'vip', 'by_symbol', "
+                    f"got {resolved_batch_mode!r}"
+                ),
+                details={"financial_batch_mode": str(resolved_batch_mode)},
+            )
+        self.financial_batch_mode: FinancialBatchMode = resolved_batch_mode
+        self._resolved_financial_mode: Literal["vip", "by_symbol"] | None = None
+        self._vip_probe_sample_df: pd.DataFrame | None = None
+        self.last_financial_pit_dropped_counts: dict[str, int] = {}
         self.max_calls_per_min: int = (
             max_calls_per_min if max_calls_per_min is not None else cfg.max_calls_per_min
         )
@@ -921,6 +1089,380 @@ class TushareSource:
             details={"provider": self.name, "dataset": "market_spot"},
         )
 
+    # ------------------------------------------------------------------
+    # Financial PIT (Phase 1.5 / T1.5.3, ADR-0006)
+    # ------------------------------------------------------------------
+
+    def resolve_financial_batch_mode(self) -> Literal["vip", "by_symbol"]:
+        """Resolve effective financial PIT batch mode (VIP batch vs per-symbol)."""
+        if self.financial_batch_mode == "vip":
+            self._resolved_financial_mode = "vip"
+            return "vip"
+        if self.financial_batch_mode == "by_symbol":
+            self._resolved_financial_mode = "by_symbol"
+            return "by_symbol"
+        if self._resolved_financial_mode is not None:
+            return self._resolved_financial_mode
+        try:
+            sample = self._call_api("income_vip", limit=1)
+        except QuantError as exc:
+            if exc.code in (SOURCE_AUTH_FAILED, SOURCE_UNSUPPORTED):
+                self._resolved_financial_mode = "by_symbol"
+                return "by_symbol"
+            raise
+        self._vip_probe_sample_df = sample
+        self._resolved_financial_mode = "vip"
+        return "vip"
+
+    def _fetch_financial_endpoint_records(
+        self,
+        endpoint: str,
+        *,
+        report_type: str | None,
+        filters: dict[str, Any],
+        paginate: bool = True,
+    ) -> list[dict[str, Any]]:
+        kwargs = dict(filters)
+        if report_type is not None:
+            kwargs["report_type"] = report_type
+        if paginate:
+            raw = self._fetch_paginated(
+                endpoint, page_size=_FINANCIAL_PAGE_SIZE, **kwargs
+            )
+        else:
+            raw = self._call_api(endpoint, **kwargs)
+        if raw.empty:
+            return []
+        working = raw.drop_duplicates()
+        if report_type is not None:
+            if "report_type" in working.columns:
+                mask = [
+                    _parse_report_type(val, default=None) == report_type
+                    for val in working["report_type"].tolist()
+                ]
+                working = working.loc[mask]
+            else:
+                working = working.copy()
+                working["report_type"] = report_type
+            if working.empty:
+                return []
+        return [
+            {str(k): v for k, v in rec.items()}
+            for rec in working.to_dict(orient="records")
+        ]
+
+    def _collect_financial_records(
+        self,
+        *,
+        vip: bool,
+        filters: dict[str, Any],
+    ) -> list[tuple[str, dict[str, Any], str | None]]:
+        records: list[tuple[str, dict[str, Any], str | None]] = []
+        paginate = not vip
+        for statement in _FINANCIAL_STATEMENTS:
+            endpoint = f"{statement}_vip" if vip else statement
+            if statement == "fina_indicator":
+                recs = self._fetch_financial_endpoint_records(
+                    endpoint,
+                    report_type=None,
+                    filters=filters,
+                    paginate=paginate,
+                )
+                records.extend((statement, rec, None) for rec in recs)
+            else:
+                for report_type in _FINANCIAL_REPORT_TYPES:
+                    recs = self._fetch_financial_endpoint_records(
+                        endpoint,
+                        report_type=report_type,
+                        filters=filters,
+                        paginate=paginate,
+                    )
+                    records.extend((statement, rec, report_type) for rec in recs)
+        return records
+
+    def _normalize_financial_pit_rows(
+        self,
+        records: list[tuple[str, dict[str, Any], str | None]],
+    ) -> pd.DataFrame:
+        counts: dict[str, int] = {
+            "non_standard_period": 0,
+            "b_share": 0,
+            "invalid_instrument": 0,
+            "missing_ann_date": 0,
+            "ann_date_before_period_end": 0,
+            "unknown_report_type": 0,
+        }
+        flattened: list[dict[str, Any]] = []
+        fina_candidates: list[
+            tuple[int, dict[str, Any], dict[str, Any]]
+        ] = []
+
+        for statement, rec, requested_rt in records:
+            ts_code_raw = rec.get("ts_code")
+            if _is_scalar_na(ts_code_raw) or not str(ts_code_raw).strip():
+                counts["invalid_instrument"] += 1
+                continue
+            try:
+                instrument_id = normalize_instrument_id(str(ts_code_raw))
+            except ValueError:
+                counts["invalid_instrument"] += 1
+                continue
+            _, symbol = instrument_id.split(":", 1)
+            if is_b_share_symbol(symbol):
+                counts["b_share"] += 1
+                continue
+
+            report_period_end = _parse_financial_date(rec.get("end_date"))
+            if report_period_end is None:
+                counts["non_standard_period"] += 1
+                continue
+            period_info = _quarter_period_info(report_period_end)
+            if period_info is None:
+                counts["non_standard_period"] += 1
+                continue
+            report_period, _quarter = period_info
+
+            if statement == "fina_indicator":
+                ann_date = _parse_financial_date(rec.get("ann_date"))
+                if ann_date is None:
+                    counts["missing_ann_date"] += 1
+                    continue
+                if ann_date < report_period_end:
+                    counts["ann_date_before_period_end"] += 1
+                    continue
+                non_null_count = sum(
+                    1
+                    for mapping in _FINANCIAL_MAPPINGS_BY_STATEMENT[statement]
+                    if _coerce_finite_float(rec.get(mapping.source_field)) is not None
+                )
+                base: dict[str, Any] = {
+                    "instrument_id": instrument_id,
+                    "report_period_end": report_period_end,
+                    "report_period": report_period,
+                    "ann_date": ann_date,
+                    "update_flag": 0,
+                    "report_type": "1",
+                    "statement": statement,
+                    "source": self.name,
+                }
+                fina_candidates.append((non_null_count, base, rec))
+                continue
+
+            report_type = _parse_report_type(rec.get("report_type"), requested_rt)
+            if report_type is None or report_type not in _REPORT_TYPE_PRIORITY:
+                counts["unknown_report_type"] += 1
+                continue
+            if requested_rt is not None and report_type != requested_rt:
+                continue
+            update_flag = _parse_update_flag(rec.get("update_flag"), 0)
+            ann_raw = _parse_financial_date(rec.get("ann_date"))
+            f_ann_raw = _parse_financial_date(rec.get("f_ann_date"))
+            if report_type == "5":
+                effective_ann_date = ann_raw if ann_raw is not None else f_ann_raw
+            elif ann_raw is not None and f_ann_raw is not None:
+                effective_ann_date = max(ann_raw, f_ann_raw)
+            elif ann_raw is not None:
+                effective_ann_date = ann_raw
+            else:
+                effective_ann_date = f_ann_raw
+            if effective_ann_date is None:
+                counts["missing_ann_date"] += 1
+                continue
+            if effective_ann_date < report_period_end:
+                counts["ann_date_before_period_end"] += 1
+                continue
+
+            for mapping in _FINANCIAL_MAPPINGS_BY_STATEMENT[statement]:
+                numeric = _coerce_finite_float(rec.get(mapping.source_field))
+                if numeric is None:
+                    continue
+                flattened.append(
+                    {
+                        "instrument_id": instrument_id,
+                        "report_period_end": report_period_end,
+                        "report_period": report_period,
+                        "ann_date": effective_ann_date,
+                        "update_flag": update_flag,
+                        "report_type": report_type,
+                        "statement": statement,
+                        "field": mapping.canonical_field,
+                        "metric_kind": mapping.metric_kind,
+                        "value": numeric * mapping.multiplier,
+                        "source": self.name,
+                    }
+                )
+
+        # fina_indicator: choose row with most non-null mapped values per disclosure key.
+        fina_best: dict[
+            tuple[str, date, date], tuple[int, dict[str, Any], dict[str, Any]]
+        ] = {}
+        for non_null_count, base, rec in fina_candidates:
+            group_key = (
+                str(base["instrument_id"]),
+                base["report_period_end"],
+                base["ann_date"],
+            )
+            existing_best = fina_best.get(group_key)
+            if existing_best is None or non_null_count > existing_best[0]:
+                fina_best[group_key] = (non_null_count, base, rec)
+        for _count, base, rec in fina_best.values():
+            for mapping in _FINANCIAL_MAPPINGS_BY_STATEMENT["fina_indicator"]:
+                numeric = _coerce_finite_float(rec.get(mapping.source_field))
+                if numeric is None:
+                    continue
+                flattened.append(
+                    {
+                        **base,
+                        "field": mapping.canonical_field,
+                        "metric_kind": mapping.metric_kind,
+                        "value": numeric * mapping.multiplier,
+                    }
+                )
+
+        # Collision priority when report types collapse onto one canonical PK.
+        deduped: dict[tuple[Any, ...], dict[str, Any]] = {}
+        for row in flattened:
+            key = (
+                row["instrument_id"],
+                row["field"],
+                row["report_period"],
+                row["ann_date"],
+                row["update_flag"],
+            )
+            existing_row = deduped.get(key)
+            if existing_row is None or _REPORT_TYPE_PRIORITY.get(
+                str(row["report_type"]), 0
+            ) > _REPORT_TYPE_PRIORITY.get(str(existing_row["report_type"]), 0):
+                deduped[key] = row
+
+        self.last_financial_pit_dropped_counts = dict(counts)
+        if any(counts.values()):
+            logger.warning(
+                "tushare financial_pit dropped dirty rows: non_standard_period=%d, "
+                "b_share=%d, invalid_instrument=%d, missing_ann_date=%d, "
+                "ann_date_before_period_end=%d, unknown_report_type=%d",
+                counts["non_standard_period"],
+                counts["b_share"],
+                counts["invalid_instrument"],
+                counts["missing_ann_date"],
+                counts["ann_date_before_period_end"],
+                counts["unknown_report_type"],
+            )
+
+        rows = list(deduped.values())
+        if not rows:
+            return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+        df = pd.DataFrame(rows, columns=FINANCIAL_PIT_COLS)
+        df["report_period"] = df["report_period"].astype(int)
+        df["update_flag"] = df["update_flag"].astype(int)
+        df["value"] = df["value"].astype(float)
+        return df.sort_values(
+            [
+                "report_period_end",
+                "instrument_id",
+                "field",
+                "report_period",
+                "ann_date",
+                "update_flag",
+                "report_type",
+            ],
+            kind="mergesort",
+        ).reset_index(drop=True)
+
+    def fetch_financial_pit_by_symbol(
+        self,
+        instrument_id: str,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        canonical_id = normalize_instrument_id(instrument_id)
+        ts_code = _to_tushare_code(canonical_id)
+        records = self._collect_financial_records(
+            vip=False, filters={"ts_code": ts_code}
+        )
+        df = self._normalize_financial_pit_rows(records)
+        if start is not None:
+            df = df.loc[df["report_period_end"] >= start]
+        if end is not None:
+            df = df.loc[df["report_period_end"] <= end]
+        return df.reset_index(drop=True)
+
+    def _fetch_financial_pit_vip(
+        self,
+        *,
+        date_field: Literal["period", "ann_date"],
+        target: date,
+    ) -> pd.DataFrame:
+        filters: dict[str, Any] = {date_field: fmt_date(target)}
+        records = self._collect_financial_records(vip=True, filters=filters)
+        filtered: list[tuple[str, dict[str, Any], str | None]] = []
+        for statement, rec, rt in records:
+            if date_field == "period":
+                if _parse_financial_date(rec.get("end_date")) == target:
+                    filtered.append((statement, rec, rt))
+            else:
+                ann_raw = _parse_financial_date(rec.get("ann_date"))
+                f_ann_raw = _parse_financial_date(rec.get("f_ann_date"))
+                if ann_raw == target or f_ann_raw == target:
+                    filtered.append((statement, rec, rt))
+        return self._normalize_financial_pit_rows(filtered)
+
+    def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
+        return self._fetch_financial_pit_vip(date_field="period", target=period)
+
+    def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
+        return self._fetch_financial_pit_vip(date_field="ann_date", target=ann_date)
+
+    def _probe_financial_by_symbol(self) -> pd.DataFrame:
+        try:
+            return self._call_api(
+                "income",
+                ts_code="600000.SH",
+                report_type="1",
+                limit=5,
+            )
+        except QuantError as exc:
+            if exc.code == SOURCE_UNSUPPORTED:
+                return self._call_api("fina_indicator", ts_code="600000.SH", limit=5)
+            raise
+
+    def _probe_financial_pit(self) -> EndpointCapability:
+        now = datetime.now(SHANGHAI_TZ)
+        try:
+            mode = self.resolve_financial_batch_mode()
+        except QuantError as exc:
+            redacted_msg = redact_token(exc.message, self._resolved_token)
+            return EndpointCapability(
+                status="denied" if exc.code == SOURCE_AUTH_FAILED else "unavailable",
+                verified_at=now,
+                note=redacted_msg,
+            )
+        try:
+            if mode == "vip":
+                if self.financial_batch_mode == "auto" and self._vip_probe_sample_df is not None:
+                    df = self._vip_probe_sample_df
+                else:
+                    df = self._call_api("income_vip", limit=1)
+                status: Literal["verified", "denied", "unavailable"] = "verified"
+                note = f"ok (mode=vip, rows={len(df)})"
+            else:
+                df = self._probe_financial_by_symbol()
+                status = "verified"
+                note = f"ok (mode=by_symbol, rows={len(df)})"
+        except QuantError as exc:
+            redacted_msg = redact_token(exc.message, self._resolved_token)
+            status = "denied" if exc.code == SOURCE_AUTH_FAILED else "unavailable"
+            note = f"mode={mode}; {redacted_msg}"
+        except Exception as exc:
+            status = "unavailable"
+            note = f"mode={mode}; {redact_token(str(exc), self._resolved_token)}"
+        return EndpointCapability(
+            status=status,
+            rate_limit_per_min=self.max_calls_per_min if status == "verified" else None,
+            verified_at=now,
+            note=redact_token(note, self._resolved_token),
+        )
+
     def _probe_one(
         self,
         fn: Callable[[], pd.DataFrame],
@@ -1004,6 +1546,7 @@ class TushareSource:
         results["industry_map"] = self._probe_one(
             lambda: self._call_api("index_member_all", is_new="Y", limit=5)
         )
+        results["financial_pit"] = self._probe_financial_pit()
         return results
 
 
