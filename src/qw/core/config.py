@@ -106,6 +106,23 @@ class SourcesConfig(BaseModel):
                     )
         return self
 
+    @model_validator(mode="after")
+    def _validate_financial_pit_route(self) -> SourcesConfig:
+        route = self.datasets.get("financial_pit")
+        if route is None:
+            return self
+        if (
+            route.primary != "tushare"
+            or route.fallback
+            or route.forbid_cross_source_mix is not True
+        ):
+            raise ValueError(
+                "dataset 'financial_pit' requires primary='tushare', fallback=[], "
+                "and forbid_cross_source_mix=true; cross-source financial PIT mixing "
+                "is forbidden"
+            )
+        return self
+
 
 class RuntimePathsConfig(BaseModel):
     data_dir: Path = Path("data_store")

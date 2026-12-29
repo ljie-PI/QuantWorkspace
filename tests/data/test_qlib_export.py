@@ -871,7 +871,7 @@ def _load_all_run_metas(runs_dir: Path) -> list[RunMeta]:
 
 
 class _SyntheticPrimarySource:
-    """Offline synthetic Tushare-compatible DataSource covering all Phase 1 datasets."""
+    """Offline synthetic Tushare-compatible market and Financial PIT source."""
 
     name: str = "tushare"
     sdk_version: str = "synthetic-1.0"
@@ -980,6 +980,23 @@ class _SyntheticPrimarySource:
     def fetch_industry_map(self) -> pd.DataFrame:
         self._maybe_fail_auth()
         return self._industry_map.copy()
+
+    def resolve_financial_batch_mode(self) -> str:
+        return "by_symbol"
+
+    def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+
+    def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+
+    def fetch_financial_pit_by_symbol(
+        self,
+        instrument_id: str,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
 
     def fetch_market_spot_snapshot(self) -> pd.DataFrame:
         raise QuantError(code=SOURCE_UNSUPPORTED, message="tushare has no spot snapshot")
