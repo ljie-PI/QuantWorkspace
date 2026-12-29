@@ -8,8 +8,9 @@ Hard invariants:
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -17,8 +18,74 @@ from plotly.subplots import make_subplots
 from qw.viz.queries import (
     FinancialPitResult,
     FinancialTrendPoint,
+    HealthInspectionResult,
+    HeatmapCellState,
+    IndustryBubblePoint,
+    IndustryCrossSectionResult,
+    IndustryDrilldownResult,
+    QualityHeatmapCell,
     StockOverviewResult,
 )
+
+IndustrySummaryMetric = Literal[
+    "total_circ_mv_cny",
+    "stock_count",
+    "median_pe_ttm",
+    "median_pb",
+    "limit_touches",
+]
+
+_BOARD_COLORS: Final[dict[str, str]] = {
+    "main": "#2563eb",
+    "chinext": "#16a34a",
+    "star": "#ea580c",
+    "bse": "#9333ea",
+    "未知板块": "#64748b",
+}
+_ST_COLORS: Final[dict[str, str]] = {
+    "ST/退市警示": "#dc2626",
+    "正常": "#2563eb",
+    "ST状态未知": "#94a3b8",
+}
+
+_QA_STATE_CODES: Final[dict[HeatmapCellState, int]] = {
+    "not_applicable": 0,
+    "unchecked": 1,
+    "pass": 2,
+    "warning": 3,
+    "blocked": 4,
+    "invalid": 5,
+}
+_QA_STATE_TEXT: Final[dict[HeatmapCellState, str]] = {
+    "not_applicable": "N/A",
+    "unchecked": "未检",
+    "pass": "PASS",
+    "warning": "WARN",
+    "blocked": "BLOCK",
+    "invalid": "INVALID",
+}
+_QA_STATE_LABELS: Final[dict[HeatmapCellState, str]] = {
+    "not_applicable": "不适用 (N/A)",
+    "unchecked": "未检 (无记录 ≠ 通过)",
+    "pass": "通过 (pass)",
+    "warning": "警告 (warning)",
+    "blocked": "阻断 (blocked)",
+    "invalid": "非法/空状态 (invalid)",
+}
+_QA_DISCRETE_COLORSCALE: Final[list[list[Any]]] = [
+    [0.0 / 6.0, "#e2e8f0"],
+    [1.0 / 6.0, "#e2e8f0"],
+    [1.0 / 6.0, "#cbd5e1"],
+    [2.0 / 6.0, "#cbd5e1"],
+    [2.0 / 6.0, "#22c55e"],
+    [3.0 / 6.0, "#22c55e"],
+    [3.0 / 6.0, "#f59e0b"],
+    [4.0 / 6.0, "#f59e0b"],
+    [4.0 / 6.0, "#ef4444"],
+    [5.0 / 6.0, "#ef4444"],
+    [5.0 / 6.0, "#a855f7"],
+    [6.0 / 6.0, "#a855f7"],
+]
 
 _METRIC_KIND_ORDER: Final[tuple[str, ...]] = ("flow_ytd", "stock_point", "ratio")
 _METRIC_KIND_LABELS: Final[dict[str, str]] = {
@@ -602,8 +669,547 @@ def build_financial_pit_figure(result: FinancialPitResult) -> go.Figure:
     return fig
 
 
+def _fmt_opt_float(val: float | None, fmt: str = ",.2f", suffix: str = "") -> str:
+    if val is None:
+        return "缺失"
+    return f"{val:{fmt}}{suffix}"
+
+
+def _fmt_opt_int(val: int | None) -> str:
+    if val is None:
+        return "缺失"
+    return str(val)
+
+
+def build_industry_summary_figure(
+    result: IndustryCrossSectionResult,
+    *,
+    metric: IndustrySummaryMetric = "total_circ_mv_cny",
+) -> go.Figure:
+    """Build the Industry Cross-Section summary bar figure (Tab 3)."""
+    date_label = result.trade_date.isoformat() if result.trade_date is not None else "未知截面日"
+    tags: list[str] = []
+    if not result.calendar_complete and result.industries:
+        tags.append("缺交易日历")
+    if not result.universe_complete and result.industries:
+        tags.append("非完整在市基数")
+    if result.has_industry_map and (result.approx_count or 0) > 0:
+        tags.append("含近似行业映射")
+    suffix = f" [{' · '.join(tags)}]" if tags else ""
+
+    metric_titles: dict[IndustrySummaryMetric, str] = {
+        "total_circ_mv_cny": "总流通市值 (亿元)",
+        "stock_count": "在市标的家数",
+        "median_pe_ttm": "正有限 PE_TTM 中位数",
+        "median_pb": "正有限 PB 中位数",
+        "limit_touches": "非停牌原价涨跌停触及次数",
+    }
+    title = f"行业截面汇总 ({date_label}) — {metric_titles[metric]}{suffix}"
+
+    if not result.industries or result.trade_date is None:
+        msg = result.warnings[0] if result.warnings else "当前截面日无行业汇总数据。"
+        return _empty_figure(title, msg, height=420)
+
+    if metric in ("total_circ_mv_cny", "median_pe_ttm", "median_pb") and not result.has_daily_basic:
+        return _empty_figure(
+            title,
+            "daily_basic 表缺失：估值与流通市值指标留空（绝不填充 0）。",
+            height=420,
+        )
+    if metric == "limit_touches" and not result.has_stk_limit:
+        return _empty_figure(
+            title,
+            "stk_limit 表缺失：涨跌停触及次数留空（绝不伪造 0）。",
+            height=420,
+        )
+
+    x_labels = [row.industry_l1 for row in result.industries]
+    hover_texts: list[str] = []
+    for row in result.industries:
+        mv_yi = row.total_circ_mv_cny / 1e8 if row.total_circ_mv_cny is not None else None
+        mv_text = _fmt_opt_float(mv_yi, ",.2f", " 亿元")
+        lu_text = _fmt_opt_int(row.limit_up_touches)
+        ld_text = _fmt_opt_int(row.limit_down_touches)
+        hover_texts.append(
+            f"行业: {row.industry_l1}<br>"
+            f"在市家数: {row.stock_count} (交易 {row.traded_count})<br>"
+            f"流通市值: {mv_text}<br>"
+            f"PE_TTM 中位数 (>0): {_fmt_opt_float(row.median_pe_ttm)}<br>"
+            f"PB 中位数 (>0): {_fmt_opt_float(row.median_pb)}<br>"
+            f"原价涨停/跌停触及: {lu_text} / {ld_text}<br>"
+            f"确认停牌数: {_fmt_opt_int(row.confirmed_suspended_count)} "
+            f"(观测零量: {row.zero_volume_count})<br>"
+            f"行业 PIT 质量: {row.pit_quality_label}"
+        )
+
+    fig = go.Figure()
+    if metric == "limit_touches":
+        fig.add_trace(
+            go.Bar(
+                x=x_labels,
+                y=[row.limit_up_touches for row in result.industries],
+                name="涨停触及 (high >= up_limit)",
+                marker_color="#ef4444",
+                text=hover_texts,
+                hovertemplate="%{text}<extra></extra>",
+                meta={"role": "limit_up_touches", "metric": metric},
+            )
+        )
+        fig.add_trace(
+            go.Bar(
+                x=x_labels,
+                y=[row.limit_down_touches for row in result.industries],
+                name="跌停触及 (low <= down_limit)",
+                marker_color="#16a34a",
+                text=hover_texts,
+                hovertemplate="%{text}<extra></extra>",
+                meta={"role": "limit_down_touches", "metric": metric},
+            )
+        )
+        y_title = "非停牌触及次数 (次)"
+        barmode = "group"
+    else:
+        y_vals: list[float | int | None]
+        if metric == "total_circ_mv_cny":
+            y_vals = [
+                (row.total_circ_mv_cny / 1e8) if row.total_circ_mv_cny is not None else None
+                for row in result.industries
+            ]
+            y_title = "流通市值 (亿元)"
+            bar_color = "#2563eb"
+        elif metric == "stock_count":
+            y_vals = [row.stock_count for row in result.industries]
+            y_title = "标的家数"
+            bar_color = "#0284c7"
+        elif metric == "median_pe_ttm":
+            y_vals = [row.median_pe_ttm for row in result.industries]
+            y_title = "PE_TTM 中位数"
+            bar_color = "#7c3aed"
+        else:
+            y_vals = [row.median_pb for row in result.industries]
+            y_title = "PB 中位数"
+            bar_color = "#0d9488"
+
+        fig.add_trace(
+            go.Bar(
+                x=x_labels,
+                y=y_vals,
+                name=metric_titles[metric],
+                marker_color=bar_color,
+                text=hover_texts,
+                hovertemplate="%{text}<extra></extra>",
+                meta={"role": "industry_summary_bar", "metric": metric},
+            )
+        )
+        barmode = "relative"
+
+    fig.update_layout(
+        title=title,
+        height=440,
+        template="plotly_white",
+        barmode=barmode,
+        hovermode="closest",
+        xaxis={
+            "title": "一级行业 (industry_l1)",
+            "type": "category",
+            "categoryorder": "array",
+            "categoryarray": x_labels,
+            "tickangle": -35,
+        },
+        yaxis={"title": y_title},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0.0},
+        margin={"l": 70, "r": 30, "t": 85, "b": 90},
+    )
+    return fig
+
+
+def _scale_bubble_sizes(mvs: list[float]) -> list[float]:
+    if not mvs:
+        return []
+    roots = [math.sqrt(max(v, 0.0)) for v in mvs]
+    lo = min(roots)
+    hi = max(roots)
+    if hi <= lo:
+        return [18.0 for _ in roots]
+    return [9.0 + 31.0 * ((r - lo) / (hi - lo)) for r in roots]
+
+
+def build_industry_bubble_figure(result: IndustryDrilldownResult) -> go.Figure:
+    """Build the Industry Drilldown scatter bubble chart for Price or Latest ROE mode."""
+    date_label = result.trade_date.isoformat() if result.trade_date is not None else "未知截面日"
+    y_label = (
+        "原价日比率 (close / pre_close - 1，非 Qlib $change)"
+        if result.y_mode == "price"
+        else "最新已核实可见 ROE (roe_wa)"
+    )
+    x_label = "PE_TTM" if result.x_metric == "pe_ttm" else "PB"
+    title = f"{result.industry_l1} 行业下钻 ({date_label}) — {y_label}"
+
+    if not result.bubbles:
+        if result.total_rows > 0:
+            msg = (
+                f"行业 {result.industry_l1} 共 {result.total_rows} 只标的，"
+                f"但全部缺少有效气泡坐标（{x_label} / {y_label} / 正流通市值），"
+                "已保留在下方明细表中。"
+            )
+        elif result.warnings:
+            msg = result.warnings[0]
+        else:
+            msg = f"行业 {result.industry_l1} 在 {date_label} 无可展示标的。"
+        return _empty_figure(title, msg, height=460)
+
+    all_mvs = [b.circ_mv_cny for b in result.bubbles]
+    all_sizes = _scale_bubble_sizes(all_mvs)
+    size_by_inst = {
+        b.instrument_id: sz for b, sz in zip(result.bubbles, all_sizes, strict=True)
+    }
+
+    groups: dict[str, list[IndustryBubblePoint]] = defaultdict(list)
+    for b in result.bubbles:
+        if result.color_by == "st":
+            if b.is_st is True:
+                grp = "ST/退市警示"
+            elif b.is_st is False:
+                grp = "正常"
+            else:
+                grp = "ST状态未知"
+        else:
+            grp = b.board if b.board else "未知板块"
+        groups[grp].append(b)
+
+    palette = _ST_COLORS if result.color_by == "st" else _BOARD_COLORS
+    fig = go.Figure()
+
+    for grp_name in sorted(groups):
+        pts = groups[grp_name]
+        color = palette.get(grp_name, "#475569")
+        hover_texts: list[str] = []
+        for p in pts:
+            st_disp = "是" if p.is_st is True else ("否" if p.is_st is False else "未知")
+            if result.y_mode == "price":
+                y_line = f"原价日比率: {p.y_value:.2%}"
+            else:
+                rp_str = str(p.roe_report_period) if p.roe_report_period is not None else "—"
+                eff_str = (
+                    p.roe_effective_date.isoformat() if p.roe_effective_date is not None else "—"
+                )
+                uf_str = str(p.roe_update_flag) if p.roe_update_flag is not None else "—"
+                y_line = (
+                    f"最新可见 ROE: {p.y_value:.2%}<br>"
+                    f"报告期: {rp_str} | 生效日: {eff_str} | update_flag: {uf_str}"
+                )
+            hover_texts.append(
+                f"标的: {p.instrument_id}<br>"
+                f"板块: {p.board or '未知'} | 历史ST: {st_disp}<br>"
+                f"交易状态: {p.bar_status}<br>"
+                f"PE_TTM: {_fmt_opt_float(p.pe_ttm)} | PB: {_fmt_opt_float(p.pb)}<br>"
+                f"流通市值: {p.circ_mv_cny / 1e8:,.2f} 亿元<br>"
+                f"{y_line}"
+            )
+
+        fig.add_trace(
+            go.Scatter(
+                x=[p.x_value for p in pts],
+                y=[p.y_value for p in pts],
+                mode="markers",
+                name=grp_name,
+                marker={
+                    "size": [size_by_inst[p.instrument_id] for p in pts],
+                    "color": color,
+                    "opacity": 0.78,
+                    "line": {"width": 1.0, "color": "#ffffff"},
+                },
+                text=hover_texts,
+                hovertemplate="%{text}<extra></extra>",
+                meta={
+                    "role": "industry_bubble",
+                    "y_mode": result.y_mode,
+                    "x_metric": result.x_metric,
+                    "color_by": result.color_by,
+                    "group": grp_name,
+                },
+            )
+        )
+
+    subtitle_note = (
+        f"已绘 {len(result.bubbles)} / {result.total_rows} 只（缺有效坐标未绘点 "
+        f"{result.omitted_bubble_count} 只，仍保留在明细表）"
+    )
+    fig.update_layout(
+        title=f"{title}<br><sup>{subtitle_note}</sup>",
+        height=470,
+        template="plotly_white",
+        hovermode="closest",
+        xaxis={"title": x_label},
+        yaxis={"title": y_label, "tickformat": ".2%"},
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.04, "xanchor": "left", "x": 0.0},
+        margin={"l": 75, "r": 30, "t": 95, "b": 55},
+    )
+    return fig
+
+
+def build_health_coverage_figure(result: HealthInspectionResult) -> go.Figure:
+    """Build the Health Inspection daily coverage & deduplicated suspended count figure."""
+    title = "日度覆盖与确认停牌去重计数（按去重开市日）"
+    if not result.calendar_complete and result.coverage_points:
+        title += " [缺 trade_cal·覆盖基线不完整]"
+
+    if not result.coverage_points:
+        msg = result.warnings[0] if result.warnings else "无日度覆盖或交易日历数据。"
+        return _empty_figure(title, msg, height=400)
+
+    x_dates = [p.trade_date.isoformat() for p in result.coverage_points]
+    susp_title = (
+        "确认停牌去重标的数 (suspend ∪ 零成交量)"
+        if result.has_suspend
+        else "零成交量标的数 (缺 suspend 表·仅观测零量)"
+    )
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.10,
+        row_heights=[0.55, 0.45],
+        subplot_titles=("daily 有行去重标的数", susp_title),
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=x_dates,
+            y=[p.daily_coverage_count for p in result.coverage_points],
+            mode="lines+markers",
+            name="daily 覆盖标的数",
+            line={"color": "#2563eb", "width": 2.0},
+            connectgaps=False,
+            meta={"role": "daily_coverage"},
+        ),
+        row=1,
+        col=1,
+    )
+
+    if result.has_suspend:
+        fig.add_trace(
+            go.Bar(
+                x=x_dates,
+                y=[p.confirmed_suspended_count for p in result.coverage_points],
+                name="确认停牌标的数 (去重)",
+                marker_color="#f59e0b",
+                meta={"role": "confirmed_suspended"},
+            ),
+            row=2,
+            col=1,
+        )
+    else:
+        fig.add_trace(
+            go.Bar(
+                x=x_dates,
+                y=[p.zero_volume_count for p in result.coverage_points],
+                name="零成交量标的数 (缺 suspend 表)",
+                marker_color="#94a3b8",
+                meta={"role": "zero_volume_fallback"},
+            ),
+            row=2,
+            col=1,
+        )
+
+    fig.update_layout(
+        title=title,
+        height=460,
+        template="plotly_white",
+        hovermode="x unified",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.03, "xanchor": "left", "x": 0.0},
+        margin={"l": 70, "r": 30, "t": 85, "b": 55},
+    )
+    fig.update_xaxes(type="category", categoryorder="array", categoryarray=x_dates)
+    fig.update_yaxes(title_text="标的数", row=1, col=1)
+    fig.update_yaxes(title_text="停牌/零量数", row=2, col=1)
+    return fig
+
+
+def build_health_benchmark_figure(result: HealthInspectionResult) -> go.Figure:
+    """Build the independent Benchmark (``index_daily``) coverage figure."""
+    title = "基准指数覆盖 (index_daily · 独立统计)"
+    if not result.has_index_daily:
+        return _empty_figure(title, "index_daily 表缺失：基准指数覆盖为空态。", height=320)
+    if not result.benchmarks:
+        return _empty_figure(title, "当前日期范围内 index_daily 无覆盖记录。", height=320)
+
+    x_ids = [b.index_id for b in result.benchmarks]
+    hover_texts = [
+        (
+            f"指数: {b.index_id}<br>"
+            f"覆盖交易日数: {b.covered_sessions}<br>"
+            f"最早日期: {b.earliest_date.isoformat()}<br>"
+            f"最新日期: {b.latest_date.isoformat()}"
+        )
+        for b in result.benchmarks
+    ]
+
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                x=x_ids,
+                y=[b.covered_sessions for b in result.benchmarks],
+                name="覆盖交易日数",
+                marker_color="#0f766e",
+                text=hover_texts,
+                hovertemplate="%{text}<extra></extra>",
+                meta={"role": "benchmark_coverage"},
+            )
+        ]
+    )
+    fig.update_layout(
+        title=title,
+        height=320,
+        template="plotly_white",
+        xaxis={"title": "基准指数 (index_id)", "type": "category"},
+        yaxis={"title": "覆盖日数"},
+        margin={"l": 70, "r": 30, "t": 65, "b": 55},
+    )
+    return fig
+
+
+def build_health_qa_heatmap_figure(result: HealthInspectionResult) -> go.Figure:
+    """Build the QA Latest Heatmap (scope / layer / date) with error & N/A isolation."""
+    title = "质量日志最新热图 (分 scope / layer / date · 仅供参考，非导出门禁)"
+
+    if result.qa_error_code is not None:
+        fig = _empty_figure(
+            f"{title} [DATA_QUALITY_BLOCKER]",
+            (
+                f"quality_log 证据链校验失败 ({result.qa_error_code})：<br>"
+                f"{result.qa_error_message or 'evidence_seq 异常'}<br>"
+                "已隔离错误，不重编号、不展示伪造的最新结论。"
+            ),
+            height=360,
+        )
+        fig.update_layout(
+            meta={
+                "role": "qa_heatmap_error",
+                "error_code": result.qa_error_code,
+            }
+        )
+        return fig
+
+    if not result.has_quality_log or not result.qa_dates or not result.qa_cells:
+        msg = (
+            "quality_log 表缺失：无质量巡检记录。"
+            if not result.has_quality_log
+            else "当前日期范围内无质量巡检热图数据。"
+        )
+        return _empty_figure(title, msg, height=340)
+
+    # Display rows top-to-bottom (market/layer1 at top).
+    display_rows = list(reversed(result.qa_row_specs))
+    cell_lookup: dict[tuple[str, str | None, str], QualityHeatmapCell] = {
+        (c.scope, c.layer, c.trade_date.isoformat()): c for c in result.qa_cells
+    }
+    closed_by_date: dict[str, bool] = {
+        c.trade_date.isoformat(): c.is_closed_calendar_day for c in result.qa_cells
+    }
+
+    x_keys = [d.isoformat() for d in result.qa_dates]
+    x_labels = [
+        f"{k} (非开市)" if closed_by_date.get(k, False) else k for k in x_keys
+    ]
+    y_labels = [spec.label for spec in display_rows]
+
+    z_matrix: list[list[int]] = []
+    text_matrix: list[list[str]] = []
+    hover_matrix: list[list[str]] = []
+
+    for spec in display_rows:
+        z_row: list[int] = []
+        t_row: list[str] = []
+        h_row: list[str] = []
+        for dk, dlbl in zip(x_keys, x_labels, strict=True):
+            cell = cell_lookup[(spec.scope, spec.layer, dk)]
+            z_row.append(_QA_STATE_CODES[cell.state])
+            t_row.append(_QA_STATE_TEXT[cell.state])
+            layer_disp = "(NULL)" if cell.raw_layer is None else cell.raw_layer
+            status_disp = "(NULL)" if cell.raw_status is None else cell.raw_status
+            gen_disp = (
+                str(cell.data_generation) if cell.data_generation is not None else "—"
+            )
+            seq_disp = str(cell.evidence_seq) if cell.evidence_seq is not None else "—"
+            chk_disp = (
+                cell.checked_at.isoformat() if cell.checked_at is not None else "—"
+            )
+            day_tag = "非开市自然日 (含周末/节假日)" if cell.is_closed_calendar_day else "开市日"
+            h_row.append(
+                f"日期: {dlbl} ({day_tag})<br>"
+                f"scope: {cell.scope} | layer: {layer_disp}<br>"
+                f"热图分类: {_QA_STATE_LABELS[cell.state]}<br>"
+                f"原始 status: {status_disp}<br>"
+                f"blockers / warnings: {_fmt_opt_int(cell.blocker_count)} / "
+                f"{_fmt_opt_int(cell.warning_count)}<br>"
+                f"代次提示 (data_generation): {gen_disp} | evidence_seq: {seq_disp}<br>"
+                f"checked_at: {chk_disp}<br>"
+                "说明: 仅作巡检提示，非 Quality Evidence 导出门禁"
+            )
+        z_matrix.append(z_row)
+        text_matrix.append(t_row)
+        hover_matrix.append(h_row)
+
+    fig = go.Figure(
+        data=[
+            go.Heatmap(
+                z=z_matrix,
+                x=x_labels,
+                y=y_labels,
+                text=text_matrix,
+                texttemplate="%{text}",
+                customdata=hover_matrix,
+                hovertemplate="%{customdata}<extra></extra>",
+                colorscale=_QA_DISCRETE_COLORSCALE,
+                zmin=-0.5,
+                zmax=5.5,
+                xgap=2,
+                ygap=2,
+                colorbar={
+                    "title": "状态",
+                    "tickmode": "array",
+                    "tickvals": [0, 1, 2, 3, 4, 5],
+                    "ticktext": ["N/A", "未检", "通过", "警告", "阻断", "非法"],
+                },
+                meta={
+                    "role": "qa_heatmap",
+                    "state_codes": dict(_QA_STATE_CODES),
+                },
+            )
+        ]
+    )
+    fig.update_layout(
+        title=title,
+        height=max(340, 56 * len(display_rows) + 120),
+        template="plotly_white",
+        xaxis={
+            "title": "日期（含财报自然日/周末）",
+            "type": "category",
+            "categoryorder": "array",
+            "categoryarray": x_labels,
+            "tickangle": -35,
+        },
+        yaxis={
+            "title": "scope / layer",
+            "type": "category",
+            "categoryorder": "array",
+            "categoryarray": y_labels,
+        },
+        margin={"l": 195, "r": 40, "t": 75, "b": 90},
+    )
+    return fig
+
+
 __all__ = [
+    "IndustrySummaryMetric",
     "build_financial_pit_figure",
+    "build_health_benchmark_figure",
+    "build_health_coverage_figure",
+    "build_health_qa_heatmap_figure",
+    "build_industry_bubble_figure",
+    "build_industry_summary_figure",
     "build_stock_price_figure",
     "build_stock_valuation_figure",
 ]
