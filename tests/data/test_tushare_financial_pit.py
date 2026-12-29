@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections import Counter
 from collections.abc import Callable
 from datetime import date, timedelta
@@ -32,7 +33,7 @@ from qw.core.errors import (
     QuantError,
 )
 from qw.core.models import RunMeta
-from qw.data.cli import EXIT_OK
+from qw.data.cli import EXIT_BLOCKED, EXIT_OK
 from qw.data.sources._common import FINANCIAL_PIT_COLS
 from qw.data.sources.akshare import AKShareSource
 from qw.data.sources.tushare import TushareSource
@@ -2161,6 +2162,15 @@ def test_fina_update_flag_presence_and_order_independent_dedupe() -> None:
             "profit_dedt": 1.0,
         }
 
+    expected_details = {
+        "instrument_id": "XSHG:600000",
+        "field": "roe_wa",
+        "report_period": 202401,
+        "ann_date": "2024-04-30",
+        "update_flag": 0,
+        "report_type": "1",
+        "conflicting_values": [0.01, 0.02],
+    }
     for order in ([_fina_row(1.0), _fina_row(2.0)], [_fina_row(2.0), _fina_row(1.0)]):
         tie_client = FakeFinancialTushareClient(
             data={
@@ -2171,9 +2181,10 @@ def test_fina_update_flag_presence_and_order_independent_dedupe() -> None:
             }
         )
         tie_source = TushareSource(client=tie_client, financial_batch_mode="by_symbol")
-        tie_df = tie_source.fetch_financial_pit_by_symbol("XSHG:600000")
-        roe_row = tie_df.loc[tie_df["field"] == "roe_wa"].iloc[0]
-        assert roe_row["value"] == pytest.approx(0.02)
+        with pytest.raises(QuantError) as exc_info:
+            tie_source.fetch_financial_pit_by_symbol("XSHG:600000")
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details == expected_details
 
 
 def test_store_cross_batch_report_type_priority_never_downgrades(
@@ -3565,3 +3576,1041 @@ def test_cli_probe_writes_financial_pit_mode_note(tmp_path: Path) -> None:
     cap = manifest.providers["tushare"].datasets["financial_pit"]
     assert cap.status == "verified"
     assert "mode=by_symbol" in cap.note
+
+
+# === T1.6.3 (#84): Deterministic financial incremental parsing ===
+
+
+class _UnstrictFinancialTushareClient(FakeFinancialTushareClient):
+    """Fake Tushare client that skips server-side date/symbol filtering."""
+
+    def __init__(
+        self,
+        *,
+        data: dict[str, list[dict[str, Any]]] | None = None,
+        page_cap: int | None = 100,
+        overlap: int = 0,
+        filter_ts_code: bool = False,
+        filter_period: bool = False,
+        filter_ann_date: bool = False,
+        filter_f_ann_date: bool = False,
+        filter_report_type: bool = True,
+        branch_rows: dict[tuple[str, str | None, str], list[dict[str, Any]]]
+        | None = None,
+    ) -> None:
+        super().__init__(data=data or {}, page_cap=page_cap, overlap=overlap)
+        self.filter_ts_code = filter_ts_code
+        self.filter_period = filter_period
+        self.filter_ann_date = filter_ann_date
+        self.filter_f_ann_date = filter_f_ann_date
+        self.filter_report_type = filter_report_type
+        self.branch_rows = branch_rows or {}
+
+    def _financial_rows(self, endpoint: str, kwargs: dict[str, Any]) -> pd.DataFrame:
+        self._record_and_check(endpoint, kwargs)
+        base = endpoint[:-4] if endpoint.endswith("_vip") else endpoint
+        report_type = kwargs.get("report_type")
+        rt_key = str(report_type) if report_type is not None else None
+        branch_kind = (
+            "f_ann_date"
+            if "f_ann_date" in kwargs
+            else "ann_date"
+            if "ann_date" in kwargs
+            else "period"
+            if "period" in kwargs
+            else "ts_code"
+        )
+        if (base, rt_key, branch_kind) in self.branch_rows:
+            rows = [dict(r) for r in self.branch_rows[(base, rt_key, branch_kind)]]
+        else:
+            if base not in self._data:
+                return pd.DataFrame()
+            rows = [dict(r) for r in self._data[base]]
+            if self.filter_ts_code and kwargs.get("ts_code"):
+                rows = [r for r in rows if r.get("ts_code") == kwargs["ts_code"]]
+            if self.filter_report_type and report_type is not None:
+                rows = [
+                    r for r in rows if str(r.get("report_type")) == str(report_type)
+                ]
+            if self.filter_period and kwargs.get("period"):
+                rows = [
+                    r for r in rows if str(r.get("end_date")) == str(kwargs["period"])
+                ]
+            if self.filter_ann_date and kwargs.get("ann_date"):
+                rows = [
+                    r
+                    for r in rows
+                    if str(r.get("ann_date")) == str(kwargs["ann_date"])
+                ]
+            if self.filter_f_ann_date and kwargs.get("f_ann_date"):
+                rows = [
+                    r
+                    for r in rows
+                    if str(r.get("f_ann_date")) == str(kwargs["f_ann_date"])
+                ]
+        if "limit" in kwargs:
+            limit = int(kwargs["limit"])
+            offset = int(kwargs.get("offset", 0))
+            cap = min(limit, self.page_cap) if self.page_cap is not None else limit
+            start = (
+                max(0, offset - self.overlap)
+                if (self.overlap and offset > 0)
+                else offset
+            )
+            rows = rows[start : start + cap]
+        return pd.DataFrame(rows)
+
+
+def _t163_income_row(
+    *,
+    ts_code: str = "600000.SH",
+    ann_date: str | None = "20240430",
+    f_ann_date: str | None = "20240430",
+    end_date: str | None = "20240331",
+    report_type: str = "1",
+    update_flag: Any = "0",
+    revenue: Any = None,
+    n_income: Any = None,
+) -> dict[str, Any]:
+    return {
+        "ts_code": ts_code,
+        "ann_date": ann_date,
+        "f_ann_date": f_ann_date,
+        "end_date": end_date,
+        "report_type": report_type,
+        "update_flag": update_flag,
+        "revenue": revenue,
+        "oper_cost": None,
+        "operate_profit": None,
+        "n_income": n_income,
+        "n_income_attr_p": None,
+    }
+
+
+def test_t163_same_batch_conflict_order_invariance_across_pages_rows_and_branches() -> (
+    None
+):
+    expected_details = {
+        "instrument_id": "XSHG:600000",
+        "field": "net_profit",
+        "report_period": 202401,
+        "ann_date": "2024-04-30",
+        "update_flag": 0,
+        "report_type": "1",
+        "conflicting_values": [100.0, 200.0, 300.0],
+    }
+
+    # Two conflicting keys in one batch:
+    # 1) net_profit (lexicographically first) with 3 out-of-order values [300, 100, 200]
+    # 2) revenue (lexicographically second) with [900, 800]
+    # Plus a clean higher-priority report_type="4" row that must NOT mask rt="1" conflict.
+    np_300 = _t163_income_row(n_income=300.0)
+    np_100 = _t163_income_row(n_income=100.0)
+    np_200 = _t163_income_row(n_income=200.0)
+    rev_900 = _t163_income_row(revenue=900.0)
+    rev_800 = _t163_income_row(revenue=800.0)
+    rt4_clean = _t163_income_row(report_type="4", n_income=400.0, revenue=999.0)
+
+    # 1) Permute row/response order (by_symbol)
+    for perm in (
+        [rev_900, np_300, np_100, rev_800, np_200],
+        [np_200, rev_800, np_300, rev_900, np_100],
+        [np_100, np_200, np_300, rev_800, rev_900],
+    ):
+        client = FakeFinancialTushareClient(
+            data={
+                "income": [*perm, rt4_clean],
+                "balancesheet": [],
+                "cashflow": [],
+                "fina_indicator": [],
+            }
+        )
+        source = TushareSource(client=client, financial_batch_mode="by_symbol")
+        with pytest.raises(QuantError) as exc_info:
+            source.fetch_financial_pit_by_symbol("XSHG:600000")
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details == expected_details
+        assert set(exc_info.value.details.keys()) == set(expected_details.keys())
+
+    # 2) Swap multi-page order (>100 rows so pagination fetches 2 pages)
+    filler_page = [
+        _t163_income_row(
+            ts_code=f"{600001 + i:06d}.SH",
+            ann_date="20240430",
+            f_ann_date="20240430",
+            end_date="20240331",
+            revenue=float(1000 + i),
+        )
+        for i in range(98)
+    ]
+    page_a = [np_300, rev_900, *filler_page]
+    page_b = [np_100, np_200, rev_800]
+    assert len(page_a) == 100
+    for paged_rows in (
+        [*page_a, *page_b],
+        [*page_b, *filler_page[:97], np_300, rev_900],
+    ):
+        client = FakeFinancialTushareClient(
+            data={
+                "income": [*paged_rows, rt4_clean],
+                "balancesheet": [],
+                "cashflow": [],
+                "fina_indicator": [],
+            },
+            page_cap=100,
+        )
+        source = TushareSource(client=client, financial_batch_mode="vip")
+        with pytest.raises(QuantError) as exc_info:
+            source.fetch_financial_pit_by_period(date(2024, 3, 31))
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details == expected_details
+        assert any(
+            ep == "income_vip" and int(kw.get("offset", 0)) == 100
+            for ep, kw in client.calls
+        )
+
+    # 3) Swap ann_date vs f_ann_date branch responses in fetch_financial_pit_by_ann_date
+    branch_x = [rev_900, np_300]
+    branch_y = [np_200, rev_800, np_100]
+    for ann_branch, f_ann_branch in ((branch_x, branch_y), (branch_y, branch_x)):
+        client = _UnstrictFinancialTushareClient(
+            branch_rows={
+                ("income", "1", "ann_date"): ann_branch,
+                ("income", "1", "f_ann_date"): f_ann_branch,
+                ("income", "4", "ann_date"): [rt4_clean],
+            }
+        )
+        source = TushareSource(client=client, financial_batch_mode="vip")
+        with pytest.raises(QuantError) as exc_info:
+            source.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details == expected_details
+
+
+def test_t163_non_conflicting_cases_signed_zero_revisions_fina_and_cross_batch(
+    tmp_path: Path,
+) -> None:
+    # Signed zero (+0.0 vs -0.0) across rows and branches is idempotent,
+    # different report_type obeys 4 > 1 > 5, different ann_date/update_flag preserved.
+    branch_client = _UnstrictFinancialTushareClient(
+        branch_rows={
+            ("income", "1", "ann_date"): [
+                _t163_income_row(revenue=0.0, n_income=100.0),
+                _t163_income_row(
+                    ann_date="20240430",
+                    f_ann_date="20240430",
+                    update_flag="1",
+                    revenue=10.0,
+                    n_income=150.0,
+                ),
+            ],
+            ("income", "1", "f_ann_date"): [
+                _t163_income_row(revenue=-0.0, n_income=100.0),
+            ],
+            ("income", "4", "ann_date"): [
+                _t163_income_row(report_type="4", revenue=555.0, n_income=500.0),
+            ],
+            ("income", "5", "ann_date"): [
+                _t163_income_row(report_type="5", revenue=444.0, n_income=400.0),
+            ],
+        }
+    )
+    source = TushareSource(client=branch_client, financial_batch_mode="vip")
+    df = source.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
+    # report_type 4 beats 1 and 5 on update_flag=0; update_flag=1 revision preserved
+    rev_flag0 = _row(
+        df,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+        update_flag=0,
+    )
+    assert rev_flag0["report_type"] == "4"
+    assert rev_flag0["value"] == pytest.approx(555.0)
+    rev_flag1 = _row(
+        df,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+        update_flag=1,
+    )
+    assert rev_flag1["report_type"] == "1"
+    assert rev_flag1["value"] == pytest.approx(10.0)
+
+    # Distinct ann_date and update_flag revisions on the same report_period are preserved
+    rev_client = FakeFinancialTushareClient(
+        data={
+            "income": [
+                _t163_income_row(
+                    ann_date="20240430",
+                    f_ann_date="20240430",
+                    update_flag="0",
+                    revenue=100.0,
+                ),
+                _t163_income_row(
+                    ann_date="20240505",
+                    f_ann_date="20240505",
+                    update_flag="0",
+                    revenue=115.0,
+                ),
+                _t163_income_row(
+                    ann_date="20240505",
+                    f_ann_date="20240505",
+                    update_flag="1",
+                    revenue=125.0,
+                ),
+            ],
+            "balancesheet": [],
+            "cashflow": [],
+            "fina_indicator": [],
+        }
+    )
+    rev_df = TushareSource(
+        client=rev_client, financial_batch_mode="by_symbol"
+    ).fetch_financial_pit_by_symbol("XSHG:600000")
+    assert len(rev_df) == 3
+    assert _row(
+        rev_df,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+        ann_date=date(2024, 4, 30),
+        update_flag=0,
+    )["value"] == pytest.approx(100.0)
+    assert _row(
+        rev_df,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+        ann_date=date(2024, 5, 5),
+        update_flag=0,
+    )["value"] == pytest.approx(115.0)
+    assert _row(
+        rev_df,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+        ann_date=date(2024, 5, 5),
+        update_flag=1,
+    )["value"] == pytest.approx(125.0)
+
+    # Pure +0.0 vs -0.0 canonicalizes to +0.0 without conflict
+    zero_client = FakeFinancialTushareClient(
+        data={
+            "income": [
+                _t163_income_row(revenue=-0.0, n_income=0.0),
+                _t163_income_row(revenue=0.0, n_income=-0.0),
+            ],
+            "balancesheet": [],
+            "cashflow": [],
+            "fina_indicator": [],
+        }
+    )
+    zero_df = TushareSource(
+        client=zero_client, financial_batch_mode="by_symbol"
+    ).fetch_financial_pit_by_symbol("XSHG:600000")
+    for val in zero_df["value"].tolist():
+        assert val == 0.0
+        assert math.copysign(1.0, val) > 0.0
+
+    # Complementary fina_indicator rows (overlapping finite equal, non-overlapping nulls)
+    # still pick the more complete row regardless of input order.
+    sparse_ok = {
+        "ts_code": "600000.SH",
+        "ann_date": "20240430",
+        "end_date": "20240331",
+        "roe_waa": None,
+        "roa": None,
+        "grossprofit_margin": 12.5,
+        "netprofit_margin": None,
+        "debt_to_assets": None,
+        "profit_dedt": None,
+    }
+    full_ok = {
+        "ts_code": "600000.SH",
+        "ann_date": "20240430",
+        "end_date": "20240331",
+        "roe_waa": 5.0,
+        "roa": 2.0,
+        "grossprofit_margin": 12.5,
+        "netprofit_margin": 8.0,
+        "debt_to_assets": 40.0,
+        "profit_dedt": 1000.0,
+    }
+    for order in ([sparse_ok, full_ok], [full_ok, sparse_ok]):
+        fina_df = TushareSource(
+            client=FakeFinancialTushareClient(
+                data={
+                    "income": [],
+                    "balancesheet": [],
+                    "cashflow": [],
+                    "fina_indicator": order,
+                }
+            ),
+            financial_batch_mode="by_symbol",
+        ).fetch_financial_pit_by_symbol("XSHG:600000")
+        assert len(fina_df) == 6
+        assert _row(
+            fina_df,
+            instrument_id="XSHG:600000",
+            report_period_end=date(2024, 3, 31),
+            field="gross_margin",
+        )["value"] == pytest.approx(0.125)
+        assert _row(
+            fina_df,
+            instrument_id="XSHG:600000",
+            report_period_end=date(2024, 3, 31),
+            field="roe_wa",
+        )["value"] == pytest.approx(0.05)
+
+    # Overlapping conflicting fina_indicator metric fails closed BEFORE completeness selection
+    sparse_conflict = {**sparse_ok, "grossprofit_margin": 10.0}
+    for order in ([sparse_conflict, full_ok], [full_ok, sparse_conflict]):
+        with pytest.raises(QuantError) as exc_info:
+            TushareSource(
+                client=FakeFinancialTushareClient(
+                    data={
+                        "income": [],
+                        "balancesheet": [],
+                        "cashflow": [],
+                        "fina_indicator": order,
+                    }
+                ),
+                financial_batch_mode="by_symbol",
+            ).fetch_financial_pit_by_symbol("XSHG:600000")
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details == {
+            "instrument_id": "XSHG:600000",
+            "field": "gross_margin",
+            "report_period": 202401,
+            "ann_date": "2024-04-30",
+            "update_flag": 0,
+            "report_type": "1",
+            "conflicting_values": [0.1, 0.125],
+        }
+
+    # Cross-batch genuine revision in DataStore still succeeds
+    store = DataStore(tmp_path / "data")
+    batch1 = TushareSource(
+        client=FakeFinancialTushareClient(
+            data={
+                "income": [_t163_income_row(revenue=100.0)],
+                "balancesheet": [],
+                "cashflow": [],
+                "fina_indicator": [],
+            }
+        ),
+        financial_batch_mode="by_symbol",
+    ).fetch_financial_pit_by_symbol("XSHG:600000")
+    batch2 = TushareSource(
+        client=FakeFinancialTushareClient(
+            data={
+                "income": [_t163_income_row(revenue=120.0)],
+                "balancesheet": [],
+                "cashflow": [],
+                "fina_indicator": [],
+            }
+        ),
+        financial_batch_mode="by_symbol",
+    ).fetch_financial_pit_by_symbol("XSHG:600000")
+    store.write_canonical("financial_pit", batch1)
+    store.write_canonical("financial_pit", batch2)
+    canonical = store.read_canonical("financial_pit")
+    assert _row(
+        canonical,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+    )["value"] == pytest.approx(120.0)
+
+
+def test_t163_request_ownership_excludes_out_of_scope_conflicts() -> None:
+    unstrict_rows = [
+        # In-scope valid row
+        _t163_income_row(
+            ts_code="600000.SH",
+            end_date="20240331",
+            ann_date="20240430",
+            f_ann_date="20240430",
+            revenue=500.0,
+        ),
+        # Out-of-range before start: conflicting!
+        _t163_income_row(
+            ts_code="600000.SH",
+            end_date="20231231",
+            ann_date="20240330",
+            f_ann_date="20240330",
+            revenue=100.0,
+        ),
+        _t163_income_row(
+            ts_code="600000.SH",
+            end_date="20231231",
+            ann_date="20240330",
+            f_ann_date="20240330",
+            revenue=200.0,
+        ),
+        # Out-of-range after end: conflicting!
+        _t163_income_row(
+            ts_code="600000.SH",
+            end_date="20240630",
+            ann_date="20240830",
+            f_ann_date="20240830",
+            revenue=300.0,
+        ),
+        _t163_income_row(
+            ts_code="600000.SH",
+            end_date="20240630",
+            ann_date="20240830",
+            f_ann_date="20240830",
+            revenue=400.0,
+        ),
+        # Other instrument on same period: conflicting!
+        _t163_income_row(
+            ts_code="000001.SZ",
+            end_date="20240331",
+            ann_date="20240430",
+            f_ann_date="20240430",
+            revenue=700.0,
+        ),
+        _t163_income_row(
+            ts_code="000001.SZ",
+            end_date="20240331",
+            ann_date="20240430",
+            f_ann_date="20240430",
+            revenue=800.0,
+        ),
+    ]
+    client = _UnstrictFinancialTushareClient(
+        data={
+            "income": unstrict_rows,
+            "balancesheet": [],
+            "cashflow": [],
+            "fina_indicator": [],
+        }
+    )
+    source = TushareSource(client=client, financial_batch_mode="by_symbol")
+    sym_df = source.fetch_financial_pit_by_symbol(
+        "XSHG:600000", start=date(2024, 1, 1), end=date(2024, 3, 31)
+    )
+    assert len(sym_df) == 1
+    assert sym_df.iloc[0]["instrument_id"] == "XSHG:600000"
+    assert sym_df.iloc[0]["report_period_end"] == date(2024, 3, 31)
+    assert sym_df.iloc[0]["value"] == pytest.approx(500.0)
+
+    # by_period excludes conflicting rows from non-target periods
+    period_client = _UnstrictFinancialTushareClient(
+        data={
+            "income": [
+                unstrict_rows[0],
+                unstrict_rows[1],
+                unstrict_rows[2],
+            ],
+            "balancesheet": [],
+            "cashflow": [],
+            "fina_indicator": [],
+        }
+    )
+    period_df = TushareSource(
+        client=period_client, financial_batch_mode="vip"
+    ).fetch_financial_pit_by_period(date(2024, 3, 31))
+    assert len(period_df) == 1
+    assert period_df.iloc[0]["value"] == pytest.approx(500.0)
+
+
+def test_t163_failed_vip_update_conflict_writes_no_canonical_and_holds_watermark(
+    tmp_path: Path,
+) -> None:
+    store = DataStore(tmp_path / "data")
+    store.write_canonical(
+        "trade_cal",
+        _trade_cal_df(
+            [
+                (date(2024, 4, 26), True),
+                (date(2024, 4, 29), True),
+                (date(2024, 4, 30), True),
+            ]
+        ),
+    )
+    d0_row = _t163_income_row(
+        ann_date="20240429",
+        f_ann_date="20240429",
+        end_date="20240331",
+        revenue=100.0,
+    )
+    # Day 0 clean update establishes watermark at 2024-04-29
+    clean_client = FakeFinancialTushareClient(
+        data={
+            "income": [d0_row],
+            "balancesheet": [],
+            "cashflow": [],
+            "fina_indicator": [],
+        }
+    )
+    cfg = _financial_only_config()
+    update(
+        store,
+        {"tushare": TushareSource(client=clean_client, financial_batch_mode="vip")},
+        cfg,
+        trade_date=date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    wm_before = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert wm_before is not None
+    assert wm_before.note == "2024-04-29"
+
+    # Day 1 has same-batch conflict on 2024-04-30 -> fail closed, no write, watermark unchanged
+    conflict_client = FakeFinancialTushareClient(
+        data={
+            "income": [
+                d0_row,
+                _t163_income_row(
+                    ann_date="20240430",
+                    f_ann_date="20240430",
+                    end_date="20240331",
+                    revenue=200.0,
+                ),
+                _t163_income_row(
+                    ann_date="20240430",
+                    f_ann_date="20240430",
+                    end_date="20240331",
+                    revenue=250.0,
+                ),
+            ],
+            "balancesheet": [],
+            "cashflow": [],
+            "fina_indicator": [],
+        }
+    )
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {
+                "tushare": TushareSource(
+                    client=conflict_client, financial_batch_mode="vip"
+                )
+            },
+            cfg,
+            trade_date=date(2024, 4, 30),
+            datasets=["financial_pit"],
+        )
+    assert exc_info.value.code == DATA_QUALITY_BLOCKER
+    wm_after_fail = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert wm_after_fail is not None
+    assert wm_after_fail.note == "2024-04-29"
+    d1_cp = store.get_checkpoint("financial_pit", "ann:2024-04-30")
+    assert d1_cp is not None
+    assert d1_cp.status == "failed"
+    canonical_after_fail = store.read_canonical("financial_pit")
+    assert set(canonical_after_fail["ann_date"]) == {date(2024, 4, 29)}
+
+    # Once conflict is resolved, retry writes 2024-04-30 and advances watermark
+    fixed_client = FakeFinancialTushareClient(
+        data={
+            "income": [
+                d0_row,
+                _t163_income_row(
+                    ann_date="20240430",
+                    f_ann_date="20240430",
+                    end_date="20240331",
+                    revenue=250.0,
+                ),
+            ],
+            "balancesheet": [],
+            "cashflow": [],
+            "fina_indicator": [],
+        }
+    )
+    update(
+        store,
+        {"tushare": TushareSource(client=fixed_client, financial_batch_mode="vip")},
+        cfg,
+        trade_date=date(2024, 4, 30),
+        datasets=["financial_pit"],
+    )
+    wm_after_retry = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert wm_after_retry is not None
+    assert wm_after_retry.note == "2024-04-30"
+    canonical_after_retry = store.read_canonical("financial_pit")
+    assert set(canonical_after_retry["ann_date"]) == {
+        date(2024, 4, 29),
+        date(2024, 4, 30),
+    }
+
+
+def test_t163_vip_by_ann_date_unstrict_dirty_counting_raw_ownership_and_14_requests(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    target = date(2024, 4, 30)
+    dual_bad_income = {
+        "ts_code": "NOT_A_CODE",
+        "ann_date": "",
+        "f_ann_date": "INVALID_DATE",
+        "end_date": "20240315",
+        "report_type": "1",
+        "update_flag": "9",
+        "revenue": float("inf"),
+        "oper_cost": None,
+        "operate_profit": None,
+        "n_income": "nan",
+        "n_income_attr_p": None,
+    }
+    client = _UnstrictFinancialTushareClient(
+        data={
+            "income": [
+                # Duplicated within one query -> single-query dedupe keeps 1 per branch;
+                # cross-branch (ann_date + f_ann_date) counts 2 and stops before bad fields.
+                dual_bad_income,
+                dict(dual_bad_income),
+                # Valid non-target-date conflicting rows are excluded cleanly (no conflict/count)
+                _t163_income_row(
+                    ts_code="600001.SH",
+                    ann_date="20240429",
+                    f_ann_date="20240429",
+                    revenue=10.0,
+                ),
+                _t163_income_row(
+                    ts_code="600001.SH",
+                    ann_date="20240429",
+                    f_ann_date="20240429",
+                    revenue=20.0,
+                ),
+                # Supported f_ann-only paths on rt=1 and rt=4
+                _t163_income_row(
+                    ts_code="600000.SH",
+                    ann_date="20240415",
+                    f_ann_date="20240430",
+                    report_type="1",
+                    revenue=111.0,
+                ),
+                _t163_income_row(
+                    ts_code="600002.SH",
+                    ann_date=None,
+                    f_ann_date="20240430",
+                    report_type="4",
+                    revenue=222.0,
+                ),
+                # Raw hit (f_ann_raw == D) with different canonical ann_date (rt=5 keeps 2024-04-20)
+                _t163_income_row(
+                    ts_code="600003.SH",
+                    ann_date="20240420",
+                    f_ann_date="20240430",
+                    report_type="5",
+                    revenue=333.0,
+                ),
+            ],
+            "balancesheet": [
+                # Raw hit (ann_raw == D) whose canonical ann_date is later (max -> 2024-05-15)
+                {
+                    "ts_code": "600000.SH",
+                    "ann_date": "20240430",
+                    "f_ann_date": "20240515",
+                    "end_date": "20240331",
+                    "report_type": "1",
+                    "update_flag": "0",
+                    "total_assets": 7000.0,
+                },
+                # Dual-bad announcement row on balancesheet (1 branch only)
+                {
+                    "ts_code": "BAD",
+                    "ann_date": None,
+                    "f_ann_date": "",
+                    "end_date": "20240315",
+                    "report_type": "1",
+                    "update_flag": "bad",
+                    "total_assets": float("inf"),
+                },
+            ],
+            "cashflow": [
+                # Supported f_ann-only path on cashflow rt=1
+                {
+                    "ts_code": "600000.SH",
+                    "ann_date": "20240410",
+                    "f_ann_date": "20240430",
+                    "end_date": "20240331",
+                    "report_type": "1",
+                    "update_flag": "0",
+                    "n_cashflow_act": 444.0,
+                },
+            ],
+            "fina_indicator": [
+                # fina_indicator ignores f_ann_date: missing ann_date counts missing_ann_date once
+                {
+                    "ts_code": "600000.SH",
+                    "ann_date": "",
+                    "f_ann_date": "20240430",
+                    "end_date": "20240331",
+                    "roe_waa": 5.0,
+                },
+                # Non-target ann_date with f_ann_date == D must be excluded cleanly
+                {
+                    "ts_code": "600001.SH",
+                    "ann_date": "20240429",
+                    "f_ann_date": "20240430",
+                    "end_date": "20240331",
+                    "roe_waa": 6.0,
+                },
+            ],
+        }
+    )
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    with caplog.at_level(logging.WARNING, logger="qw.data.sources.tushare"):
+        df = source.fetch_financial_pit_by_ann_date(target)
+
+    # Exact 14 first-page requests preserved
+    first_page_calls = [
+        (ep, kw) for ep, kw in client.calls if int(kw.get("offset", 0)) == 0
+    ]
+    assert len(first_page_calls) == 14
+    counts_by_ep = Counter(ep for ep, _ in first_page_calls)
+    assert counts_by_ep == {
+        "income_vip": 5,
+        "cashflow_vip": 5,
+        "balancesheet_vip": 3,
+        "fina_indicator_vip": 1,
+    }
+    assert all(
+        "f_ann_date" not in kw
+        for ep, kw in first_page_calls
+        if ep in {"balancesheet_vip", "fina_indicator_vip"}
+    )
+
+    # Expected retained rows (non-target 600001 excluded; raw hits retained with canonical ann_date)
+    assert "XSHG:600001" not in set(df["instrument_id"])
+    assert _row(
+        df,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+    )["ann_date"] == date(2024, 4, 30)
+    assert _row(
+        df,
+        instrument_id="XSHG:600002",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+    )["value"] == pytest.approx(222.0)
+    rt5_row = _row(
+        df,
+        instrument_id="XSHG:600003",
+        report_period_end=date(2024, 3, 31),
+        field="revenue",
+    )
+    assert rt5_row["ann_date"] == date(2024, 4, 20)
+    assert rt5_row["value"] == pytest.approx(333.0)
+    bs_row = _row(
+        df,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="total_assets",
+    )
+    assert bs_row["ann_date"] == date(2024, 5, 15)
+    assert bs_row["value"] == pytest.approx(7000.0)
+    cf_row = _row(
+        df,
+        instrument_id="XSHG:600000",
+        report_period_end=date(2024, 3, 31),
+        field="ocf",
+    )
+    assert cf_row["ann_date"] == date(2024, 4, 30)
+    assert cf_row["value"] == pytest.approx(444.0)
+    assert df.loc[df["statement"] == "fina_indicator"].empty
+
+    # Dual-bad dates counted per branch (2 income + 1 balancesheet + 1 fina_indicator = 4),
+    # and stopped early without incrementing any other dirty-field counter.
+    assert source.last_financial_pit_dropped_counts == {
+        "non_standard_period": 0,
+        "b_share": 0,
+        "invalid_instrument": 0,
+        "missing_ann_date": 4,
+        "ann_date_before_period_end": 0,
+        "unknown_report_type": 0,
+        "malformed_update_flag": 0,
+        "non_finite_value": 0,
+    }
+    assert any(
+        "tushare financial_pit dropped dirty rows:" in rec.message
+        and "missing_ann_date=4" in rec.message
+        and "invalid_instrument=0" in rec.message
+        and "non_finite_value=0" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_t163_vip_by_ann_date_diagnostics_visible_when_conflict_raises(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    dual_bad_row = {
+        "ts_code": "INVALID",
+        "ann_date": None,
+        "f_ann_date": "BAD",
+        "end_date": "20240315",
+        "report_type": "1",
+        "update_flag": "9",
+        "revenue": float("inf"),
+        "oper_cost": None,
+        "operate_profit": None,
+        "n_income": "nan",
+        "n_income_attr_p": None,
+    }
+    # Place conflicting rows BEFORE dirty rows to prove full-batch scan runs before raising.
+    client = _UnstrictFinancialTushareClient(
+        branch_rows={
+            ("income", "1", "ann_date"): [
+                _t163_income_row(revenue=100.0),
+                dual_bad_row,
+                _t163_income_row(
+                    ts_code="600001.SH",
+                    update_flag="9",
+                    revenue=float("inf"),
+                ),
+            ],
+            ("income", "1", "f_ann_date"): [
+                _t163_income_row(revenue=200.0),
+                dict(dual_bad_row),
+                _t163_income_row(
+                    ts_code="600002.SH",
+                    revenue=float("inf"),
+                    n_income="nan",
+                ),
+            ],
+        }
+    )
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    with (
+        caplog.at_level(logging.WARNING, logger="qw.data.sources.tushare"),
+        pytest.raises(QuantError) as exc_info,
+    ):
+        source.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
+
+    assert exc_info.value.code == DATA_QUALITY_BLOCKER
+    assert exc_info.value.details == {
+        "instrument_id": "XSHG:600000",
+        "field": "revenue",
+        "report_period": 202401,
+        "ann_date": "2024-04-30",
+        "update_flag": 0,
+        "report_type": "1",
+        "conflicting_values": [100.0, 200.0],
+    }
+    assert source.last_financial_pit_dropped_counts == {
+        "non_standard_period": 0,
+        "b_share": 0,
+        "invalid_instrument": 0,
+        "missing_ann_date": 2,
+        "ann_date_before_period_end": 0,
+        "unknown_report_type": 0,
+        "malformed_update_flag": 1,
+        "non_finite_value": 2,
+    }
+    assert any(
+        "tushare financial_pit dropped dirty rows:" in rec.message
+        and "missing_ann_date=2" in rec.message
+        and "malformed_update_flag=1" in rec.message
+        and "non_finite_value=2" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_t163_cli_financial_update_conflict_exits_blocked_and_writes_run_meta(
+    tmp_path: Path,
+) -> None:
+    assert DATA_QUALITY_BLOCKER in FROZEN_ERROR_CODES
+    data_dir = tmp_path / "data"
+    runs_dir = tmp_path / "runs"
+    store = DataStore(data_dir)
+    store.write_canonical(
+        "trade_cal",
+        _trade_cal_df(
+            [
+                (date(2024, 4, 26), True),
+                (date(2024, 4, 29), True),
+                (date(2024, 4, 30), True),
+            ]
+        ),
+    )
+    d0_row = _t163_income_row(
+        ann_date="20240429",
+        f_ann_date="20240429",
+        end_date="20240331",
+        revenue=100.0,
+    )
+    # Seed prior day clean update so watermark & canonical exist prior to failing CLI run
+    update(
+        store,
+        {
+            "tushare": TushareSource(
+                client=FakeFinancialTushareClient(
+                    data={
+                        "income": [d0_row],
+                        "balancesheet": [],
+                        "cashflow": [],
+                        "fina_indicator": [],
+                    }
+                ),
+                financial_batch_mode="vip",
+            )
+        },
+        _financial_only_config(),
+        trade_date=date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+
+    conflict_client = FakeFinancialTushareClient(
+        data={
+            "income": [
+                d0_row,
+                _t163_income_row(
+                    ann_date="20240430",
+                    f_ann_date="20240430",
+                    end_date="20240331",
+                    revenue=100.0,
+                ),
+                _t163_income_row(
+                    ann_date="20240430",
+                    f_ann_date="20240430",
+                    end_date="20240331",
+                    revenue=200.0,
+                ),
+            ],
+            "balancesheet": [],
+            "cashflow": [],
+            "fina_indicator": [],
+        }
+    )
+    conflict_source = TushareSource(client=conflict_client, financial_batch_mode="vip")
+
+    def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, Any]:
+        return {"tushare": conflict_source}
+
+    rc = main(
+        [
+            "data",
+            "update",
+            "--date",
+            "2024-04-30",
+            "--datasets",
+            "financial_pit",
+            "--data-dir",
+            str(data_dir),
+            "--runs-dir",
+            str(runs_dir),
+            "--skip-quality",
+        ],
+        source_factory=_factory,
+    )
+
+    assert rc == EXIT_BLOCKED
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].status == "blocked"
+    assert metas[0].error_code == DATA_QUALITY_BLOCKER
+    assert metas[0].params["datasets"] == ["financial_pit"]
+    assert metas[0].finished_at is not None
+
+    wm = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert wm is not None
+    assert wm.note == "2024-04-29"
+    d1_cp = store.get_checkpoint("financial_pit", "ann:2024-04-30")
+    assert d1_cp is not None
+    assert d1_cp.status == "failed"
+    canonical = store.read_canonical("financial_pit")
+    assert set(canonical["ann_date"]) == {date(2024, 4, 29)}
