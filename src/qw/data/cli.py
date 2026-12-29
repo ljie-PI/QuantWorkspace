@@ -451,12 +451,7 @@ def _handle_update(
                 sources_config=sources_cfg,
                 now_fn=now_fn,
             )
-            qlog_path = store.canonical_path("quality_log")
-            try:
-                l1 = checker.run_layer1(trade_d, raise_on_blocker=True, persist_log=True)
-            finally:
-                if qlog_path.is_file():
-                    add_artifact(str(qlog_path))
+            l1 = checker.run_layer1(trade_d, raise_on_blocker=False, persist_log=True)
             layer1_quality.update(
                 {
                     "trade_date": l1.trade_date.isoformat(),
@@ -467,6 +462,34 @@ def _handle_update(
                     "blocker_count": l1.blocker_count,
                 }
             )
+            qlog_path = store.canonical_path("quality_log")
+            if qlog_path.is_file():
+                add_artifact(str(qlog_path))
+            for chk in l1.checks:
+                if chk.sample_uri:
+                    add_artifact(chk.sample_uri)
+            if l1.status == "blocked":
+                failed_ids = [c.check_id for c in l1.checks if c.severity == "blocker"]
+                quality_records = store.read_quality_log_records(
+                    trade_date=trade_d,
+                    layer="layer1",
+                    scope=l1.scope,
+                    latest_only=True,
+                )
+                report_uri = quality_records[0].report_uri if quality_records else None
+                raise QuantError(
+                    code=DATA_QUALITY_BLOCKER,
+                    message=(
+                        f"Layer 1 quality check blocked for {trade_d.isoformat()}: "
+                        f"{l1.blocker_count} blocker(s) ({', '.join(failed_ids)})"
+                    ),
+                    details={
+                        "trade_date": trade_d.isoformat(),
+                        "blocker_count": l1.blocker_count,
+                        "failed_checks": failed_ids,
+                        "report_uri": report_uri,
+                    },
+                )
             print(f"qw data update {trade_d.isoformat()}:")
             print(_format_quality_summary(l1))
 

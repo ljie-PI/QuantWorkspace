@@ -2574,8 +2574,16 @@ def test_cli_update_blocks_on_layer1_and_skips_closed_day(
     assert metas[0].status == "success"
     assert metas[1].status == "blocked"
     assert metas[1].error_code == DATA_QUALITY_BLOCKER
+    blocked_quality = metas[1].params["layer1_quality"]
+    assert blocked_quality["trade_date"] == cal_dates[0].isoformat()
+    assert blocked_quality["status"] == "blocked"
+    assert blocked_quality["blocker_count"] > 0
     blocked_qlog = str(DataStore(data_dir).canonical_path("quality_log"))
     assert metas[1].artifacts.count(blocked_qlog) == 1
+    consolidated_report = str(
+        data_dir / "quality_reports" / f"layer1_anomalies_{cal_dates[0]:%Y%m%d}.csv"
+    )
+    assert metas[1].artifacts.count(consolidated_report) == 1
     assert metas[2].status == "failed"
     assert metas[2].error_code == CFG_INVALID
 
