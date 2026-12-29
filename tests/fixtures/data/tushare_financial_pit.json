@@ -303,6 +303,17 @@
   ],
   "cashflow": [
     {
+      "ts_code": "600518.SH",
+      "ann_date": "20190430",
+      "f_ann_date": "20200618",
+      "end_date": "20181231",
+      "report_type": "1",
+      "update_flag": "0",
+      "n_cashflow_act": 123000000.0,
+      "n_cashflow_inv_act": -45000000.0,
+      "c_pay_acq_const_fiolta": 36000000.0
+    },
+    {
       "ts_code": "600000.SH",
       "ann_date": "20240430",
       "f_ann_date": "20240430",

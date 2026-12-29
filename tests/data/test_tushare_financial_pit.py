@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -76,6 +77,12 @@ _FINANCIAL_ENDPOINT_ALLOWED_KWARGS: dict[str, frozenset[str]] = {
         {"ts_code", "ann_date", "period", "limit", "offset", "fields"}
     ),
 }
+
+
+_FINANCIAL_ENDPOINT_NAMES = frozenset(
+    set(_FINANCIAL_ENDPOINT_ALLOWED_KWARGS)
+    | {f"{base}_vip" for base in _FINANCIAL_ENDPOINT_ALLOWED_KWARGS}
+)
 
 
 def _load_financial_fixture() -> dict[str, list[dict[str, Any]]]:
@@ -1813,6 +1820,271 @@ def test_malformed_flags_non_finite_and_stock_basic_ids_warn(
         "XSHG:600000:2024-01-01_2024-03-31"
     ]
     assert "malformed" in "\n".join(rec.message for rec in caplog.records)
+
+
+def test_by_ann_date_query_matrix_is_endpoint_safe_and_bounded() -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    df = source.fetch_financial_pit_by_ann_date(date(2020, 6, 18))
+
+    financial_calls = [
+        (name, kw) for name, kw in client.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    ]
+    assert len(financial_calls) == 14
+    counts = Counter(name for name, _ in financial_calls)
+    assert counts == {
+        "income_vip": 5,
+        "cashflow_vip": 5,
+        "balancesheet_vip": 3,
+        "fina_indicator_vip": 1,
+    }
+    for _name, kw in financial_calls:
+        assert "period" not in kw
+        assert "ts_code" not in kw
+        assert kw.get("ann_date") == "20200618" or kw.get("f_ann_date") == "20200618"
+        assert not ("ann_date" in kw and "f_ann_date" in kw)
+        assert kw.get("limit") == 100
+        assert kw.get("offset") == 0
+
+    income_calls = [kw for name, kw in financial_calls if name == "income_vip"]
+    assert {kw["report_type"] for kw in income_calls if "ann_date" in kw} == {
+        "1",
+        "4",
+        "5",
+    }
+    assert {kw["report_type"] for kw in income_calls if "f_ann_date" in kw} == {
+        "1",
+        "4",
+    }
+    cashflow_calls = [kw for name, kw in financial_calls if name == "cashflow_vip"]
+    assert {kw["report_type"] for kw in cashflow_calls if "ann_date" in kw} == {
+        "1",
+        "4",
+        "5",
+    }
+    assert {kw["report_type"] for kw in cashflow_calls if "f_ann_date" in kw} == {
+        "1",
+        "4",
+    }
+    balancesheet_calls = [
+        kw for name, kw in financial_calls if name == "balancesheet_vip"
+    ]
+    assert balancesheet_calls
+    assert all("f_ann_date" not in kw for kw in balancesheet_calls)
+    assert {kw["report_type"] for kw in balancesheet_calls} == {"1", "4", "5"}
+    fina_calls = [
+        kw for name, kw in financial_calls if name == "fina_indicator_vip"
+    ]
+    assert len(fina_calls) == 1
+    assert "f_ann_date" not in fina_calls[0]
+    assert "report_type" not in fina_calls[0]
+    assert fina_calls[0]["ann_date"] == "20200618"
+
+    late = df.loc[
+        (df["instrument_id"] == "XSHG:600518")
+        & (df["report_period_end"] == date(2018, 12, 31))
+    ]
+    income_rev = late.loc[
+        (late["statement"] == "income")
+        & (late["field"] == "revenue")
+        & (late["report_type"] == "1")
+    ]
+    assert len(income_rev) == 1
+    assert income_rev.iloc[0]["ann_date"] == date(2020, 6, 18)
+    assert income_rev.iloc[0]["value"] == pytest.approx(17_065_000_000.0)
+    cashflow_ocf = late.loc[
+        (late["statement"] == "cashflow")
+        & (late["field"] == "ocf")
+        & (late["report_type"] == "1")
+    ]
+    assert len(cashflow_ocf) == 1
+    assert cashflow_ocf.iloc[0]["ann_date"] == date(2020, 6, 18)
+    assert cashflow_ocf.iloc[0]["value"] == pytest.approx(123_000_000.0)
+
+
+def test_f_ann_only_income_and_cashflow_enter_canonical_without_duplicate_pks(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical(
+        "trade_cal",
+        _trade_cal_df([(date(2020, 6, 17), True), (date(2020, 6, 18), True)]),
+    )
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2020, 6, 18),
+        datasets=["financial_pit"],
+    )
+    canonical = store.read_canonical("financial_pit")
+    late = canonical.loc[
+        (canonical["instrument_id"] == "XSHG:600518")
+        & (canonical["report_period_end"] == date(2018, 12, 31))
+        & (canonical["ann_date"] == date(2020, 6, 18))
+    ]
+    income_rev = late.loc[
+        (late["statement"] == "income")
+        & (late["field"] == "revenue")
+        & (late["report_type"] == "1")
+    ]
+    assert len(income_rev) == 1
+    assert income_rev.iloc[0]["value"] == pytest.approx(17_065_000_000.0)
+    cashflow_ocf = late.loc[
+        (late["statement"] == "cashflow")
+        & (late["field"] == "ocf")
+        & (late["report_type"] == "1")
+    ]
+    assert len(cashflow_ocf) == 1
+    assert cashflow_ocf.iloc[0]["value"] == pytest.approx(123_000_000.0)
+    pk_cols = ["instrument_id", "field", "report_period", "ann_date", "update_flag"]
+    assert not canonical.duplicated(subset=pk_cols).any()
+
+
+def test_balancesheet_f_ann_only_restatement_recovered_via_period_and_symbol_sync(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    # Daily ann-date filtering cannot reach balancesheet f_ann-only restatements.
+    day_df = source.fetch_financial_pit_by_ann_date(date(2021, 10, 30))
+    bs_calls = [kw for name, kw in client.calls if name == "balancesheet_vip"]
+    assert bs_calls and all("f_ann_date" not in kw for kw in bs_calls)
+    assert day_df.loc[
+        (day_df["statement"] == "balancesheet")
+        & (day_df["instrument_id"] == "XSHG:600518")
+    ].empty
+
+    # VIP period sync safely repairs it without sending f_ann_date to balancesheet.
+    store_period = DataStore(tmp_path / "period", sources_config=cfg)
+    client.calls.clear()
+    sync(
+        store_period,
+        {"tushare": source},
+        cfg,
+        date(2021, 1, 1),
+        date(2021, 3, 31),
+        datasets=["financial_pit"],
+    )
+    canonical_period = store_period.read_canonical("financial_pit")
+    repaired = canonical_period.loc[
+        (canonical_period["instrument_id"] == "XSHG:600518")
+        & (canonical_period["statement"] == "balancesheet")
+        & (canonical_period["report_period_end"] == date(2021, 3, 31))
+        & (canonical_period["update_flag"] == 1)
+        & (canonical_period["field"] == "total_assets")
+    ]
+    assert len(repaired) == 1
+    assert repaired.iloc[0]["ann_date"] == date(2021, 10, 30)
+    assert repaired.iloc[0]["value"] == pytest.approx(32_789_000_000.0)
+    period_calls = [
+        (name, kw) for name, kw in client.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    ]
+    assert period_calls
+    assert all(
+        "f_ann_date" not in kw
+        for name, kw in period_calls
+        if name.startswith("balancesheet")
+    )
+    assert all(
+        kw.get("limit") == 100
+        and (
+            "period" in kw
+            or "ann_date" in kw
+            or "f_ann_date" in kw
+            or "ts_code" in kw
+        )
+        for _, kw in period_calls
+    )
+
+    # by_symbol sync also repairs the same row with a ts_code-filtered query.
+    store_symbol = DataStore(tmp_path / "symbol", sources_config=cfg)
+    client_symbol = FakeFinancialTushareClient()
+    source_symbol = TushareSource(client=client_symbol, financial_batch_mode="by_symbol")
+    sync(
+        store_symbol,
+        {"tushare": source_symbol},
+        cfg,
+        date(2021, 1, 1),
+        date(2021, 3, 31),
+        datasets=["financial_pit"],
+        instruments=["600518.SH"],
+    )
+    canonical_symbol = store_symbol.read_canonical("financial_pit")
+    repaired_symbol = canonical_symbol.loc[
+        (canonical_symbol["instrument_id"] == "XSHG:600518")
+        & (canonical_symbol["statement"] == "balancesheet")
+        & (canonical_symbol["report_period_end"] == date(2021, 3, 31))
+        & (canonical_symbol["update_flag"] == 1)
+        & (canonical_symbol["field"] == "total_assets")
+    ]
+    assert len(repaired_symbol) == 1
+    assert repaired_symbol.iloc[0]["ann_date"] == date(2021, 10, 30)
+    symbol_calls = [
+        (name, kw) for name, kw in client_symbol.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    ]
+    assert symbol_calls
+    assert all(
+        "f_ann_date" not in kw
+        for name, kw in symbol_calls
+        if name.startswith("balancesheet")
+    )
+    assert all("ts_code" in kw and kw.get("limit") == 100 for _, kw in symbol_calls)
+
+
+def test_vip_update_query_counts_are_bounded_for_single_day_and_overlap(
+    tmp_path: Path,
+) -> None:
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    source.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
+    single_counts = Counter(
+        name for name, _ in client.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    )
+    assert single_counts == {
+        "income_vip": 5,
+        "cashflow_vip": 5,
+        "balancesheet_vip": 3,
+        "fina_indicator_vip": 1,
+    }
+    assert sum(single_counts.values()) == 14
+
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    overlap_client = FakeFinancialTushareClient()
+    overlap_source = TushareSource(client=overlap_client, financial_batch_mode="vip")
+    update(
+        store,
+        {"tushare": overlap_source},
+        cfg,
+        date(2024, 4, 26),
+        datasets=["financial_pit"],
+    )
+    overlap_client.calls.clear()
+    update(
+        store,
+        {"tushare": overlap_source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    overlap_counts = Counter(
+        name for name, _ in overlap_client.calls if name in _FINANCIAL_ENDPOINT_NAMES
+    )
+    assert overlap_counts == {
+        "income_vip": 20,
+        "cashflow_vip": 20,
+        "balancesheet_vip": 12,
+        "fina_indicator_vip": 4,
+    }
+    assert sum(overlap_counts.values()) == 56
 
 
 # ---------------------------------------------------------------------------
