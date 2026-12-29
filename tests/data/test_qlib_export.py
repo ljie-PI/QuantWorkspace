@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import seed_layer1_qa_records
 
 import qw.data.qlib_export as qlib_export_module
 from qw.__main__ import main
@@ -38,6 +39,7 @@ from qw.data.adjust import compute_holding_period_labels
 from qw.data.cli import EXIT_BLOCKED, EXIT_FAILED, EXIT_OK
 from qw.data.qlib_export import QLIB_FIELDS, export_qlib
 from qw.data.qlib_financial_export import PER_SHARE_RAW_WARNING, export_qlib_financial
+from qw.data.readiness import DataReadiness
 from qw.data.sources._common import FINANCIAL_PIT_COLS, INDEX_DAILY_COLS
 from qw.data.sources.base import DataSource
 from qw.data.store import DataStore
@@ -109,23 +111,14 @@ def _seed_layer1_qa(
     checked_at: datetime | None = None,
     scope: QualityScope = "market",
 ) -> None:
-    """Append synthetic Layer 1 quality_log records for the given dates and scope."""
-    base_dt = checked_at or datetime(2026, 7, 20, 16, 0, tzinfo=SHANGHAI_TZ)
-    records = [
-        QualityLogRecord(
-            trade_date=td,
-            layer="layer1",
-            scope=scope,
-            status=status,
-            checked_at=base_dt,
-            available_at=base_dt,
-            availability_basis="observed",
-            blocker_count=1 if status == "blocked" else 0,
-            warning_count=1 if status == "warning" else 0,
-        )
-        for td in dates
-    ]
-    store.append_quality_log(records)
+    """Append synthetic Layer 1 quality_log records via the unified Q9 helper."""
+    seed_layer1_qa_records(
+        store,
+        dates,
+        scope=scope,
+        status=status,
+        checked_at=checked_at,
+    )
 
 
 def _seed_qlib_export_store(store: DataStore, *, seed_qa: bool = True) -> None:
@@ -633,7 +626,7 @@ def test_export_qlib_pit_invariance_against_future_mutations(tmp_path: Path) -> 
     """Mutating daily / adj_factor / daily_basic / stk_limit / suspend / index_daily /
     quality_log at trade_date > end must not alter output by a single byte."""
     store = DataStore(tmp_path / "data_store")
-    _seed_qlib_export_store(store)
+    _seed_qlib_export_store(store, seed_qa=False)
     store.write_canonical(
         "stk_limit",
         pd.DataFrame(
@@ -668,6 +661,7 @@ def test_export_qlib_pit_invariance_against_future_mutations(tmp_path: Path) -> 
         ),
         source="tushare",
     )
+    _seed_layer1_qa(store, _CAL_DATES)
 
     cutoff = _CAL_DATES[4]  # 2026-07-10
     policy = UniversePolicy(
@@ -3548,7 +3542,7 @@ def test_export_qlib_benchmarks_export_exclusion_and_pruning(tmp_path: Path) -> 
     """Export index_daily as 6-field lowercase dirs + instruments/benchmarks.txt, exclude from
     all.txt & cn_tradable.txt, preserve valid benchmarks on re-export while pruning stale dirs."""
     store = DataStore(tmp_path / "data_store")
-    _seed_qlib_export_store(store)
+    _seed_qlib_export_store(store, seed_qa=False)
 
     idx_rows: list[dict[str, Any]] = []
     # XSHG:000300 active across idx 0..9 EXCEPT gap at idx 3
@@ -3582,6 +3576,7 @@ def test_export_qlib_benchmarks_export_exclusion_and_pruning(tmp_path: Path) -> 
             }
         )
     store.write_canonical("index_daily", pd.DataFrame(idx_rows), source="tushare")
+    _seed_layer1_qa(store, _CAL_DATES)
 
     policy = UniversePolicy(
         min_listed_sessions=0,
@@ -3740,6 +3735,7 @@ def test_export_qlib_benchmark_invalid_ohlc_blocks_without_mutating_output(tmp_p
         ),
         source="tushare",
     )
+    _seed_layer1_qa(store, [_CAL_DATES[0]])
     with pytest.raises(QuantError) as exc_nonpos:
         export_qlib(store, out_dir, start=_CAL_DATES[0], end=_CAL_DATES[1], universe_policy=policy)
     assert exc_nonpos.value.code == DATA_QUALITY_BLOCKER
@@ -3764,6 +3760,7 @@ def test_export_qlib_benchmark_invalid_ohlc_blocks_without_mutating_output(tmp_p
         ),
         source="tushare",
     )
+    _seed_layer1_qa(store, [_CAL_DATES[0]])
     with pytest.raises(QuantError) as exc_nan:
         export_qlib(store, out_dir, start=_CAL_DATES[0], end=_CAL_DATES[1], universe_policy=policy)
     assert exc_nan.value.code == DATA_QUALITY_BLOCKER
@@ -3950,7 +3947,7 @@ def test_export_qlib_integrated_snapshot_manifest_v11_and_binary_readback(
     data_dir = tmp_path / "data_store"
     runs_dir = tmp_path / "runs"
     store = DataStore(data_dir)
-    _seed_qlib_export_store(store)
+    _seed_qlib_export_store(store, seed_qa=False)
     store.write_canonical(
         "stk_limit",
         pd.DataFrame(
@@ -3986,6 +3983,7 @@ def test_export_qlib_integrated_snapshot_manifest_v11_and_binary_readback(
         source="tushare",
     )
     _seed_integrated_financial(store)
+    _seed_layer1_qa(store, _CAL_DATES)
     _seed_layer1_qa(
         store,
         [_CAL_DATES[-1]],
@@ -4867,25 +4865,49 @@ def test_issue66_offline_e2e_sync_quality_export_v11_and_pit_zero_lookahead(
         source="tushare",
     )
 
+    # Writing new financial_pit rows bumps financial_pit generation -> stale until re-checked.
     qlib_future_dir = tmp_path / "qlib_e2e_future"
+    export_future_argv = [
+        "data",
+        "export-qlib",
+        "--output",
+        str(qlib_future_dir),
+        "--start",
+        cal_dates[0].isoformat(),
+        "--end",
+        resolved_end.isoformat(),
+        "--min-listed-sessions",
+        "0",
+        "--adv-window",
+        "1",
+        "--min-adv-cny",
+        "5000000",
+        "--no-full-adv-window",
+    ]
+    assert (
+        main(export_future_argv, source_factory=_factory, now_fn=lambda: now_dt)
+        == EXIT_BLOCKED
+    )
+    assert not qlib_future_dir.exists()
+    assert (
+        main(
+            [
+                "data",
+                "check",
+                "--date",
+                resolved_end.isoformat(),
+                "--layer",
+                "1",
+                "--scope",
+                "financial_pit",
+            ],
+            source_factory=_factory,
+            now_fn=lambda: now_dt,
+        )
+        == EXIT_OK
+    )
     rc_future = main(
-        [
-            "data",
-            "export-qlib",
-            "--output",
-            str(qlib_future_dir),
-            "--start",
-            cal_dates[0].isoformat(),
-            "--end",
-            resolved_end.isoformat(),
-            "--min-listed-sessions",
-            "0",
-            "--adv-window",
-            "1",
-            "--min-adv-cny",
-            "5000000",
-            "--no-full-adv-window",
-        ],
+        export_future_argv,
         source_factory=_factory,
         now_fn=lambda: now_dt,
     )
@@ -5191,29 +5213,26 @@ def test_unified_export_freezes_last_open_date_for_financial_and_gate(
     market_gate_dates: list[tuple[date, ...]] = []
     quality_gate_scopes: list[str] = []
     original_prepare = qlib_export_module.prepare_qlib_financial_export
-    original_gate = qlib_export_module.enforce_financial_layer1_quality_gate
-    original_market_gate = qlib_export_module._enforce_layer1_quality_gate
+    original_require_export = DataReadiness.require_export
     original_read_quality_log = store.read_quality_log
 
     def record_prepare(*args: Any, **kwargs: Any) -> Any:
         prepared_cutoffs.append(kwargs["as_of_date"])
         return original_prepare(*args, **kwargs)
 
-    def record_gate(*args: Any, **kwargs: Any) -> Any:
-        gate_cutoffs.append(kwargs["resolved_end"])
-        return original_gate(*args, **kwargs)
-
-    def record_market_gate(*args: Any, **kwargs: Any) -> Any:
-        market_gate_dates.append(tuple(args[1]))
-        return original_market_gate(*args, **kwargs)
+    def record_require_export(self: DataReadiness, request: Any) -> Any:
+        if request.market_dates:
+            market_gate_dates.append(tuple(request.market_dates))
+        if request.financial_as_of is not None:
+            gate_cutoffs.append(request.financial_as_of)
+        return original_require_export(self, request)
 
     def record_quality_log_scope(*args: Any, **kwargs: Any) -> Any:
         quality_gate_scopes.append(kwargs.get("scope", "market"))
         return original_read_quality_log(*args, **kwargs)
 
     monkeypatch.setattr(qlib_export_module, "prepare_qlib_financial_export", record_prepare)
-    monkeypatch.setattr(qlib_export_module, "enforce_financial_layer1_quality_gate", record_gate)
-    monkeypatch.setattr(qlib_export_module, "_enforce_layer1_quality_gate", record_market_gate)
+    monkeypatch.setattr(DataReadiness, "require_export", record_require_export)
     monkeypatch.setattr(store, "read_quality_log", record_quality_log_scope)
 
     common_kwargs = {
@@ -5248,6 +5267,28 @@ def test_unified_export_freezes_last_open_date_for_financial_and_gate(
         out_sunday / "financial" / "sh600000", "roe_wa_q", 202602, sunday
     ) is None
 
+    # Friday financial QA does NOT cover Sunday announcement (uncovered_financial_window)
+    with pytest.raises(QuantError) as exc_standalone_stale:
+        export_qlib_financial(
+            store,
+            tmp_path / "standalone_sunday_stale",
+            as_of_date=sunday,
+            ann_date_shift_sessions=0,
+            calendar=calendar,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+    assert exc_standalone_stale.value.code == DATA_QUALITY_BLOCKER
+    assert exc_standalone_stale.value.details["reason"] == "uncovered_financial_window"
+    assert not (tmp_path / "standalone_sunday_stale").exists()
+
+    # Once Sunday financial QA passes, standalone Sunday export includes Sunday announcement
+    _seed_layer1_qa(
+        store,
+        [sunday],
+        status="pass",
+        scope="financial_pit",
+        checked_at=_INTEGRATION_NOW,
+    )
     standalone = export_qlib_financial(
         store,
         tmp_path / "standalone_sunday",

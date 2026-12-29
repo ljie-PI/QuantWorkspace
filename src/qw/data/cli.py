@@ -9,11 +9,10 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Final, get_args
+from typing import Any, Final, cast, get_args
 
 from pydantic import ValidationError
 
-from qw.core.calendar import TradingCalendar
 from qw.core.config import (
     RuntimePathsConfig,
     SourcesConfig,
@@ -28,8 +27,10 @@ from qw.core.errors import (
 )
 from qw.core.models import Board, QualityReport
 from qw.core.run_log import RunLogger
+from qw.data._canonical_io import store_workflow
 from qw.data.qlib_export import export_qlib
-from qw.data.quality import DataQualityChecker
+from qw.data.quality_evidence import policy_fingerprint
+from qw.data.readiness import CheckLayer, CheckScope, DataReadiness
 from qw.data.sources._common import redact_token
 from qw.data.sources.akshare import AKShareSource
 from qw.data.sources.base import DataSource
@@ -41,6 +42,7 @@ from qw.data.universe import UniversePolicy
 
 SourceFactory = Callable[[SourcesConfig, RuntimePathsConfig], Mapping[str, DataSource]]
 ArtifactRegistrar = Callable[[str], None]
+RunLogBody = Callable[[ArtifactRegistrar, dict[str, Any]], None]
 
 _BLOCKING_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
@@ -186,20 +188,27 @@ def _resolve_sources(
     return build_default_sources(sources_cfg, runtime_paths)
 
 
-def _bootstrap_store_and_sources(
-    args: argparse.Namespace,
-    *,
-    source_factory: SourceFactory | None,
-) -> tuple[SourcesConfig, DataStore, Mapping[str, DataSource]]:
-    sources_cfg, runtime_paths = _load_config_and_paths(Path(args.sources_config))
-    data_dir = _resolve_data_dir(args, runtime_paths)
-    sources = _resolve_sources(
-        sources_cfg,
-        runtime_paths,
-        source_factory=source_factory,
-    )
-    store = DataStore(data_dir, sources_config=sources_cfg)
-    return sources_cfg, store, sources
+def _quality_report_entry(report: QualityReport) -> dict[str, Any]:
+    return {
+        "trade_date": report.trade_date.isoformat(),
+        "layer": report.layer,
+        "scope": report.scope,
+        "status": report.status,
+        "warning_count": report.warning_count,
+        "blocker_count": report.blocker_count,
+    }
+
+
+def _sync_guidance_config_path(
+    raw_sources_config: str,
+    sources_cfg: SourcesConfig,
+) -> str | None:
+    if (
+        raw_sources_config != "config/sources.yaml"
+        or policy_fingerprint("market", sources_cfg) != policy_fingerprint("market", None)
+    ):
+        return raw_sources_config
+    return None
 
 
 def _execute_with_run_log(
@@ -207,7 +216,7 @@ def _execute_with_run_log(
     command: str,
     runs_dir: Path,
     params: dict[str, Any],
-    body: Callable[[ArtifactRegistrar], None],
+    body: RunLogBody,
 ) -> int:
     try:
         with RunLogger(command=command, runs_dir=runs_dir, params=params) as rl:
@@ -219,7 +228,7 @@ def _execute_with_run_log(
                     rl.add_artifact(uri)
 
             try:
-                body(_add_unique_artifact)
+                body(_add_unique_artifact, rl.params)
             except QuantError as exc:
                 if exc.code in _BLOCKING_ERROR_CODES:
                     rl.mark_blocked(exc.code)
@@ -260,7 +269,7 @@ def _handle_probe(
         "preserve_existing": not bool(args.no_preserve_existing),
     }
 
-    def _run(add_artifact: ArtifactRegistrar) -> None:
+    def _run(add_artifact: ArtifactRegistrar, _run_params: dict[str, Any]) -> None:
         sources_cfg, runtime_paths = _load_config_and_paths(sources_cfg_path)
         sources = _resolve_sources(
             sources_cfg,
@@ -315,75 +324,58 @@ def _handle_sync(
         "layer1_quality": layer1_quality,
     }
 
-    def _run(add_artifact: ArtifactRegistrar) -> None:
+    def _run(add_artifact: ArtifactRegistrar, _run_params: dict[str, Any]) -> None:
         start_d = _parse_iso_date(args.start, flag="--start")
         end_d = _parse_iso_date(args.end, flag="--end")
-        sources_cfg, store, sources = _bootstrap_store_and_sources(
-            args,
+        sources_cfg, runtime_paths = _load_config_and_paths(Path(args.sources_config))
+        data_dir = _resolve_data_dir(args, runtime_paths)
+        sources = _resolve_sources(
+            sources_cfg,
+            runtime_paths,
             source_factory=source_factory,
         )
-        syncer = DataSyncer(store, sources, sources_cfg)
-        sync_report = syncer.sync(
-            start_d,
-            end_d,
-            datasets=datasets,
-            index_ids=index_ids,
-            instruments=instruments,
-            resume=not bool(args.no_resume),
-            fill_missing_from_fallback=bool(args.fill_fallback),
-        )
-        add_artifact(str(store.root))
 
-        should_run_l1 = (not bool(args.skip_quality)) and (
-            datasets is None or "daily" in datasets
-        )
-        blocked_dates: list[str] = []
-        last_report_uri: str | None = None
-        if should_run_l1 and store.canonical_path("trade_cal").is_file():
-            cal = TradingCalendar.from_parquet(store.canonical_path("trade_cal"))
-            checker = DataQualityChecker(
+        # Hold one reentrant store_workflow across sync + post-sync Layer 1 QA so
+        # concurrent readers/exports cannot cross the write-ahead window.
+        with store_workflow(data_dir):
+            store = DataStore(data_dir, sources_config=sources_cfg)
+            syncer = DataSyncer(store, sources, sources_cfg)
+            sync_report = syncer.sync(
+                start_d,
+                end_d,
+                datasets=datasets,
+                index_ids=index_ids,
+                instruments=instruments,
+                resume=not bool(args.no_resume),
+                fill_missing_from_fallback=bool(args.fill_fallback),
+            )
+            add_artifact(str(store.root))
+
+            readiness = DataReadiness(
                 store,
-                sources=sources,
                 sources_config=sources_cfg,
                 now_fn=now_fn,
-            )
-            for td in cal.range(start_d, end_d):
-                l1 = checker.run_layer1(td, raise_on_blocker=False, persist_log=True)
-                layer1_quality.append(
-                    {
-                        "trade_date": l1.trade_date.isoformat(),
-                        "layer": l1.layer,
-                        "scope": l1.scope,
-                        "status": l1.status,
-                        "warning_count": l1.warning_count,
-                        "blocker_count": l1.blocker_count,
-                    }
-                )
-                print(f"qw data sync {td.isoformat()}:")
-                print(_format_quality_summary(l1))
-                if l1.status == "blocked":
-                    blocked_dates.append(td.isoformat())
-                    for chk in l1.checks:
-                        if chk.sample_uri:
-                            last_report_uri = chk.sample_uri
-                            add_artifact(chk.sample_uri)
-
-        qlog_path = store.canonical_path("quality_log")
-        if layer1_quality and qlog_path.is_file():
-            add_artifact(str(qlog_path))
-
-        if blocked_dates:
-            raise QuantError(
-                code=DATA_QUALITY_BLOCKER,
-                message=(
-                    f"Layer 1 quality check blocked {len(blocked_dates)} date(s) "
-                    f"during sync: {', '.join(blocked_dates[:5])}"
+                sources_config_path=_sync_guidance_config_path(
+                    str(args.sources_config), sources_cfg
                 ),
-                details={
-                    "blocked_dates": blocked_dates,
-                    "report_uri": last_report_uri,
-                },
             )
+            readiness_res = readiness.after_sync(
+                sync_report,
+                skip_quality=bool(args.skip_quality),
+            )
+
+        for rep in readiness_res.reports:
+            layer1_quality.append(_quality_report_entry(rep))
+            print(f"qw data sync {rep.trade_date.isoformat()}:")
+            print(_format_quality_summary(rep))
+
+        for uri in readiness_res.artifacts:
+            add_artifact(uri)
+
+        for tip in readiness_res.operator_guidance:
+            print(f"  guidance: {tip}")
+
+        readiness_res.require_ready()
 
         print(
             f"qw data sync: {start_d.isoformat()}..{end_d.isoformat()} "
@@ -410,6 +402,7 @@ def _handle_update(
     index_ids = _parse_str_list(args.index_ids) or []
     instruments = _parse_str_list(args.instruments)
     layer1_quality: dict[str, Any] = {}
+    layer1_quality_by_scope: dict[str, list[dict[str, Any]]] = {}
     params: dict[str, Any] = {
         "date": args.date,
         "refresh_metadata": bool(args.refresh_metadata),
@@ -420,78 +413,67 @@ def _handle_update(
         "skip_quality": bool(args.skip_quality),
         "sources_config": str(Path(args.sources_config)),
         "layer1_quality": layer1_quality,
+        "layer1_quality_by_scope": layer1_quality_by_scope,
     }
 
-    def _run(add_artifact: ArtifactRegistrar) -> None:
+    def _run(add_artifact: ArtifactRegistrar, run_params: dict[str, Any]) -> None:
         trade_d = _parse_iso_date(args.date, flag="--date")
-        sources_cfg, store, sources = _bootstrap_store_and_sources(
-            args,
+        sources_cfg, runtime_paths = _load_config_and_paths(Path(args.sources_config))
+        data_dir = _resolve_data_dir(args, runtime_paths)
+        sources = _resolve_sources(
+            sources_cfg,
+            runtime_paths,
             source_factory=source_factory,
         )
-        syncer = DataSyncer(store, sources, sources_cfg)
-        upd_report = syncer.update(
-            trade_d,
-            datasets=datasets,
-            index_ids=index_ids,
-            instruments=instruments,
-            fill_missing_from_fallback=bool(args.fill_fallback),
-            refresh_metadata=bool(args.refresh_metadata),
-        )
-        add_artifact(str(store.root))
 
-        should_run_l1 = (
-            upd_report.is_trading_day
-            and (not bool(args.skip_quality))
-            and (datasets is None or "daily" in datasets)
-        )
-        if should_run_l1:
-            checker = DataQualityChecker(
+        # Hold one reentrant store_workflow across update + post-update Layer 1 QA so
+        # concurrent readers/exports cannot cross the write-ahead window.
+        with store_workflow(data_dir):
+            store = DataStore(data_dir, sources_config=sources_cfg)
+            syncer = DataSyncer(store, sources, sources_cfg)
+            upd_report = syncer.update(
+                trade_d,
+                datasets=datasets,
+                index_ids=index_ids,
+                instruments=instruments,
+                fill_missing_from_fallback=bool(args.fill_fallback),
+                refresh_metadata=bool(args.refresh_metadata),
+            )
+            add_artifact(str(store.root))
+
+            readiness = DataReadiness(
                 store,
-                sources=sources,
                 sources_config=sources_cfg,
                 now_fn=now_fn,
+                sources_config_path=_sync_guidance_config_path(
+                    str(args.sources_config), sources_cfg
+                ),
             )
-            l1 = checker.run_layer1(trade_d, raise_on_blocker=False, persist_log=True)
-            layer1_quality.update(
-                {
-                    "trade_date": l1.trade_date.isoformat(),
-                    "layer": l1.layer,
-                    "scope": l1.scope,
-                    "status": l1.status,
-                    "warning_count": l1.warning_count,
-                    "blocker_count": l1.blocker_count,
-                }
+            readiness_res = readiness.after_sync(
+                upd_report,
+                skip_quality=bool(args.skip_quality),
             )
-            qlog_path = store.canonical_path("quality_log")
-            if qlog_path.is_file():
-                add_artifact(str(qlog_path))
-            if l1.status == "blocked":
-                for chk in l1.checks:
-                    if chk.sample_uri:
-                        add_artifact(chk.sample_uri)
-                failed_ids = [c.check_id for c in l1.checks if c.severity == "blocker"]
-                quality_records = store.read_quality_log_records(
-                    trade_date=trade_d,
-                    layer="layer1",
-                    scope=l1.scope,
-                    latest_only=True,
-                )
-                report_uri = quality_records[0].report_uri if quality_records else None
-                raise QuantError(
-                    code=DATA_QUALITY_BLOCKER,
-                    message=(
-                        f"Layer 1 quality check blocked for {trade_d.isoformat()}: "
-                        f"{l1.blocker_count} blocker(s) ({', '.join(failed_ids)})"
-                    ),
-                    details={
-                        "trade_date": trade_d.isoformat(),
-                        "blocker_count": l1.blocker_count,
-                        "failed_checks": failed_ids,
-                        "report_uri": report_uri,
-                    },
-                )
-            print(f"qw data update {trade_d.isoformat()}:")
-            print(_format_quality_summary(l1))
+
+        for rep in readiness_res.reports:
+            entry = _quality_report_entry(rep)
+            layer1_quality_by_scope.setdefault(rep.scope, []).append(entry)
+            if rep.scope == "market" and rep.trade_date == trade_d:
+                layer1_quality.update(entry)
+
+        if readiness_res.market_skip_reason is not None:
+            run_params["market_quality_skip_reason"] = readiness_res.market_skip_reason
+
+        for uri in readiness_res.artifacts:
+            add_artifact(uri)
+
+        for tip in readiness_res.operator_guidance:
+            print(f"  guidance: {tip}")
+
+        readiness_res.require_ready()
+
+        for rep in readiness_res.reports:
+            print(f"qw data update {rep.trade_date.isoformat()}:")
+            print(_format_quality_summary(rep))
 
         print(
             f"qw data update: {trade_d.isoformat()} "
@@ -513,126 +495,71 @@ def _handle_check(
     source_factory: SourceFactory | None,
     now_fn: Callable[[], datetime] | None,
 ) -> int:
-    runs_dir = _resolve_runs_dir(args, load_runtime_paths())
+    runtime_paths = load_runtime_paths()
+    runs_dir = _resolve_runs_dir(args, runtime_paths)
     layer_opt: str = str(args.layer)
     scope_opt: str = str(getattr(args, "scope", "market"))
+    explicit_cfg_raw: str | None = args.sources_config
     params: dict[str, Any] = {
         "date": args.date,
         "layer": layer_opt,
         "scope": scope_opt,
-        "sources_config": str(Path(args.sources_config)),
+        "sources_config": (
+            str(Path(explicit_cfg_raw)) if explicit_cfg_raw is not None else None
+        ),
     }
 
-    def _run(add_artifact: ArtifactRegistrar) -> None:
+    def _run(add_artifact: ArtifactRegistrar, _run_params: dict[str, Any]) -> None:
         trade_d = _parse_iso_date(args.date, flag="--date")
-        if scope_opt == "financial_pit" and layer_opt not in ("all", "1"):
-            raise QuantError(
-                code=CFG_INVALID,
-                message=(
-                    f"financial_pit scope only supports Layer 1 quality checks "
-                    f"(got --layer {layer_opt})"
-                ),
-                details={"scope": scope_opt, "layer": layer_opt},
-            )
-
-        sources_cfg, store, sources = _bootstrap_store_and_sources(
-            args,
-            source_factory=source_factory,
+        local_cfg = (
+            load_sources_config(Path(explicit_cfg_raw))
+            if explicit_cfg_raw is not None
+            else None
         )
-        checker = DataQualityChecker(
+        data_dir = _resolve_data_dir(args, runtime_paths)
+        store = DataStore(data_dir, sources_config=local_cfg)
+
+        def _resolve_external_context() -> tuple[SourcesConfig, Mapping[str, DataSource]]:
+            if local_cfg is not None:
+                ext_cfg = local_cfg
+            else:
+                cwd_default = Path("config/sources.yaml")
+                ext_cfg = (
+                    load_sources_config(cwd_default)
+                    if cwd_default.is_file()
+                    else SourcesConfig(datasets={})
+                )
+            ext_sources = _resolve_sources(
+                ext_cfg,
+                runtime_paths,
+                source_factory=source_factory,
+            )
+            return ext_cfg, ext_sources
+
+        def _on_artifacts_written(uris: Sequence[str]) -> None:
+            for uri in uris:
+                add_artifact(uri)
+
+        readiness = DataReadiness(
             store,
-            sources=sources,
-            sources_config=sources_cfg,
+            sources_config=local_cfg,
+            resolve_external_context=_resolve_external_context,
             now_fn=now_fn,
+            sources_config_path=explicit_cfg_raw,
         )
+        res = readiness.check(
+            trade_d,
+            scope=cast(CheckScope, scope_opt),
+            layer=cast(CheckLayer, layer_opt),
+            on_artifacts_written=_on_artifacts_written,
+        )
+        for uri in res.artifacts:
+            add_artifact(uri)
 
-        reports: list[QualityReport] = []
-        if scope_opt == "financial_pit":
-            reports.append(
-                checker.check_financial_pit(trade_d, raise_on_blocker=True, persist_log=True)
-            )
-        elif scope_opt == "market":
-            if layer_opt in ("all", "1"):
-                reports.append(
-                    checker.run_layer1(trade_d, raise_on_blocker=True, persist_log=True)
-                )
-            if layer_opt in ("all", "2"):
-                l2 = checker.run_layer2(trade_d, raise_on_mismatch=True, persist_log=True)
-                reports.append(l2)
-                if l2.status == "blocked":
-                    raise QuantError(
-                        code=DATA_QUALITY_BLOCKER,
-                        message=(
-                            f"Layer 2 quality check blocked for {trade_d.isoformat()}: "
-                            f"{l2.blocker_count} blocker(s)"
-                        ),
-                        details={
-                            "trade_date": trade_d.isoformat(),
-                            "blocker_count": l2.blocker_count,
-                        },
-                    )
-            if layer_opt in ("all", "3"):
-                reports.append(checker.run_layer3(trade_d, persist_log=True))
-        else:
-            # scope == "all": run both market and financial_pit Layer 1 (when layer in all/1),
-            # persisting both scopes before raising on any blocker.
-            if layer_opt in ("all", "1"):
-                l1_market = checker.run_layer1(trade_d, raise_on_blocker=False, persist_log=True)
-                l1_fin = checker.check_financial_pit(
-                    trade_d, raise_on_blocker=False, persist_log=True
-                )
-                reports.extend([l1_market, l1_fin])
-                blocked_reports = [rep for rep in (l1_market, l1_fin) if rep.status == "blocked"]
-                if blocked_reports:
-                    last_uri: str | None = None
-                    for rep in blocked_reports:
-                        for chk in rep.checks:
-                            if chk.sample_uri:
-                                last_uri = chk.sample_uri
-                                add_artifact(chk.sample_uri)
-                    blocked_scopes = [rep.scope for rep in blocked_reports]
-                    total_blockers = sum(rep.blocker_count for rep in blocked_reports)
-                    raise QuantError(
-                        code=DATA_QUALITY_BLOCKER,
-                        message=(
-                            f"Layer 1 quality check blocked for {trade_d.isoformat()} "
-                            f"(scopes={', '.join(blocked_scopes)}, blockers={total_blockers})"
-                        ),
-                        details={
-                            "trade_date": trade_d.isoformat(),
-                            "blocked_scopes": blocked_scopes,
-                            "blocker_count": total_blockers,
-                            "report_uri": last_uri,
-                        },
-                    )
-            if layer_opt in ("all", "2"):
-                l2 = checker.run_layer2(trade_d, raise_on_mismatch=True, persist_log=True)
-                reports.append(l2)
-                if l2.status == "blocked":
-                    raise QuantError(
-                        code=DATA_QUALITY_BLOCKER,
-                        message=(
-                            f"Layer 2 quality check blocked for {trade_d.isoformat()}: "
-                            f"{l2.blocker_count} blocker(s)"
-                        ),
-                        details={
-                            "trade_date": trade_d.isoformat(),
-                            "blocker_count": l2.blocker_count,
-                        },
-                    )
-            if layer_opt in ("all", "3"):
-                reports.append(checker.run_layer3(trade_d, persist_log=True))
-
-        qlog_path = store.canonical_path("quality_log")
-        if qlog_path.is_file():
-            add_artifact(str(qlog_path))
-        for rep in reports:
-            for chk in rep.checks:
-                if chk.sample_uri:
-                    add_artifact(chk.sample_uri)
+        res.require_ready()
 
         print(f"qw data check: {trade_d.isoformat()} (layer={layer_opt}, scope={scope_opt})")
-        for rep in reports:
+        for rep in res.reports:
             print(_format_quality_summary(rep))
 
     return _execute_with_run_log(
@@ -651,10 +578,14 @@ def _handle_export_qlib(
     runtime_paths = load_runtime_paths()
     runs_dir = _resolve_runs_dir(args, runtime_paths)
     output_dir = Path(args.output)
+    explicit_cfg_raw: str | None = args.sources_config
     params: dict[str, Any] = {
         "output": str(output_dir),
         "start": args.start,
         "end": args.end,
+        "sources_config": (
+            str(Path(explicit_cfg_raw)) if explicit_cfg_raw is not None else None
+        ),
         "min_listed_sessions": args.min_listed_sessions,
         "adv_window": args.adv_window,
         "min_adv_cny": (
@@ -674,12 +605,17 @@ def _handle_export_qlib(
         "ann_date_shift_sessions": args.ann_date_shift_sessions,
     }
 
-    def _run(add_artifact: ArtifactRegistrar) -> None:
+    def _run(add_artifact: ArtifactRegistrar, _run_params: dict[str, Any]) -> None:
         start_d = _parse_iso_date(args.start, flag="--start") if args.start else None
         end_d = _parse_iso_date(args.end, flag="--end") if args.end else None
         policy = _build_universe_policy(args)
+        sources_cfg = (
+            load_sources_config(Path(explicit_cfg_raw))
+            if explicit_cfg_raw is not None
+            else None
+        )
         data_dir = _resolve_data_dir(args, runtime_paths)
-        store = DataStore(data_dir)
+        store = DataStore(data_dir, sources_config=sources_cfg)
         res = export_qlib(
             store,
             output_dir,
@@ -690,6 +626,8 @@ def _handle_export_qlib(
             require_qa_passed=not bool(args.allow_unverified),
             include_financial=not bool(args.skip_financial),
             ann_date_shift_sessions=args.ann_date_shift_sessions,
+            sources_config=sources_cfg,
+            sources_config_path=explicit_cfg_raw,
         )
         add_artifact(str(res.manifest_path))
         add_artifact(str(res.calendar_path))
@@ -723,13 +661,23 @@ def _add_common_storage_args(
     parser: argparse.ArgumentParser,
     *,
     include_sources_config: bool = True,
+    sources_config_default: str | None = "config/sources.yaml",
+    sources_config_help: str | None = None,
     include_data_dir: bool = True,
 ) -> None:
     if include_sources_config:
+        default_help = (
+            f"Path to sources.yaml (default: {sources_config_default})"
+            if sources_config_default is not None
+            else (
+                "Optional path to sources.yaml for Layer 1 quality policy "
+                "(omitted uses built-in QualityThresholdsConfig)"
+            )
+        )
         parser.add_argument(
             "--sources-config",
-            default="config/sources.yaml",
-            help="Path to sources.yaml (default: config/sources.yaml)",
+            default=sources_config_default,
+            help=sources_config_help or default_help,
         )
     if include_data_dir:
         parser.add_argument("--data-dir", help="Override canonical data store directory")
@@ -884,7 +832,17 @@ def register_data_subcommands(
         default="market",
         help="Quality scope to check: market, financial_pit, or all (default: market)",
     )
-    _add_common_storage_args(check_parser, include_sources_config=True, include_data_dir=True)
+    _add_common_storage_args(
+        check_parser,
+        include_sources_config=True,
+        sources_config_default=None,
+        sources_config_help=(
+            "Optional path to sources.yaml for Layer 1 quality policy and Layer 2/3 routing "
+            "(omitted uses built-in Layer 1 thresholds and loads config/sources.yaml lazily "
+            "only if Layer 2/3 runs)"
+        ),
+        include_data_dir=True,
+    )
     check_parser.set_defaults(
         handler=lambda a: _handle_check(a, source_factory=source_factory, now_fn=now_fn)
     )
@@ -898,7 +856,16 @@ def register_data_subcommands(
     export_parser.add_argument("--output", required=True, help="Output Qlib data directory")
     export_parser.add_argument("--start", help="Start date (YYYY-MM-DD)")
     export_parser.add_argument("--end", help="End date (YYYY-MM-DD)")
-    _add_common_storage_args(export_parser, include_sources_config=False, include_data_dir=True)
+    _add_common_storage_args(
+        export_parser,
+        include_sources_config=True,
+        sources_config_default=None,
+        sources_config_help=(
+            "Optional path to sources.yaml for Layer 1 market quality policy "
+            "(omitted uses built-in QualityThresholdsConfig without reading cwd YAML)"
+        ),
+        include_data_dir=True,
+    )
     export_parser.add_argument(
         "--min-listed-sessions",
         type=int,

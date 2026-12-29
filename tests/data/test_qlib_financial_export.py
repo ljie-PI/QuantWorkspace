@@ -11,6 +11,7 @@ from typing import Any
 
 import pandas as pd
 import pytest
+from conftest import seed_layer1_qa_records
 
 from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
@@ -223,22 +224,14 @@ def _seed_financial_qa(
     checked_at: datetime = _FIXED_NOW,
     scope: QualityScope = "financial_pit",
 ) -> None:
-    """Append synthetic Layer 1 quality_log records for the given dates and scope."""
-    records = [
-        QualityLogRecord(
-            trade_date=td,
-            layer="layer1",
-            scope=scope,
-            status=status,
-            checked_at=checked_at,
-            available_at=checked_at,
-            availability_basis="observed",
-            blocker_count=1 if status == "blocked" else 0,
-            warning_count=1 if status == "warning" else 0,
-        )
-        for td in dates
-    ]
-    store.append_quality_log(records)
+    """Append synthetic Layer 1 quality_log records via the unified Q9 helper."""
+    seed_layer1_qa_records(
+        store,
+        dates,
+        scope=scope,
+        status=status,
+        checked_at=checked_at,
+    )
 
 
 def _write_weekday_calendar(
@@ -247,14 +240,15 @@ def _write_weekday_calendar(
     end: date,
     *,
     holidays: set[date] | None = None,
-    seed_qa: bool = True,
+    seed_qa: bool = False,
 ) -> list[date]:
     """Write a canonical ``trade_cal`` with Mon–Fri open excluding ``holidays``.
 
-    By default also seeds a passing ``financial_pit`` Layer 1 QA record on the first
-    open date so unrelated exporter tests include the now-mandatory QA gate by default.
-    QA-gate-specific tests pass ``seed_qa=False``.
+    Per Q9, this helper does NOT pre-seed financial QA on the first open date;
+    each test registers Layer 1 QA at its actual cutoff after writing canonical data.
+    ``seed_qa`` is kept solely for signature compatibility and is ignored.
     """
+    _ = seed_qa
     closed = holidays or set()
     rows: list[dict[str, Any]] = []
     open_dates: list[date] = []
@@ -266,8 +260,6 @@ def _write_weekday_calendar(
             open_dates.append(cur)
         cur += timedelta(days=1)
     store.write_canonical("trade_cal", pd.DataFrame(rows))
-    if seed_qa and open_dates:
-        _seed_financial_qa(store, [open_dates[0]])
     return open_dates
 
 
@@ -365,6 +357,7 @@ class TestBinaryFormatAndLayout:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [date(2024, 5, 10)])
 
         out_dir = tmp_path / "qlib_out"
         res = export_qlib_financial(
@@ -537,6 +530,7 @@ class TestDisclosureShiftAndDedup:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [date(2024, 10, 17), date(2024, 10, 31)])
 
         # Test as_of_date = 2024-10-17
         out_dir = tmp_path / "out_shift1"
@@ -675,6 +669,7 @@ class TestDisclosureShiftAndDedup:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [date(2024, 5, 10)])
 
         res = export_qlib_financial(
             store,
@@ -843,6 +838,7 @@ class TestStrictPitStateMachine:
             ]
         )
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [date(2024, 11, 1)])
 
         res = export_qlib_financial(
             store,
@@ -1007,6 +1003,7 @@ class TestStrictPitStateMachine:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [date(2024, 9, 1)])
 
         res = export_qlib_financial(
             store,
@@ -1065,6 +1062,7 @@ class TestStrictPitStateMachine:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [date(2024, 9, 1)])
 
         res = export_qlib_financial(
             store,
@@ -1166,7 +1164,7 @@ class TestStrictPitStateMachine:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
-        _seed_financial_qa(store, [cal_dates[0]])
+        _seed_financial_qa(store, [date(2024, 9, 1)])
 
         res = export_qlib_financial(
             store,
@@ -1366,6 +1364,7 @@ class TestPitInvarianceAndStaleCleanup:
         store.write_canonical("financial_pit", pd.DataFrame(base_rows))
 
         as_of = date(2024, 9, 30)
+        _seed_financial_qa(store, [as_of])
         out_before = tmp_path / "out_before"
         export_qlib_financial(store, out_before, as_of_date=as_of, ann_date_shift_sessions=1)
         snap_before = _snapshot_tree_bytes(out_before / "financial")
@@ -1410,6 +1409,19 @@ class TestPitInvarianceAndStaleCleanup:
         ]
         store.write_canonical("financial_pit", pd.DataFrame(future_rows))
 
+        # Mutating financial_pit bumps generation -> stale until re-checked.
+        with pytest.raises(QuantError) as exc_stale:
+            export_qlib_financial(
+                store,
+                tmp_path / "out_after_stale",
+                as_of_date=as_of,
+                ann_date_shift_sessions=1,
+            )
+        assert exc_stale.value.code == DATA_QUALITY_BLOCKER
+        assert exc_stale.value.details["reason"] == "generation_mismatch"
+        assert not (tmp_path / "out_after_stale").exists()
+
+        _seed_financial_qa(store, [as_of], checked_at=_FIXED_NOW + timedelta(days=1))
         out_after = tmp_path / "out_after"
         export_qlib_financial(store, out_after, as_of_date=as_of, ann_date_shift_sessions=1)
         snap_after = _snapshot_tree_bytes(out_after / "financial")
@@ -1440,6 +1452,7 @@ class TestPitInvarianceAndStaleCleanup:
             ),
         ]
         store.write_canonical("financial_pit", pd.DataFrame(rows))
+        _seed_financial_qa(store, [date(2024, 5, 1), date(2024, 9, 1)])
 
         out_dir = tmp_path / "qlib_out"
         # Create sibling features/ marker to prove financial exporter never touches it

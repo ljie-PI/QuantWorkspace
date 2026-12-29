@@ -29,9 +29,10 @@ from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 from qw.core.models import FinancialMetricKind, to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._canonical_io import store_workflow
 from qw.data._pit_helpers import coerce_optional_date, is_null, to_finite_float, validate_date
-from qw.data._qlib_quality import enforce_financial_layer1_quality_gate
 from qw.data.financial_pit_policy import validate_financial_update_flag_scalar
+from qw.data.readiness import DataReadiness, ExportReadiness
 from qw.data.store import DataStore
 
 logger = logging.getLogger(__name__)
@@ -1049,24 +1050,25 @@ def export_qlib_financial(
     validate_date(as_of_date, label="as_of_date")
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
     exported_at = _resolve_exported_at(now_fn)
-    prepared = prepare_qlib_financial_export(
-        store,
-        as_of_date=as_of_date,
-        ann_date_shift_sessions=ann_date_shift_sessions,
-        calendar=calendar,
-    )
-    if prepared.has_exportable_records:
-        enforce_financial_layer1_quality_gate(
+    with store_workflow(store.root):
+        prepared = prepare_qlib_financial_export(
             store,
-            resolved_end=prepared.as_of_date,
-            require_qa_passed=require_qa_passed,
-            logger=logger,
+            as_of_date=as_of_date,
+            ann_date_shift_sessions=ann_date_shift_sessions,
+            calendar=calendar,
         )
-    return write_qlib_financial_export(
-        prepared,
-        output_dir,
-        exported_at=exported_at,
-    )
+        if prepared.has_exportable_records:
+            DataReadiness(store, now_fn=now_fn, logger=logger).require_export(
+                ExportReadiness(
+                    financial_as_of=prepared.as_of_date,
+                    require_qa_passed=require_qa_passed,
+                )
+            )
+        return write_qlib_financial_export(
+            prepared,
+            output_dir,
+            exported_at=exported_at,
+        )
 
 
 __all__ = [

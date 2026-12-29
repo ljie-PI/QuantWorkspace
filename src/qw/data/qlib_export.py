@@ -16,18 +16,17 @@ import numpy as np
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from qw.core.calendar import TradingCalendar
+from qw.core.config import SourcesConfig
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 from qw.core.models import to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
-from qw.data._canonical_io import canonical_read_guard
+from qw.data._canonical_io import canonical_read_guard, store_workflow
 from qw.data._pit_helpers import (
     coerce_optional_date,
-    is_null,
     is_suspend_type,
     to_finite_float,
     validate_date,
 )
-from qw.data._qlib_quality import enforce_financial_layer1_quality_gate
 from qw.data.adjust import compute_pit_adjusted_bars
 from qw.data.qlib_financial_export import (
     FinancialSeriesMetadata,
@@ -38,6 +37,7 @@ from qw.data.qlib_financial_export import (
     validate_ann_date_shift_sessions,
     write_qlib_financial_export,
 )
+from qw.data.readiness import DataReadiness, ExportReadiness
 from qw.data.store import DataStore
 from qw.data.universe import UniversePolicy, build_universe
 
@@ -45,7 +45,6 @@ logger = logging.getLogger(__name__)
 
 QLIB_SCHEMA_VERSION: Final[str] = "1.1"
 _MAX_FLOAT32_EXACT_INT: Final[int] = 1 << 24
-_ALLOWED_QA_STATUSES: Final[frozenset[str]] = frozenset({"pass", "warning"})
 
 QLIB_FIELDS: Final[tuple[str, ...]] = (
     "open",
@@ -612,97 +611,6 @@ def _prune_stale_feature_entries(
             child.unlink()
 
 
-def _enforce_layer1_quality_gate(
-    store: DataStore,
-    cal_dates: list[date],
-    *,
-    require_qa_passed: bool,
-) -> None:
-    """Verify Layer 1 quality status for EVERY open trading session in ``cal_dates``.
-
-    - Any session with latest Layer 1 status ``'blocked'`` is unconditionally rejected even when
-      ``require_qa_passed=False``.
-    - Missing Layer 1 records (or unexpected statuses) raise ``DATA_QUALITY_BLOCKER`` when
-      ``require_qa_passed=True``; when ``require_qa_passed=False``, missing records log a
-      warning while unexpected statuses still block.
-    """
-    store.validate_generation_registry()
-    qlog = store.read_quality_log(layer="layer1", latest_only=True)
-    status_by_date: dict[date, str] = {}
-    if not qlog.empty:
-        for rec in qlog.to_dict(orient="records"):
-            td = coerce_optional_date(rec.get("trade_date"))
-            if td is None:
-                continue
-            raw_status = rec.get("status")
-            status_by_date[td] = "" if is_null(raw_status) else str(raw_status).strip().lower()
-
-    blocked_dates: list[date] = []
-    unverified_dates: list[date] = []
-    invalid_status_dates: list[tuple[date, str]] = []
-
-    for td in cal_dates:
-        status = status_by_date.get(td)
-        if status is None:
-            unverified_dates.append(td)
-        elif status == "blocked":
-            blocked_dates.append(td)
-        elif status not in _ALLOWED_QA_STATUSES:
-            invalid_status_dates.append((td, status))
-
-    if blocked_dates:
-        sample = [d.isoformat() for d in blocked_dates[:10]]
-        raise QuantError(
-            code=DATA_QUALITY_BLOCKER,
-            message=(
-                f"refusing Qlib export: Layer 1 quality status is 'blocked' for "
-                f"{len(blocked_dates)} open session(s) (samples: {', '.join(sample[:5])})"
-            ),
-            details={
-                "blocked_count": len(blocked_dates),
-                "sample_blocked_dates": sample,
-            },
-        )
-
-    if invalid_status_dates:
-        sample_invalid = [f"{d.isoformat()}:{st}" for d, st in invalid_status_dates[:10]]
-        raise QuantError(
-            code=DATA_QUALITY_BLOCKER,
-            message=(
-                f"refusing Qlib export: unexpected Layer 1 quality status for "
-                f"{len(invalid_status_dates)} open session(s) "
-                f"(samples: {', '.join(sample_invalid[:5])})"
-            ),
-            details={
-                "invalid_count": len(invalid_status_dates),
-                "sample_invalid_dates": sample_invalid,
-            },
-        )
-
-    if unverified_dates:
-        sample_missing = [d.isoformat() for d in unverified_dates[:10]]
-        if require_qa_passed:
-            raise QuantError(
-                code=DATA_QUALITY_BLOCKER,
-                message=(
-                    f"refusing Qlib export: missing Layer 1 quality_log record for "
-                    f"{len(unverified_dates)} open session(s) "
-                    f"(samples: {', '.join(sample_missing[:5])}); "
-                    f"run Layer 1 quality check or pass --allow-unverified"
-                ),
-                details={
-                    "missing_count": len(unverified_dates),
-                    "sample_missing_dates": sample_missing,
-                },
-            )
-        logger.warning(
-            "Exporting Qlib directory with require_qa_passed=False (--allow-unverified): "
-            "%d open session(s) lack Layer 1 quality_log records (samples: %s)",
-            len(unverified_dates),
-            ", ".join(sample_missing[:5]),
-        )
-
-
 def export_qlib(
     store: DataStore,
     output_dir: Path | str,
@@ -715,6 +623,8 @@ def export_qlib(
     require_qa_passed: bool = True,
     include_financial: bool = True,
     ann_date_shift_sessions: int = 1,
+    sources_config: SourcesConfig | None = None,
+    sources_config_path: Path | str | None = None,
 ) -> QlibExportResult:
     """Export canonical PIT-adjusted A-share data to a standalone Qlib provider directory.
 
@@ -722,6 +632,38 @@ def export_qlib(
     little-endian float32 (``<f4``) with element ``0`` holding the 0-based calendar start index.
     """
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
+    with store_workflow(store.root):
+        return _export_qlib_unlocked(
+            store,
+            output_dir,
+            start=start,
+            end=end,
+            universe_policy=universe_policy,
+            calendar=calendar,
+            now_fn=now_fn,
+            require_qa_passed=require_qa_passed,
+            include_financial=include_financial,
+            ann_date_shift_sessions=ann_date_shift_sessions,
+            sources_config=sources_config,
+            sources_config_path=sources_config_path,
+        )
+
+
+def _export_qlib_unlocked(
+    store: DataStore,
+    output_dir: Path | str,
+    *,
+    start: date | None,
+    end: date | None,
+    universe_policy: UniversePolicy | None,
+    calendar: TradingCalendar | None,
+    now_fn: Callable[[], datetime] | None,
+    require_qa_passed: bool,
+    include_financial: bool,
+    ann_date_shift_sessions: int,
+    sources_config: SourcesConfig | None,
+    sources_config_path: Path | str | None,
+) -> QlibExportResult:
     out_root = Path(output_dir)
     exported_at = _resolve_exported_at(now_fn)
     if calendar is not None:
@@ -753,13 +695,21 @@ def export_qlib(
 
     date_to_idx: dict[date, int] = {d: i for i, d in enumerate(cal_dates)}
     active_policy = universe_policy if universe_policy is not None else UniversePolicy()
-
-    # Enforce Layer 1 quality gate across ALL open sessions in [resolved_start, resolved_end]
-    # before reading market tables or mutating output_dir.
-    _enforce_layer1_quality_gate(
+    readiness = DataReadiness(
         store,
-        cal_dates,
-        require_qa_passed=require_qa_passed,
+        sources_config=sources_config,
+        now_fn=now_fn,
+        sources_config_path=sources_config_path,
+        logger=logger,
+    )
+
+    # Enforce Layer 1 market quality gate across ALL open sessions in [resolved_start, resolved_end]
+    # before reading market tables or mutating output_dir.
+    readiness.require_export(
+        ExportReadiness(
+            market_dates=tuple(cal_dates),
+            require_qa_passed=require_qa_passed,
+        )
     )
 
     # Financial PIT preparation/validation runs BEFORE the financial QA gate: rows are
@@ -775,11 +725,11 @@ def export_qlib(
             calendar=cal,
         )
         if prepared_financial.has_exportable_records:
-            enforce_financial_layer1_quality_gate(
-                store,
-                resolved_end=resolved_end,
-                require_qa_passed=require_qa_passed,
-                logger=logger,
+            readiness.require_export(
+                ExportReadiness(
+                    financial_as_of=resolved_end,
+                    require_qa_passed=require_qa_passed,
+                )
             )
 
     # Load PIT-safe data strictly <= resolved_end

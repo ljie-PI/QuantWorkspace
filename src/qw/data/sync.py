@@ -21,6 +21,7 @@ from qw.core.errors import (
     QuantError,
 )
 from qw.core.models import normalize_instrument_id
+from qw.data._canonical_io import store_workflow
 from qw.data.sources.base import DataSource, FinancialPitDataSource
 from qw.data.store import DataStore, MergeResult
 
@@ -36,6 +37,17 @@ _BY_DATE_DATASETS: tuple[str, ...] = (
     "daily_basic",
     "stk_limit",
     "suspend",
+)
+_EXPLICIT_NON_DAILY_MARKET_DATASETS: frozenset[str] = frozenset(
+    {
+        "trade_cal",
+        "adj_factor",
+        "dividend",
+        "daily_basic",
+        "index_daily",
+        "stk_limit",
+        "suspend",
+    }
 )
 _FINANCIAL_DATASET: str = "financial_pit"
 _VIP_ANN_WATERMARK_KEY: str = "vip_ann_watermark"
@@ -82,6 +94,14 @@ class SyncReport:
     end: date
     is_trading_day: bool = True
     steps: list[SyncStepResult] = field(default_factory=list)
+    bumped_market_calendar_dates: tuple[date, ...] = ()
+    bumped_market_non_calendar_dates: tuple[date, ...] = ()
+    daily_sessions: tuple[date, ...] = ()
+    explicit_market_resumed_or_unchanged: bool = False
+    financial_generation_changed: bool = False
+    financial_attempted: bool = False
+    closed_default_or_mixed_skip: bool = False
+    closed_financial_only: bool = False
 
     @property
     def completed_count(self) -> int:
@@ -153,6 +173,10 @@ def _aggregate_merge_results(results: Sequence[MergeResult]) -> MergeResult | No
             if part not in seen_set:
                 seen_parts.append(part)
                 seen_set.add(part)
+    bumped_market_dates = tuple(
+        sorted({d for r in results for d in r.bumped_market_dates})
+    )
+    financial_generation_changed = any(r.financial_generation_changed for r in results)
     return MergeResult(
         dataset=head.dataset,
         source=head.source,
@@ -164,7 +188,47 @@ def _aggregate_merge_results(results: Sequence[MergeResult]) -> MergeResult | No
         skipped_existing_rows=sum(r.skipped_existing_rows for r in results),
         revisions_logged=sum(r.revisions_logged for r in results),
         partitions_written=seen_parts,
+        bumped_market_dates=bumped_market_dates,
+        financial_generation_changed=financial_generation_changed,
     )
+
+
+def _step_is_resumed_or_unchanged(step: SyncStepResult) -> bool:
+    if step.status == "resumed":
+        return True
+    if step.status != "completed":
+        return False
+    return all(
+        mr.inserted_rows == 0 and mr.updated_rows == 0 for mr in step.merge_results
+    )
+
+
+def _finalize_sync_report(
+    report: SyncReport,
+    *,
+    daily_sessions: Sequence[date],
+    explicit_non_daily_market_steps: Sequence[SyncStepResult],
+) -> SyncReport:
+    cal_bumped: set[date] = set()
+    non_cal_bumped: set[date] = set()
+    fin_changed = False
+    for step in report.steps:
+        for mr in step.merge_results:
+            if mr.bumped_market_dates:
+                if step.dataset == "trade_cal":
+                    cal_bumped.update(mr.bumped_market_dates)
+                else:
+                    non_cal_bumped.update(mr.bumped_market_dates)
+            if mr.financial_generation_changed:
+                fin_changed = True
+    report.bumped_market_calendar_dates = tuple(sorted(cal_bumped))
+    report.bumped_market_non_calendar_dates = tuple(sorted(non_cal_bumped))
+    report.daily_sessions = tuple(dict.fromkeys(daily_sessions))
+    report.explicit_market_resumed_or_unchanged = any(
+        _step_is_resumed_or_unchanged(step) for step in explicit_non_daily_market_steps
+    )
+    report.financial_generation_changed = fin_changed
+    return report
 
 
 class DataSyncer:
@@ -647,6 +711,7 @@ class DataSyncer:
         index_ids: Sequence[str],
         resume: bool,
         fill_missing_from_fallback: bool,
+        explicit_non_daily_steps: list[SyncStepResult] | None = None,
     ) -> None:
         """Run static metadata and range datasets (dividend, index_daily) shared by sync/update."""
         for ds in _STATIC_DATASETS:
@@ -661,16 +726,17 @@ class DataSyncer:
                 )
 
         if "dividend" in target_datasets:
-            report.steps.append(
-                self._run_routed_step(
-                    dataset="dividend",
-                    checkpoint_key=checkpoint_key,
-                    raw_key=range_raw_key,
-                    fetcher=lambda src: src.fetch_dividends(start, end),
-                    resume=resume,
-                    fill_missing_from_fallback=fill_missing_from_fallback,
-                )
+            div_step = self._run_routed_step(
+                dataset="dividend",
+                checkpoint_key=checkpoint_key,
+                raw_key=range_raw_key,
+                fetcher=lambda src: src.fetch_dividends(start, end),
+                resume=resume,
+                fill_missing_from_fallback=fill_missing_from_fallback,
             )
+            report.steps.append(div_step)
+            if explicit_non_daily_steps is not None:
+                explicit_non_daily_steps.append(div_step)
 
         if "index_daily" in target_datasets:
             for idx_id in index_ids:
@@ -679,16 +745,17 @@ class DataSyncer:
                 def _fetch_index(src: DataSource, iid: str = idx_id) -> pd.DataFrame:
                     return src.fetch_index_daily(iid, start, end)
 
-                report.steps.append(
-                    self._run_routed_step(
-                        dataset="index_daily",
-                        checkpoint_key=idx_key,
-                        raw_key=_safe_raw_key(idx_key),
-                        fetcher=_fetch_index,
-                        resume=resume,
-                        fill_missing_from_fallback=fill_missing_from_fallback,
-                    )
+                idx_step = self._run_routed_step(
+                    dataset="index_daily",
+                    checkpoint_key=idx_key,
+                    raw_key=_safe_raw_key(idx_key),
+                    fetcher=_fetch_index,
+                    resume=resume,
+                    fill_missing_from_fallback=fill_missing_from_fallback,
                 )
+                report.steps.append(idx_step)
+                if explicit_non_daily_steps is not None:
+                    explicit_non_daily_steps.append(idx_step)
 
     def _run_financial_by_symbol(
         self,
@@ -743,6 +810,7 @@ class DataSyncer:
         fill_missing_from_fallback: bool,
     ) -> None:
         self._require_financial_route_and_adapter()
+        report.financial_attempted = True
         if mode == "vip":
             for period in _quarter_end_dates(start, end):
                 period_key = period.isoformat()
@@ -876,6 +944,7 @@ class DataSyncer:
                 },
             )
 
+        report.financial_attempted = True
         overlap_days = set(_natural_days_inclusive(previous_open, trade_date))
         uncovered_days = (
             _natural_days_after(watermark, trade_date) if watermark is not None else []
@@ -955,6 +1024,7 @@ class DataSyncer:
             )
             return
 
+        report.financial_attempted = True
         symbols = self._financial_symbol_list(normalized_instruments)
         if not symbols:
             logger.warning(
@@ -984,30 +1054,35 @@ class DataSyncer:
         fill_missing_from_fallback: bool = False,
     ) -> SyncReport:
         """Backfill historical datasets across ``[start, end]`` with resumable checkpoints."""
-        self._validated_sources_config()
-        if start > end:
-            raise QuantError(
-                code=CFG_INVALID,
-                message=f"sync start date {start.isoformat()} exceeds end date {end.isoformat()}",
-                details={"start": start.isoformat(), "end": end.isoformat()},
+        with store_workflow(self.store.root):
+            self._validated_sources_config()
+            if start > end:
+                raise QuantError(
+                    code=CFG_INVALID,
+                    message=(
+                        f"sync start date {start.isoformat()} exceeds end date {end.isoformat()}"
+                    ),
+                    details={"start": start.isoformat(), "end": end.isoformat()},
+                )
+
+            normalized_instruments = self._normalize_instruments(instruments)
+            target_datasets = self._resolve_target_datasets(
+                datasets,
+                default_order=_DEFAULT_SYNC_DATASETS,
+                index_ids=index_ids,
             )
+            financial_mode: Literal["vip", "by_symbol"] | None = None
+            if _FINANCIAL_DATASET in target_datasets:
+                financial_mode = self._resolve_financial_mode()
+            report = SyncReport(start=start, end=end)
+            range_key = f"{start.isoformat()}_{end.isoformat()}"
+            daily_sessions: list[date] = []
+            explicit_non_daily_steps: list[SyncStepResult] = []
+            explicit_requested = datasets is not None
 
-        normalized_instruments = self._normalize_instruments(instruments)
-        target_datasets = self._resolve_target_datasets(
-            datasets,
-            default_order=_DEFAULT_SYNC_DATASETS,
-            index_ids=index_ids,
-        )
-        financial_mode: Literal["vip", "by_symbol"] | None = None
-        if _FINANCIAL_DATASET in target_datasets:
-            financial_mode = self._resolve_financial_mode()
-        report = SyncReport(start=start, end=end)
-        range_key = f"{start.isoformat()}_{end.isoformat()}"
-
-        # 1. Trading calendar first so all daily loops strictly follow A-share trading sessions.
-        if "trade_cal" in target_datasets:
-            report.steps.append(
-                self._run_routed_step(
+            # 1. Trading calendar first so all daily loops strictly follow A-share sessions.
+            if "trade_cal" in target_datasets:
+                cal_step = self._run_routed_step(
                     dataset="trade_cal",
                     checkpoint_key=range_key,
                     raw_key=range_key,
@@ -1015,79 +1090,94 @@ class DataSyncer:
                     resume=resume,
                     fill_missing_from_fallback=fill_missing_from_fallback,
                 )
+                report.steps.append(cal_step)
+                if explicit_requested:
+                    explicit_non_daily_steps.append(cal_step)
+
+            # 2 & 3. Static metadata + range datasets.
+            self._sync_non_daily_datasets(
+                report,
+                target_datasets=target_datasets,
+                start=start,
+                end=end,
+                checkpoint_key=range_key,
+                range_raw_key=range_key,
+                index_ids=index_ids,
+                resume=resume,
+                fill_missing_from_fallback=fill_missing_from_fallback,
+                explicit_non_daily_steps=(
+                    explicit_non_daily_steps if explicit_requested else None
+                ),
             )
 
-        # 2 & 3. Static metadata + range datasets.
-        self._sync_non_daily_datasets(
-            report,
-            target_datasets=target_datasets,
-            start=start,
-            end=end,
-            checkpoint_key=range_key,
-            range_raw_key=range_key,
-            index_ids=index_ids,
-            resume=resume,
-            fill_missing_from_fallback=fill_missing_from_fallback,
-        )
-
-        # 4. By-trade-date datasets iterated strictly over open trading sessions.
-        by_date_targets = [ds for ds in _BY_DATE_DATASETS if ds in target_datasets]
-        if by_date_targets:
-            cal_map = self._read_trade_cal_status()
-            if not cal_map:
-                raise QuantError(
-                    code=CFG_INVALID,
-                    message=(
-                        "canonical trade_cal.parquet not found or empty; sync 'trade_cal' before "
-                        "backfilling by-trade-date datasets"
-                    ),
-                    details={"start": start.isoformat(), "end": end.isoformat()},
+            # 4. By-trade-date datasets iterated strictly over open trading sessions.
+            by_date_targets = [ds for ds in _BY_DATE_DATASETS if ds in target_datasets]
+            if by_date_targets:
+                cal_map = self._read_trade_cal_status()
+                if not cal_map:
+                    raise QuantError(
+                        code=CFG_INVALID,
+                        message=(
+                            "canonical trade_cal.parquet not found or empty; sync 'trade_cal' "
+                            "before backfilling by-trade-date datasets"
+                        ),
+                        details={"start": start.isoformat(), "end": end.isoformat()},
+                    )
+                cal_min = min(cal_map)
+                cal_max = max(cal_map)
+                if start < cal_min or end > cal_max:
+                    raise QuantError(
+                        code=CFG_INVALID,
+                        message=(
+                            f"stored trade_cal.parquet coverage {cal_min.isoformat()}.."
+                            f"{cal_max.isoformat()} does not cover requested sync range "
+                            f"{start.isoformat()}..{end.isoformat()}; refresh 'trade_cal' first"
+                        ),
+                        details={
+                            "start": start.isoformat(),
+                            "end": end.isoformat(),
+                            "calendar_start": cal_min.isoformat(),
+                            "calendar_end": cal_max.isoformat(),
+                        },
+                    )
+                trading_dates = sorted(
+                    td for td, is_open in cal_map.items() if is_open and start <= td <= end
                 )
-            cal_min = min(cal_map)
-            cal_max = max(cal_map)
-            if start < cal_min or end > cal_max:
-                raise QuantError(
-                    code=CFG_INVALID,
-                    message=(
-                        f"stored trade_cal.parquet coverage {cal_min.isoformat()}.."
-                        f"{cal_max.isoformat()} does not cover requested sync range "
-                        f"{start.isoformat()}..{end.isoformat()}; refresh 'trade_cal' first"
-                    ),
-                    details={
-                        "start": start.isoformat(),
-                        "end": end.isoformat(),
-                        "calendar_start": cal_min.isoformat(),
-                        "calendar_end": cal_max.isoformat(),
-                    },
-                )
-            trading_dates = sorted(
-                td for td, is_open in cal_map.items() if is_open and start <= td <= end
-            )
-            for td in trading_dates:
-                for ds in by_date_targets:
-                    report.steps.append(
-                        self._run_by_date_dataset(
+                for td in trading_dates:
+                    for ds in by_date_targets:
+                        step = self._run_by_date_dataset(
                             ds,
                             td,
                             resume=resume,
                             fill_missing_from_fallback=fill_missing_from_fallback,
                         )
-                    )
+                        report.steps.append(step)
+                        if ds == "daily" and step.status in {"completed", "resumed"}:
+                            daily_sessions.append(td)
+                        elif (
+                            explicit_requested
+                            and ds in _EXPLICIT_NON_DAILY_MARKET_DATASETS
+                        ):
+                            explicit_non_daily_steps.append(step)
 
-        # 5. Financial PIT (explicitly requested only; never part of default sync).
-        if _FINANCIAL_DATASET in target_datasets:
-            assert financial_mode is not None
-            self._run_financial_sync(
+            # 5. Financial PIT (explicitly requested only; never part of default sync).
+            if _FINANCIAL_DATASET in target_datasets:
+                assert financial_mode is not None
+                self._run_financial_sync(
+                    report,
+                    mode=financial_mode,
+                    start=start,
+                    end=end,
+                    normalized_instruments=normalized_instruments,
+                    resume=resume,
+                    fill_missing_from_fallback=fill_missing_from_fallback,
+                )
+
+            return _finalize_sync_report(
                 report,
-                mode=financial_mode,
-                start=start,
-                end=end,
-                normalized_instruments=normalized_instruments,
-                resume=resume,
-                fill_missing_from_fallback=fill_missing_from_fallback,
+                daily_sessions=daily_sessions,
+                explicit_non_daily_market_steps=explicit_non_daily_steps,
             )
-
-        return report
 
     def _resolve_update_financial_mode(
         self,
@@ -1120,39 +1210,43 @@ class DataSyncer:
         refresh_metadata: bool = False,
     ) -> SyncReport:
         """Incrementally update canonical tables for a single ``trade_date``."""
-        self._validated_sources_config()
-        normalized_instruments = self._normalize_instruments(instruments)
-        default_update: list[str] = list(_BY_DATE_DATASETS) + ["dividend", "index_daily"]
-        if refresh_metadata:
-            default_update = ["trade_cal", *_STATIC_DATASETS, *default_update]
+        with store_workflow(self.store.root):
+            self._validated_sources_config()
+            normalized_instruments = self._normalize_instruments(instruments)
+            default_update: list[str] = list(_BY_DATE_DATASETS) + ["dividend", "index_daily"]
+            if refresh_metadata:
+                default_update = ["trade_cal", *_STATIC_DATASETS, *default_update]
 
-        target_datasets = self._resolve_target_datasets(
-            datasets,
-            default_order=default_update,
-            index_ids=index_ids,
-        )
-        report = SyncReport(start=trade_date, end=trade_date)
-        day_key = trade_date.isoformat()
-        financial_only = (
-            datasets is not None and set(datasets) == {_FINANCIAL_DATASET}
-        )
-        financial_mode: Literal["vip", "by_symbol"] | None = None
-        if financial_only:
-            financial_mode = self._resolve_financial_mode()
-        elif datasets is not None and _FINANCIAL_DATASET in target_datasets:
-            self._require_financial_route_and_adapter()
-        cal_map = self._read_trade_cal_status()
-        if cal_map is not None and trade_date in cal_map and cal_map[trade_date]:
-            financial_mode = self._resolve_update_financial_mode(
-                datasets=datasets,
-                target_datasets=target_datasets,
-                current_mode=financial_mode,
+            target_datasets = self._resolve_target_datasets(
+                datasets,
+                default_order=default_update,
+                index_ids=index_ids,
             )
+            report = SyncReport(start=trade_date, end=trade_date)
+            day_key = trade_date.isoformat()
+            daily_sessions: list[date] = []
+            explicit_non_daily_steps: list[SyncStepResult] = []
+            explicit_requested = datasets is not None
 
-        trade_cal_refreshed = False
-        if "trade_cal" in target_datasets:
-            report.steps.append(
-                self._run_routed_step(
+            financial_only = (
+                datasets is not None and set(target_datasets) == {_FINANCIAL_DATASET}
+            )
+            financial_mode: Literal["vip", "by_symbol"] | None = None
+            if financial_only:
+                financial_mode = self._resolve_financial_mode()
+            elif datasets is not None and _FINANCIAL_DATASET in target_datasets:
+                self._require_financial_route_and_adapter()
+            cal_map = self._read_trade_cal_status()
+            if cal_map is not None and trade_date in cal_map and cal_map[trade_date]:
+                financial_mode = self._resolve_update_financial_mode(
+                    datasets=datasets,
+                    target_datasets=target_datasets,
+                    current_mode=financial_mode,
+                )
+
+            trade_cal_refreshed = False
+            if "trade_cal" in target_datasets:
+                cal_step = self._run_routed_step(
                     dataset="trade_cal",
                     checkpoint_key=day_key,
                     raw_key=trade_date,
@@ -1160,110 +1254,132 @@ class DataSyncer:
                     resume=False,
                     fill_missing_from_fallback=fill_missing_from_fallback,
                 )
-            )
-            trade_cal_refreshed = True
-
-        cal_map = self._read_trade_cal_status()
-        calendar_covers = cal_map is not None and trade_date in cal_map
-        if not calendar_covers:
-            if not trade_cal_refreshed and "trade_cal" in self.sources_config.datasets:
-                report.steps.append(
-                    self._run_routed_step(
-                        dataset="trade_cal",
-                        checkpoint_key=day_key,
-                        raw_key=trade_date,
-                        fetcher=lambda src: src.fetch_trade_cal(trade_date, trade_date),
-                        resume=False,
-                        fill_missing_from_fallback=fill_missing_from_fallback,
-                    )
-                )
+                report.steps.append(cal_step)
+                if explicit_requested:
+                    explicit_non_daily_steps.append(cal_step)
                 trade_cal_refreshed = True
-                cal_map = self._read_trade_cal_status()
-                calendar_covers = cal_map is not None and trade_date in cal_map
 
+            cal_map = self._read_trade_cal_status()
+            calendar_covers = cal_map is not None and trade_date in cal_map
             if not calendar_covers:
-                if not cal_map:
-                    message = (
-                        "canonical trade_cal.parquet not found or empty; "
-                        f"sync 'trade_cal' covering {trade_date.isoformat()} before running "
-                        "update()"
+                if not trade_cal_refreshed and "trade_cal" in self.sources_config.datasets:
+                    # Implicit calendar refresh for update guard; never triggers Class 4 recovery.
+                    report.steps.append(
+                        self._run_routed_step(
+                            dataset="trade_cal",
+                            checkpoint_key=day_key,
+                            raw_key=trade_date,
+                            fetcher=lambda src: src.fetch_trade_cal(trade_date, trade_date),
+                            resume=False,
+                            fill_missing_from_fallback=fill_missing_from_fallback,
+                        )
                     )
-                else:
-                    message = (
-                        f"stored trade_cal.parquet does not cover {trade_date.isoformat()}; "
-                        "sync 'trade_cal' before running update()"
+                    trade_cal_refreshed = True
+                    cal_map = self._read_trade_cal_status()
+                    calendar_covers = cal_map is not None and trade_date in cal_map
+
+                if not calendar_covers:
+                    if not cal_map:
+                        message = (
+                            "canonical trade_cal.parquet not found or empty; "
+                            f"sync 'trade_cal' covering {trade_date.isoformat()} before running "
+                            "update()"
+                        )
+                    else:
+                        message = (
+                            f"stored trade_cal.parquet does not cover {trade_date.isoformat()}; "
+                            "sync 'trade_cal' before running update()"
+                        )
+                    raise QuantError(
+                        code=CFG_INVALID,
+                        message=message,
+                        details={
+                            "trade_date": trade_date.isoformat(),
+                            "trade_cal_refreshed": trade_cal_refreshed,
+                            "calendar_present": cal_map is not None,
+                        },
                     )
+
+            if cal_map is None:
                 raise QuantError(
                     code=CFG_INVALID,
-                    message=message,
-                    details={
-                        "trade_date": trade_date.isoformat(),
-                        "trade_cal_refreshed": trade_cal_refreshed,
-                        "calendar_present": cal_map is not None,
-                    },
+                    message="canonical trade_cal.parquet unavailable after update guard",
+                    details={"trade_date": trade_date.isoformat()},
                 )
+            report.is_trading_day = bool(cal_map[trade_date])
 
-        if cal_map is None:
-            raise QuantError(
-                code=CFG_INVALID,
-                message="canonical trade_cal.parquet unavailable after update guard",
-                details={"trade_date": trade_date.isoformat()},
+            if not report.is_trading_day and not financial_only:
+                logger.info(
+                    "Skipping incremental update for closed non-trading date %s",
+                    trade_date.isoformat(),
+                )
+                report.closed_default_or_mixed_skip = True
+                return _finalize_sync_report(
+                    report,
+                    daily_sessions=daily_sessions,
+                    explicit_non_daily_market_steps=explicit_non_daily_steps,
+                )
+            if not report.is_trading_day and financial_only:
+                logger.info(
+                    "Executing financial_pit-only update on closed non-trading date %s",
+                    trade_date.isoformat(),
+                )
+                report.closed_financial_only = True
+
+            financial_mode = self._resolve_update_financial_mode(
+                datasets=datasets,
+                target_datasets=target_datasets,
+                current_mode=financial_mode,
             )
-        report.is_trading_day = bool(cal_map[trade_date])
 
-        if not report.is_trading_day and not financial_only:
-            logger.info(
-                "Skipping incremental update for closed non-trading date %s",
-                trade_date.isoformat(),
+            self._sync_non_daily_datasets(
+                report,
+                target_datasets=target_datasets,
+                start=trade_date,
+                end=trade_date,
+                checkpoint_key=day_key,
+                range_raw_key=trade_date,
+                index_ids=index_ids,
+                resume=False,
+                fill_missing_from_fallback=fill_missing_from_fallback,
+                explicit_non_daily_steps=(
+                    explicit_non_daily_steps if explicit_requested else None
+                ),
             )
-            return report
-        if not report.is_trading_day and financial_only:
-            logger.info(
-                "Executing financial_pit-only update on closed non-trading date %s",
-                trade_date.isoformat(),
-            )
 
-        financial_mode = self._resolve_update_financial_mode(
-            datasets=datasets,
-            target_datasets=target_datasets,
-            current_mode=financial_mode,
-        )
-
-        self._sync_non_daily_datasets(
-            report,
-            target_datasets=target_datasets,
-            start=trade_date,
-            end=trade_date,
-            checkpoint_key=day_key,
-            range_raw_key=trade_date,
-            index_ids=index_ids,
-            resume=False,
-            fill_missing_from_fallback=fill_missing_from_fallback,
-        )
-
-        for ds in _BY_DATE_DATASETS:
-            if ds in target_datasets:
-                report.steps.append(
-                    self._run_by_date_dataset(
+            for ds in _BY_DATE_DATASETS:
+                if ds in target_datasets:
+                    step = self._run_by_date_dataset(
                         ds,
                         trade_date,
                         resume=False,
                         fill_missing_from_fallback=fill_missing_from_fallback,
                     )
+                    report.steps.append(step)
+                    if ds == "daily" and step.status in {"completed", "resumed"}:
+                        daily_sessions.append(trade_date)
+                    elif (
+                        explicit_requested
+                        and ds in _EXPLICIT_NON_DAILY_MARKET_DATASETS
+                    ):
+                        explicit_non_daily_steps.append(step)
+
+            if _FINANCIAL_DATASET in target_datasets:
+                assert financial_mode is not None
+                self._run_financial_update(
+                    report,
+                    mode=financial_mode,
+                    trade_date=trade_date,
+                    cal_map=cal_map,
+                    normalized_instruments=normalized_instruments,
+                    fill_missing_from_fallback=fill_missing_from_fallback,
                 )
 
-        if _FINANCIAL_DATASET in target_datasets:
-            assert financial_mode is not None
-            self._run_financial_update(
+            return _finalize_sync_report(
                 report,
-                mode=financial_mode,
-                trade_date=trade_date,
-                cal_map=cal_map,
-                normalized_instruments=normalized_instruments,
-                fill_missing_from_fallback=fill_missing_from_fallback,
+                daily_sessions=daily_sessions,
+                explicit_non_daily_market_steps=explicit_non_daily_steps,
             )
-
-        return report
 
 
 def sync(
