@@ -28,6 +28,11 @@ from qw.core.errors import (
 )
 from qw.core.models import EndpointCapability, derive_board, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data.financial_pit_policy import (
+    FINANCIAL_REPORT_TYPE_PRIORITY,
+    SUPPORTED_FINANCIAL_REPORT_TYPES,
+    prefer_incoming_financial_report_type,
+)
 from qw.data.sources._common import (
     ADJ_FACTOR_COLS,
     DAILY_BASIC_COLS,
@@ -113,7 +118,6 @@ _DIVIDEND_FIELDS = (
 )
 
 _FINANCIAL_PAGE_SIZE = 100
-_REPORT_TYPE_PRIORITY: dict[str, int] = {"4": 3, "1": 2, "5": 1}
 _STANDARD_QUARTER_ENDS: frozenset[tuple[int, int]] = frozenset(
     {(3, 31), (6, 30), (9, 30), (12, 31)}
 )
@@ -142,7 +146,7 @@ FINANCIAL_STATEMENT_CAPABILITIES: tuple[FinancialStatementCapability, ...] = (
         supports_ann_date=True,
         supports_f_ann_date=True,
         supports_period=True,
-        report_types=("1", "4", "5"),
+        report_types=SUPPORTED_FINANCIAL_REPORT_TYPES,
         f_ann_date_report_types=("1", "4"),
     ),
     FinancialStatementCapability(
@@ -150,7 +154,7 @@ FINANCIAL_STATEMENT_CAPABILITIES: tuple[FinancialStatementCapability, ...] = (
         supports_ann_date=True,
         supports_f_ann_date=False,
         supports_period=True,
-        report_types=("1", "4", "5"),
+        report_types=SUPPORTED_FINANCIAL_REPORT_TYPES,
         f_ann_date_report_types=(),
     ),
     FinancialStatementCapability(
@@ -158,7 +162,7 @@ FINANCIAL_STATEMENT_CAPABILITIES: tuple[FinancialStatementCapability, ...] = (
         supports_ann_date=True,
         supports_f_ann_date=True,
         supports_period=True,
-        report_types=("1", "4", "5"),
+        report_types=SUPPORTED_FINANCIAL_REPORT_TYPES,
         f_ann_date_report_types=("1", "4"),
     ),
     FinancialStatementCapability(
@@ -1451,7 +1455,7 @@ class TushareSource:
                 continue
 
             report_type = _parse_report_type(rec.get("report_type"), requested_rt)
-            if report_type is None or report_type not in _REPORT_TYPE_PRIORITY:
+            if report_type is None or report_type not in FINANCIAL_REPORT_TYPE_PRIORITY:
                 counts["unknown_report_type"] += 1
                 continue
             if requested_rt is not None and report_type != requested_rt:
@@ -1542,9 +1546,9 @@ class TushareSource:
                 row["update_flag"],
             )
             existing_row = deduped.get(key)
-            if existing_row is None or _REPORT_TYPE_PRIORITY.get(
-                str(row["report_type"]), 0
-            ) > _REPORT_TYPE_PRIORITY.get(str(existing_row["report_type"]), 0):
+            if existing_row is None or prefer_incoming_financial_report_type(
+                row["report_type"], existing_row["report_type"]
+            ):
                 deduped[key] = row
 
         self.last_financial_pit_dropped_counts = dict(counts)

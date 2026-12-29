@@ -219,6 +219,82 @@ class TestFinancialPitCanonicalStore:
         assert float(revs["new_value"].iloc[0]) == pytest.approx(1_010_000_000.0)
         assert revs["source"].iloc[0] == "tushare"
 
+    def test_same_batch_report_type_collisions_obey_4_1_5_priority(
+        self, tmp_path: Path
+    ) -> None:
+        values = {"1": 10.0, "4": 40.0, "5": 50.0}
+        pairs = (
+            ("1", "4", "4"),
+            ("4", "5", "4"),
+            ("1", "5", "1"),
+        )
+        for pair_index, (first, second, expected_type) in enumerate(pairs):
+            for order_index, ordered in enumerate(((first, second), (second, first))):
+                store = DataStore(tmp_path / f"pair{pair_index}_order{order_index}")
+                rows = [
+                    _make_fin_row(report_type=rt, value=values[rt]) for rt in ordered
+                ]
+                res = store.write_canonical("financial_pit", pd.DataFrame(rows))
+                assert res.inserted_rows == 1
+                assert res.updated_rows == 0
+                assert res.revisions_logged == 0
+                out = store.read_canonical("financial_pit")
+                assert len(out) == 1
+                assert out.iloc[0]["report_type"] == expected_type
+                assert out.iloc[0]["value"] == pytest.approx(values[expected_type])
+
+    def test_equal_report_type_value_revisions_and_lower_priority_rejection(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        r1 = store.write_canonical(
+            "financial_pit",
+            pd.DataFrame([_make_fin_row(report_type="1", value=100.0)]),
+        )
+        assert r1.inserted_rows == 1
+        assert r1.revisions_logged == 0
+
+        # Equal report_type value change still logs a revision.
+        r2 = store.write_canonical(
+            "financial_pit",
+            pd.DataFrame([_make_fin_row(report_type="1", value=120.0)]),
+        )
+        assert r2.updated_rows == 1
+        assert r2.revisions_logged == 1
+
+        # Identical rewrite remains idempotent.
+        r3 = store.write_canonical(
+            "financial_pit",
+            pd.DataFrame([_make_fin_row(report_type="1", value=120.0)]),
+        )
+        assert r3.unchanged_rows == 1
+        assert r3.revisions_logged == 0
+
+        # Higher priority upgrades lower while preserving revision logging.
+        r4 = store.write_canonical(
+            "financial_pit",
+            pd.DataFrame([_make_fin_row(report_type="4", value=150.0)]),
+        )
+        assert r4.updated_rows == 1
+        assert r4.revisions_logged >= 1
+        revisions_after_upgrade = store.read_revisions_log(dataset="financial_pit")
+
+        # Rejected lower-priority write emits no revision and alters nothing.
+        r5 = store.write_canonical(
+            "financial_pit",
+            pd.DataFrame([_make_fin_row(report_type="5", value=999.0)]),
+        )
+        assert r5.inserted_rows == 0
+        assert r5.updated_rows == 0
+        assert r5.skipped_existing_rows == 1
+        assert r5.revisions_logged == 0
+        out = store.read_canonical("financial_pit")
+        assert len(out) == 1
+        assert out.iloc[0]["report_type"] == "4"
+        assert out.iloc[0]["value"] == pytest.approx(150.0)
+        revisions_after_reject = store.read_revisions_log(dataset="financial_pit")
+        assert len(revisions_after_reject) == len(revisions_after_upgrade)
+
     def test_cross_source_mix_forbidden_by_default_and_with_config(self, tmp_path: Path) -> None:
         # Even without sources_config, financial_pit is protected by default (matching adj_factor)
         store = DataStore(tmp_path)

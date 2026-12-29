@@ -606,6 +606,100 @@ def test_report_type_priority_update_flag_and_conservative_disclosure_dates() ->
     assert not df.duplicated(subset=pk_cols).any()
 
 
+def test_same_batch_report_type_collisions_obey_4_1_5_priority() -> None:
+    def _income_row(
+        *, end_date: str, ann_date: str, report_type: str, revenue: float
+    ) -> dict[str, Any]:
+        return {
+            "ts_code": "600000.SH",
+            "ann_date": ann_date,
+            "f_ann_date": ann_date,
+            "end_date": end_date,
+            "report_type": report_type,
+            "update_flag": "0",
+            "revenue": revenue,
+        }
+
+    client = FakeFinancialTushareClient(
+        data={
+            "income": [
+                _income_row(
+                    end_date="20240331",
+                    ann_date="20240430",
+                    report_type="1",
+                    revenue=100.0,
+                ),
+                _income_row(
+                    end_date="20240331",
+                    ann_date="20240430",
+                    report_type="4",
+                    revenue=200.0,
+                ),
+                _income_row(
+                    end_date="20240630",
+                    ann_date="20240830",
+                    report_type="4",
+                    revenue=300.0,
+                ),
+                _income_row(
+                    end_date="20240630",
+                    ann_date="20240830",
+                    report_type="5",
+                    revenue=400.0,
+                ),
+                _income_row(
+                    end_date="20240930",
+                    ann_date="20241030",
+                    report_type="1",
+                    revenue=500.0,
+                ),
+                _income_row(
+                    end_date="20240930",
+                    ann_date="20241030",
+                    report_type="5",
+                    revenue=600.0,
+                ),
+                _income_row(
+                    end_date="20241231",
+                    ann_date="20250430",
+                    report_type="1",
+                    revenue=700.0,
+                ),
+                _income_row(
+                    end_date="20241231",
+                    ann_date="20250430",
+                    report_type="4",
+                    revenue=800.0,
+                ),
+                _income_row(
+                    end_date="20241231",
+                    ann_date="20250430",
+                    report_type="5",
+                    revenue=900.0,
+                ),
+            ]
+        }
+    )
+    source = TushareSource(client=client, financial_batch_mode="by_symbol")
+    df = source.fetch_financial_pit_by_symbol("XSHG:600000")
+
+    revenue = df.loc[df["field"] == "revenue"]
+    assert len(revenue) == 4
+    assert not df.duplicated(
+        subset=["instrument_id", "field", "report_period", "ann_date", "update_flag"]
+    ).any()
+    expected = {
+        date(2024, 3, 31): ("4", 200.0),
+        date(2024, 6, 30): ("4", 300.0),
+        date(2024, 9, 30): ("1", 500.0),
+        date(2024, 12, 31): ("4", 800.0),
+    }
+    for period_end, (report_type, value) in expected.items():
+        row = revenue.loc[revenue["report_period_end"] == period_end].iloc[0]
+        assert row["report_type"] == report_type
+        assert row["value"] == pytest.approx(value)
+
+
 def test_dirty_rows_are_dropped_and_warned_never_fabricated(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
