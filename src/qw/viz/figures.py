@@ -33,6 +33,7 @@ IndustrySummaryMetric = Literal[
     "median_pe_ttm",
     "median_pb",
     "limit_touches",
+    "confirmed_suspended_count",
 ]
 
 _BOARD_COLORS: Final[dict[str, str]] = {
@@ -703,6 +704,7 @@ def build_industry_summary_figure(
         "median_pe_ttm": "正有限 PE_TTM 中位数",
         "median_pb": "正有限 PB 中位数",
         "limit_touches": "非停牌原价涨跌停触及次数",
+        "confirmed_suspended_count": "确认停牌标的家数",
     }
     title = f"行业截面汇总 ({date_label}) — {metric_titles[metric]}{suffix}"
 
@@ -720,6 +722,12 @@ def build_industry_summary_figure(
         return _empty_figure(
             title,
             "stk_limit 表缺失：涨跌停触及次数留空（绝不伪造 0）。",
+            height=420,
+        )
+    if metric == "confirmed_suspended_count" and not result.has_suspend:
+        return _empty_figure(
+            title,
+            "suspend 表缺失：确认停牌数留空（绝不伪造 0；请参考观测零量）。",
             height=420,
         )
 
@@ -785,6 +793,10 @@ def build_industry_summary_figure(
             y_vals = [row.median_pe_ttm for row in result.industries]
             y_title = "PE_TTM 中位数"
             bar_color = "#7c3aed"
+        elif metric == "confirmed_suspended_count":
+            y_vals = [row.confirmed_suspended_count for row in result.industries]
+            y_title = "确认停牌家数"
+            bar_color = "#f59e0b"
         else:
             y_vals = [row.median_pb for row in result.industries]
             y_title = "PB 中位数"

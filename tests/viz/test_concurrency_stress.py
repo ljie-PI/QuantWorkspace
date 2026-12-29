@@ -35,14 +35,13 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-import duckdb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from qw.data._canonical_io import canonical_read_guard, lock_test_options
 from qw.data.store import CANONICAL_SPECS
-from qw.viz.queries import query_industry_drilldown
+from qw.viz.queries import _open_memory_duckdb, query_industry_drilldown
 
 _STRESS_ROUNDS = 20
 _WAIT_TIMEOUT = 25.0
@@ -251,10 +250,8 @@ def _stress_reader_worker(
                 # Hold real OS file handle on target Parquet AND scan via :memory: DuckDB
                 with open(target, "rb") as fh:
                     assert fh.read(4) == b"PAR1", "invalid Parquet magic bytes"
-                    con = duckdb.connect(":memory:")
+                    con = _open_memory_duckdb()
                     try:
-                        con.execute("SET autoinstall_known_extensions = false")
-                        con.execute("SET autoload_known_extensions = false")
                         rows = con.execute(
                             "SELECT instrument_id, close, volume_shares "
                             "FROM read_parquet(?) ORDER BY instrument_id",

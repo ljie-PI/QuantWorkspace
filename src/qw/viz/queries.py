@@ -690,7 +690,7 @@ def _register_financial_pit_for_instrument(
             "CAST(report_period_end AS DATE) AS report_period_end, "
             "CAST(report_period AS INTEGER) AS report_period, "
             "CAST(ann_date AS DATE) AS ann_date, "
-            "CAST(update_flag AS BIGINT) AS update_flag, "
+            "CAST(update_flag AS HUGEINT) AS update_flag, "
             f"{report_type_expr}, "
             "CAST(statement AS VARCHAR) AS statement, "
             "CAST(field AS VARCHAR) AS field, "

@@ -663,6 +663,39 @@ def _materialize_latest_verified_roe(
     for path in files:
         schema = _read_parquet_schema_strict("financial_pit", path)
         present = set(schema.names)
+        missing_probe = [
+            col for col in ("field", "instrument_id", "ann_date") if col not in present
+        ]
+        if missing_probe:
+            raise QuantError(
+                code=DATA_QUALITY_BLOCKER,
+                message=(
+                    f"canonical financial_pit Parquet {path} is missing required column(s): "
+                    f"{', '.join(missing_probe)}"
+                ),
+                details={
+                    "dataset": "financial_pit",
+                    "path": str(path),
+                    "missing_columns": missing_probe,
+                },
+            )
+
+        quoted = _sql_quote_path(path)
+        hit = con.execute(
+            f"""
+            SELECT 1
+            FROM read_parquet({quoted})
+            WHERE field = 'roe_wa'
+              AND instrument_id IN (SELECT instrument_id FROM cs_target)
+              AND ann_date IS NOT NULL
+              AND ann_date <= ?
+            LIMIT 1
+            """,
+            [cross_date],
+        ).fetchone()
+        if hit is None:
+            continue
+
         missing = [col for col in required_cols if col not in present]
         if missing:
             raise QuantError(
@@ -678,19 +711,6 @@ def _materialize_latest_verified_roe(
                 },
             )
 
-        quoted = _sql_quote_path(path)
-        hit = con.execute(
-            f"""
-            SELECT 1
-            FROM read_parquet({quoted})
-            WHERE field = 'roe_wa'
-              AND instrument_id IN (SELECT instrument_id FROM cs_target)
-            LIMIT 1
-            """
-        ).fetchone()
-        if hit is None:
-            continue
-
         uflag_field = schema.field("update_flag") if "update_flag" in present else None
         validate_financial_update_flag_arrow_type(
             uflag_field.type if uflag_field is not None else None,
@@ -702,13 +722,15 @@ def _materialize_latest_verified_roe(
             if "report_type" in present
             else "CAST('1' AS VARCHAR) AS report_type"
         )
+        # Cast update_flag to HUGEINT (INT128) so uint64 values > INT64_MAX never throw raw
+        # duckdb.ConversionException and instead fail domain validation with DATA_QUALITY_BLOCKER.
         participating_selects.append(
             "SELECT "
             "CAST(instrument_id AS VARCHAR) AS instrument_id, "
             "CAST(report_period_end AS DATE) AS report_period_end, "
             "CAST(report_period AS INTEGER) AS report_period, "
             "CAST(ann_date AS DATE) AS ann_date, "
-            "CAST(update_flag AS BIGINT) AS update_flag, "
+            "CAST(update_flag AS HUGEINT) AS update_flag, "
             f"{report_type_expr}, "
             "CAST(value AS DOUBLE) AS value "
             f"FROM read_parquet({quoted}) "
@@ -847,7 +869,7 @@ def _materialize_latest_verified_roe(
             report_period_end AS roe_report_period_end,
             ann_date AS roe_ann_date,
             effective_date AS roe_effective_date,
-            update_flag AS roe_update_flag
+            CAST(update_flag AS BIGINT) AS roe_update_flag
         FROM visible
         WHERE _rn = 1
         """,
@@ -1416,7 +1438,7 @@ def query_industry_drilldown(
                 """
             )
 
-        if y_mode == "roe":
+        if y_mode == "roe" or sort_by == "latest_roe":
             _materialize_latest_verified_roe(
                 con,
                 cdir,

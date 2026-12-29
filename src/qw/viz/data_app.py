@@ -76,6 +76,8 @@ with app.setup:
             return "median_pb"
         if text == "limit_touches":
             return "limit_touches"
+        if text == "confirmed_suspended_count":
+            return "confirmed_suspended_count"
         return "total_circ_mv_cny"
 
 
@@ -283,6 +285,7 @@ def _() -> tuple[
             "PE_TTM 中位数 (>0)": "median_pe_ttm",
             "PB 中位数 (>0)": "median_pb",
             "涨跌停触及次数 (原价/非停牌)": "limit_touches",
+            "确认停牌家数 (suspend ∪ 零量)": "confirmed_suspended_count",
         },
         value="总流通市值 (亿元)",
         label="汇总条图指标",
@@ -820,7 +823,7 @@ def _(
                                 if r.circ_mv_cny is not None
                                 else "—"
                             ),
-                            "换手率(%)": fmt_num(r.turnover_rate),
+                            "换手率": fmt_num(r.turnover_rate, ".2%"),
                             "成交量(股)": fmt_int(r.volume_shares),
                             "气泡入图": "是" if r.has_valid_bubble_coords else "缺坐标",
                         }

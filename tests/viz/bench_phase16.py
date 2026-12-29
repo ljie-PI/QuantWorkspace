@@ -366,7 +366,7 @@ def build_frozen_fixture(root: Path) -> tuple[list[date], dict[str, int]]:
         tmv = cmv * 1.15
         pe = base_pe[active_idx] * (1.0 + ret)
         pb = base_pb[active_idx] * (1.0 + ret)
-        tr = 0.5 + (active_idx % 40) * 0.15
+        tr = 0.005 + (active_idx % 40) * 0.0015
 
         db_date_chunks.append(d_arr)
         db_inst_chunks.append(i_arr)

@@ -389,7 +389,7 @@ class TestIndustryAndHealthFigures:
             [
                 {
                     "trade_date": d0,
-                    "index_id": "000300.SH",
+                    "index_id": "XSHG:000300",
                     "open": 4000.0,
                     "high": 4020.0,
                     "low": 3990.0,
@@ -398,7 +398,7 @@ class TestIndustryAndHealthFigures:
                 },
                 {
                     "trade_date": d2,
-                    "index_id": "000300.SH",
+                    "index_id": "XSHG:000300",
                     "open": 4010.0,
                     "high": 4030.0,
                     "low": 4000.0,
@@ -493,6 +493,31 @@ class TestIndustryAndHealthFigures:
         roles = {t["meta"]["role"] for t in lim_json["data"]}
         assert roles == {"limit_up_touches", "limit_down_touches"}
 
+        # Confirmed suspended count bar chart (populated vs missing suspend table)
+        susp_fig = build_industry_summary_figure(cs, metric="confirmed_suspended_count")
+        susp_json = susp_fig.to_plotly_json()
+        assert len(susp_json["data"]) == 1
+        assert susp_json["data"][0]["type"] == "bar"
+        assert susp_json["data"][0]["meta"] == {
+            "role": "industry_summary_bar",
+            "metric": "confirmed_suspended_count",
+        }
+        assert susp_json["data"][0]["x"] == ["I00"]
+        assert susp_json["data"][0]["y"] == [0]
+
+        susp_path = tmp_path / "canonical" / "suspend" / "year=2026" / "part.parquet"
+        susp_bytes = susp_path.read_bytes()
+        susp_path.unlink()
+        try:
+            cs_no_susp = query_industry_cross_section(tmp_path, trade_date=d2, today=days[-1])
+            no_susp_json = build_industry_summary_figure(
+                cs_no_susp, metric="confirmed_suspended_count"
+            ).to_plotly_json()
+            assert no_susp_json["data"] == []
+            assert any("suspend" in a["text"] for a in no_susp_json["layout"]["annotations"])
+        finally:
+            susp_path.write_bytes(susp_bytes)
+
         # Price mode bubble chart (color by board)
         price_drill = query_industry_drilldown(
             tmp_path,
@@ -562,7 +587,7 @@ class TestIndustryAndHealthFigures:
         bm_json = bm_fig.to_plotly_json()
         assert len(bm_json["data"]) == 1
         assert bm_json["data"][0]["meta"]["role"] == "benchmark_coverage"
-        assert bm_json["data"][0]["x"] == ["000300.SH"]
+        assert bm_json["data"][0]["x"] == ["XSHG:000300"]
         assert bm_json["data"][0]["y"] == [2]
 
         # QA heatmap chart

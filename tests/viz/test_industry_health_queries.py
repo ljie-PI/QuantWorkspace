@@ -700,7 +700,7 @@ class TestIndustryCrossSection:
                     "pb": 1.0,
                     "circ_mv_cny": 100e8,
                     "total_mv_cny": 120e8,
-                    "turnover_rate": 1.0,
+                    "turnover_rate": 0.01,
                     "source": "tushare",
                 },
                 {
@@ -720,7 +720,7 @@ class TestIndustryCrossSection:
                     "pb": 4.0,
                     "circ_mv_cny": 300e8,
                     "total_mv_cny": 320e8,
-                    "turnover_rate": 2.0,
+                    "turnover_rate": 0.02,
                     "source": "tushare",
                 },
                 {
@@ -730,7 +730,7 @@ class TestIndustryCrossSection:
                     "pb": 0.0,
                     "circ_mv_cny": float("nan"),
                     "total_mv_cny": 100e8,
-                    "turnover_rate": 1.5,
+                    "turnover_rate": 0.015,
                     "source": "tushare",
                 },
                 {
@@ -917,7 +917,7 @@ class TestIndustryDrilldown:
                         "pb": 1.0 * k,
                         "circ_mv_cny": (7 - k) * 1e9,
                         "total_mv_cny": (7 - k) * 1.2e9,
-                        "turnover_rate": 1.0,
+                        "turnover_rate": 0.01,
                         "source": "tushare",
                     }
                     for k in range(1, 7)
@@ -1110,6 +1110,34 @@ class TestIndustryDrilldown:
         assert len(roe_res.bubbles) == 3  # 600101, 600102, 600103
         assert roe_res.omitted_bubble_count == 3
 
+        # Price mode + sort_by='latest_roe' MUST materialize cs_roe and sort NULLS LAST, id ASC
+        price_sort_roe = query_industry_drilldown(
+            tmp_path,
+            "I00",
+            trade_date=d4,
+            y_mode="price",
+            x_metric="pe_ttm",
+            color_by="board",
+            sort_by="latest_roe",
+            descending=True,
+            page=1,
+            page_size=50,
+            today=d4,
+        )
+        assert price_sort_roe.y_mode == "price"
+        assert [r.instrument_id for r in price_sort_roe.rows] == [
+            "XSHG:600102",  # 0.185
+            "XSHG:600101",  # 0.14
+            "XSHG:600103",  # 0.11
+            "XSHG:600104",  # NULL -> NULLS LAST, instrument_id ASC
+            "XSHG:600105",
+            "XSHG:600106",
+        ]
+        assert price_sort_roe.rows[0].latest_roe == pytest.approx(0.185)
+        assert price_sort_roe.rows[1].latest_roe == pytest.approx(0.14)
+        assert price_sort_roe.rows[2].latest_roe == pytest.approx(0.11)
+        assert all(r.latest_roe is None for r in price_sort_roe.rows[3:])
+
         # Missing trade_cal -> cannot verify +1 open session ROE
         (tmp_path / "canonical" / "trade_cal.parquet").unlink()
         roe_no_cal = query_industry_drilldown(
@@ -1193,7 +1221,7 @@ class TestIndustryDrilldown:
                     "pb": 2.0,
                     "circ_mv_cny": 50e9 if idx < 10 else float(n - idx) * 1e8,
                     "total_mv_cny": 60e9,
-                    "turnover_rate": 1.0,
+                    "turnover_rate": 0.01,
                     "source": "tushare",
                 }
                 for idx, inst in enumerate(insts)
@@ -1287,6 +1315,180 @@ class TestIndustryDrilldown:
         with pytest.raises(QuantError) as e4:
             query_industry_drilldown(tmp_path, "I00", trade_date=d1, y_mode="roe", today=d1)
         assert e4.value.code == DATA_QUALITY_BLOCKER
+
+    def test_roe_future_corrupt_partition_ignored_and_uint64_overflow_raises_blocker(
+        self, tmp_path: Path
+    ) -> None:
+        d0, d1, d2 = _make_weekdays(date(2026, 3, 2), 3)
+        _write_dataset(
+            tmp_path,
+            "trade_cal",
+            [{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in (d0, d1, d2)],
+        )
+        _write_dataset(
+            tmp_path,
+            "stock_basic",
+            [
+                {
+                    "instrument_id": "XSHG:600001",
+                    "symbol": "600001",
+                    "exchange": "XSHG",
+                    "board": "main",
+                    "list_status": "L",
+                    "list_date": date(2020, 1, 1),
+                    "delist_date": None,
+                }
+            ],
+        )
+        _write_dataset(
+            tmp_path,
+            "industry_map",
+            [
+                {
+                    "instrument_id": "XSHG:600001",
+                    "industry_l1": "I00",
+                    "effective_from": date(2020, 1, 1),
+                    "effective_to": None,
+                    "pit_quality": "pit_exact",
+                    "source": "tushare",
+                }
+            ],
+        )
+        _write_dataset(
+            tmp_path,
+            "daily",
+            [
+                {
+                    "trade_date": d1,
+                    "instrument_id": "XSHG:600001",
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.9,
+                    "close": 10.1,
+                    "pre_close": 10.0,
+                    "volume_shares": 10_000,
+                    "turnover_cny": 101_000.0,
+                    "source": "tushare",
+                }
+            ],
+            year=2026,
+        )
+        # Valid historical partition (ann_date=d0 -> effective d1 <= cross_date=d1)
+        _write_dataset(
+            tmp_path,
+            "financial_pit",
+            [
+                {
+                    "instrument_id": "XSHG:600001",
+                    "report_period_end": date(2025, 12, 31),
+                    "report_period": 202504,
+                    "ann_date": d0,
+                    "update_flag": 0,
+                    "report_type": "1",
+                    "statement": "fina_indicator",
+                    "field": "roe_wa",
+                    "metric_kind": "ratio",
+                    "value": 0.14,
+                    "source": "tushare",
+                }
+            ],
+            year=2025,
+        )
+
+        # (i) Non-participating future partition (ann_date=d2 > cross_date=d1) with float64
+        # update_flag MUST NOT block historical cross_date=d1 ROE drilldown!
+        future_dir = tmp_path / "canonical" / "financial_pit" / "year=2026"
+        future_dir.mkdir(parents=True, exist_ok=True)
+        future_schema = pa.schema(
+            [
+                ("instrument_id", pa.string()),
+                ("report_period_end", pa.date32()),
+                ("report_period", pa.int32()),
+                ("ann_date", pa.date32()),
+                ("update_flag", pa.float64()),  # Corrupt non-integer physical type!
+                ("report_type", pa.string()),
+                ("statement", pa.string()),
+                ("field", pa.string()),
+                ("metric_kind", pa.string()),
+                ("value", pa.float64()),
+                ("source", pa.string()),
+            ]
+        )
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "instrument_id": "XSHG:600001",
+                        "report_period_end": date(2026, 3, 31),
+                        "report_period": 202601,
+                        "ann_date": d2,
+                        "update_flag": 1.0,
+                        "report_type": "1",
+                        "statement": "fina_indicator",
+                        "field": "roe_wa",
+                        "metric_kind": "ratio",
+                        "value": 0.25,
+                        "source": "tushare",
+                    }
+                ],
+                schema=future_schema,
+            ),
+            future_dir / "part.parquet",
+        )
+
+        hist_res = query_industry_drilldown(
+            tmp_path, "I00", trade_date=d1, y_mode="roe", today=d2
+        )
+        assert len(hist_res.rows) == 1
+        assert hist_res.rows[0].latest_roe == pytest.approx(0.14)
+        assert hist_res.rows[0].roe_report_period == 202504
+
+        # (ii) Participating file with uint64 update_flag = 2**63 + 1 MUST raise
+        # QuantError(DATA_QUALITY_BLOCKER), NEVER raw duckdb.ConversionException!
+        (future_dir / "part.parquet").unlink()
+        u64_schema = pa.schema(
+            [
+                ("instrument_id", pa.string()),
+                ("report_period_end", pa.date32()),
+                ("report_period", pa.int32()),
+                ("ann_date", pa.date32()),
+                ("update_flag", pa.uint64()),
+                ("report_type", pa.string()),
+                ("statement", pa.string()),
+                ("field", pa.string()),
+                ("metric_kind", pa.string()),
+                ("value", pa.float64()),
+                ("source", pa.string()),
+            ]
+        )
+        u64_val = (1 << 63) + 1
+        pq.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "instrument_id": "XSHG:600001",
+                        "report_period_end": date(2025, 12, 31),
+                        "report_period": 202504,
+                        "ann_date": d0,
+                        "update_flag": u64_val,
+                        "report_type": "1",
+                        "statement": "fina_indicator",
+                        "field": "roe_wa",
+                        "metric_kind": "ratio",
+                        "value": 0.14,
+                        "source": "tushare",
+                    }
+                ],
+                schema=u64_schema,
+            ),
+            tmp_path / "canonical" / "financial_pit" / "year=2025" / "part.parquet",
+        )
+        with pytest.raises(QuantError) as exc_u64:
+            query_industry_drilldown(
+                tmp_path, "I00", trade_date=d1, y_mode="roe", today=d2
+            )
+        assert exc_u64.value.code == DATA_QUALITY_BLOCKER
+        assert str(u64_val) in exc_u64.value.message
 
 
 class TestHealthInspection:
@@ -1394,7 +1596,7 @@ class TestHealthInspection:
             [
                 {
                     "trade_date": d0,
-                    "index_id": "000300.SH",
+                    "index_id": "XSHG:000300",
                     "open": 4000.0,
                     "high": 4010.0,
                     "low": 3990.0,
@@ -1403,7 +1605,7 @@ class TestHealthInspection:
                 },
                 {
                     "trade_date": d1,
-                    "index_id": "000300.SH",
+                    "index_id": "XSHG:000300",
                     "open": 4005.0,
                     "high": 4020.0,
                     "low": 4000.0,
@@ -1412,7 +1614,7 @@ class TestHealthInspection:
                 },
                 {
                     "trade_date": d1,
-                    "index_id": "000905.SH",
+                    "index_id": "XSHG:000905",
                     "open": 6000.0,
                     "high": 6010.0,
                     "low": 5990.0,
@@ -1436,8 +1638,8 @@ class TestHealthInspection:
         # Independent benchmarks
         assert len(res.benchmarks) == 2
         bm_by_id = {b.index_id: b for b in res.benchmarks}
-        assert bm_by_id["000300.SH"].covered_sessions == 2
-        assert bm_by_id["000905.SH"].covered_sessions == 1
+        assert bm_by_id["XSHG:000300"].covered_sessions == 2
+        assert bm_by_id["XSHG:000905"].covered_sessions == 1
         # Missing quality_log & revisions_log isolated cleanly
         assert res.has_quality_log is False
         assert res.has_revisions_log is False
@@ -1668,7 +1870,7 @@ class TestHealthInspection:
             [
                 {
                     "trade_date": d1,
-                    "index_id": "000300.SH",
+                    "index_id": "XSHG:000300",
                     "open": 4000.0,
                     "high": 4010.0,
                     "low": 3990.0,
@@ -1692,7 +1894,6 @@ class TestHealthInspection:
                     "source": "tushare",
                 }
             ],
-            year=2026,
         )
         _write_dataset(
             tmp_path,
