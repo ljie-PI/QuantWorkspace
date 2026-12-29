@@ -8,7 +8,7 @@ inside any provider adapter.
 
 Legacy producer note: ``qmt_exporter`` is retained only so older finalized packages
 written before QMT market-ingestion was removed can still be verified.  New writers
-should use ``quant_live`` (host-side packages) or ``qmt_follower`` (broker-side files).
+accept only ``quant_live`` (host-side packages) or ``qmt_follower`` (broker-side files).
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from typing import Any, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from qw.core.errors import DATA_QUALITY_BLOCKER, QuantError
+from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -77,7 +77,7 @@ def verify_fin_and_read_bytes(
     try:
         fin_raw = json.loads(fin_path.read_text(encoding="utf-8"))
         fin = FinMarker.model_validate(fin_raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
         raise QuantError(
             code=DATA_QUALITY_BLOCKER,
             message=f"invalid .fin marker schema: {fin_path.name}",
@@ -150,31 +150,40 @@ def write_atomic_with_fin(
     target_path: Path | str,
     raw_bytes: bytes,
     rows: int | None = None,
-    producer: FinProducer = "quant_live",
+    producer: Literal["qmt_follower", "quant_live"] = "quant_live",
     terminal_version: str = "unknown",
     exported_at: datetime | str | None = None,
 ) -> Path:
     """Atomically write ``target_path`` followed by ``<target_path>.fin`` JSON marker."""
     target = Path(target_path)
+    try:
+        if producer not in ("quant_live", "qmt_follower"):
+            raise ValueError(f"producer is not allowed for new .fin packages: {producer!r}")
+        if exported_at is None:
+            exported_dt = datetime.now(SHANGHAI_TZ)
+        elif isinstance(exported_at, str):
+            exported_dt = datetime.fromisoformat(exported_at)
+        else:
+            exported_dt = exported_at
+        fin_payload: dict[str, Any] = {
+            "schema_version": "1.0",
+            "file": target.name,
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "bytes": len(raw_bytes),
+            "rows": rows,
+            "exported_at": exported_dt.isoformat(),
+            "producer": producer,
+            "terminal_version": terminal_version,
+        }
+        FinMarker.model_validate(fin_payload)
+        fin_bytes = (json.dumps(fin_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise QuantError(
+            code=CFG_INVALID,
+            message=f"invalid .fin package metadata: {target.name}",
+            details={"target_path": str(target), "error": str(exc)},
+        ) from exc
     atomic_write_bytes(target, raw_bytes)
-    if exported_at is None:
-        exported_dt = datetime.now(SHANGHAI_TZ)
-    elif isinstance(exported_at, str):
-        exported_dt = datetime.fromisoformat(exported_at)
-    else:
-        exported_dt = exported_at
-    fin_payload: dict[str, Any] = {
-        "schema_version": "1.0",
-        "file": target.name,
-        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
-        "bytes": len(raw_bytes),
-        "rows": rows,
-        "exported_at": exported_dt.isoformat(),
-        "producer": producer,
-        "terminal_version": terminal_version,
-    }
-    FinMarker.model_validate(fin_payload)
-    fin_bytes = (json.dumps(fin_payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     atomic_write_bytes(f"{target}.fin", fin_bytes)
     return target
 

@@ -17,7 +17,7 @@ from qw.core.atomic_package import (
     verify_fin_and_read_bytes,
     write_atomic_with_fin,
 )
-from qw.core.errors import DATA_QUALITY_BLOCKER, QuantError
+from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
 
@@ -231,3 +231,129 @@ def test_write_atomic_with_fin_roundtrip_and_atomic_temp_cleanup(
         atomic_write_bytes(fail_target, b"partial")
     assert not (tmp_path / ".tmp-fail.json").exists()
     assert not fail_target.exists()
+
+
+@pytest.mark.parametrize(
+    ("invalid_option", "expected_cause"),
+    [
+        ({"exported_at": "2026-07-06T15:05:00"}, ValueError),
+        ({"rows": -1}, ValueError),
+        ({"terminal_version": "\ud800"}, UnicodeEncodeError),
+    ],
+    ids=["naive_time", "negative_rows", "utf8_encoding"],
+)
+def test_invalid_replay_preserves_verifiable_legacy_package(
+    tmp_path: Path,
+    invalid_option: dict[str, Any],
+    expected_cause: type[Exception],
+) -> None:
+    target = tmp_path / "package.json"
+    original_raw = b'{"version":"old"}\n'
+    write_atomic_with_fin(
+        target,
+        original_raw,
+        rows=1,
+        producer="quant_live",
+        terminal_version="live-1.0",
+        exported_at="2026-07-06T15:05:00+08:00",
+    )
+    fin_path = Path(f"{target}.fin")
+    original_bytes = (target.read_bytes(), fin_path.read_bytes())
+
+    options: dict[str, Any] = {
+        "rows": 2,
+        "producer": "quant_live",
+        "terminal_version": "live-2.0",
+        "exported_at": "2026-07-06T16:05:00+08:00",
+        **invalid_option,
+    }
+    with pytest.raises(QuantError) as exc_info:
+        write_atomic_with_fin(target, b'{"version":"new"}\n', **options)
+
+    assert exc_info.value.code == CFG_INVALID
+    assert isinstance(exc_info.value.__cause__, expected_cause)
+    assert (target.read_bytes(), fin_path.read_bytes()) == original_bytes
+    verified = verify_fin_and_read_bytes(target)
+    assert verified is not None
+    assert verified[0] == original_raw
+
+
+@pytest.mark.parametrize("existing_package", [False, True], ids=["new_directory", "replay"])
+def test_retired_producer_cannot_create_or_modify_files(
+    tmp_path: Path, existing_package: bool
+) -> None:
+    target = tmp_path / ("existing" if existing_package else "new") / "package.json"
+    original_files: dict[str, bytes] = {}
+    if existing_package:
+        write_atomic_with_fin(
+            target,
+            b"old payload",
+            rows=1,
+            producer="quant_live",
+            exported_at="2026-07-06T15:05:00+08:00",
+        )
+        target.parent.joinpath("unrelated.txt").write_bytes(b"keep me")
+        original_files = {path.name: path.read_bytes() for path in target.parent.iterdir()}
+
+    with pytest.raises(QuantError) as exc_info:
+        write_atomic_with_fin(
+            target,
+            b"new payload",
+            rows=1,
+            producer="qmt_exporter",
+            exported_at="2026-07-06T16:05:00+08:00",
+        )
+
+    assert exc_info.value.code == CFG_INVALID
+    assert exc_info.value.__cause__ is not None
+    if existing_package:
+        assert {path.name: path.read_bytes() for path in target.parent.iterdir()} == original_files
+    else:
+        assert not target.parent.exists()
+
+
+def test_verify_reads_legacy_qmt_exporter_package(tmp_path: Path) -> None:
+    target = tmp_path / "legacy.csv"
+    raw = b"legacy payload\n"
+    target.write_bytes(raw)
+    _write_fin(target, {**_valid_payload(target, raw), "producer": "qmt_exporter"})
+
+    verified = verify_fin_and_read_bytes(target)
+    assert verified is not None
+    assert verified[0] == raw
+    assert verified[1] is not None
+    assert verified[1].producer == "qmt_exporter"
+
+
+def test_write_atomic_with_fin_accepts_qmt_follower(tmp_path: Path) -> None:
+    target = tmp_path / "follower.json"
+    write_atomic_with_fin(
+        target,
+        b"payload",
+        producer="qmt_follower",
+        exported_at="2026-07-06T15:05:00+08:00",
+    )
+
+    verified = verify_fin_and_read_bytes(target)
+    assert verified is not None
+    assert verified[1] is not None
+    assert verified[1].producer == "qmt_follower"
+
+
+def test_verify_propagates_marker_io_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "package.json"
+    raw = b"payload"
+    target.write_bytes(raw)
+    _write_fin(target, _valid_payload(target, raw))
+    io_error = PermissionError("simulated marker permission failure")
+
+    def fail_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        raise io_error
+
+    monkeypatch.setattr(Path, "read_text", fail_read_text)
+    with pytest.raises(PermissionError) as exc_info:
+        verify_fin_and_read_bytes(target)
+
+    assert exc_info.value is io_error
