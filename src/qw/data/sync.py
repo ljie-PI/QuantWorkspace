@@ -285,17 +285,29 @@ class DataSyncer:
         if "list_status" in stock_basic.columns:
             statuses = [str(v).strip().upper() for v in stock_basic["list_status"].tolist()]
         symbols: list[str] = []
+        malformed = 0
         for idx, raw_id in enumerate(stock_basic["instrument_id"].tolist()):
             if raw_id is None or (isinstance(raw_id, float) and pd.isna(raw_id)):
+                malformed += 1
+                continue
+            raw_text = str(raw_id).strip()
+            if not raw_text:
+                malformed += 1
+                continue
+            try:
+                canonical = normalize_instrument_id(raw_text)
+            except ValueError:
+                malformed += 1
                 continue
             if statuses and statuses[idx] not in ("L", "D", "P"):
                 continue
-            try:
-                canonical = normalize_instrument_id(str(raw_id))
-            except ValueError:
-                continue
             if canonical not in symbols:
                 symbols.append(canonical)
+        if malformed:
+            logger.warning(
+                "financial_pit by_symbol skipped %d malformed stock_basic instrument_id row(s)",
+                malformed,
+            )
         return sorted(symbols)
 
     def _should_include_financial_in_default_update(self) -> bool:
@@ -632,6 +644,46 @@ class DataSyncer:
                     )
                 )
 
+    def _run_financial_by_symbol(
+        self,
+        report: SyncReport,
+        *,
+        symbols: list[str],
+        start: date | None,
+        end: date | None,
+        checkpoint_suffix: str | None,
+        resume: bool,
+        fill_missing_from_fallback: bool,
+    ) -> None:
+        for instrument_id in symbols:
+            if checkpoint_suffix is not None:
+                checkpoint_key = f"{instrument_id}:{checkpoint_suffix}"
+            else:
+                checkpoint_key = instrument_id
+
+            def _fetch_symbol(
+                src: DataSource,
+                target_instrument: str = instrument_id,
+                start_bound: date | None = start,
+                end_bound: date | None = end,
+            ) -> pd.DataFrame:
+                return cast(
+                    FinancialPitDataSource, src
+                ).fetch_financial_pit_by_symbol(
+                    target_instrument, start=start_bound, end=end_bound
+                )
+
+            report.steps.append(
+                self._run_routed_step(
+                    dataset=_FINANCIAL_DATASET,
+                    checkpoint_key=checkpoint_key,
+                    raw_key=_safe_raw_key(checkpoint_key),
+                    fetcher=_fetch_symbol,
+                    resume=resume,
+                    fill_missing_from_fallback=fill_missing_from_fallback,
+                )
+            )
+
     def _run_financial_sync(
         self,
         report: SyncReport,
@@ -673,25 +725,15 @@ class DataSyncer:
                 "(canonical stock_basic missing/empty and instruments not provided)"
             )
             return
-        for instrument_id in symbols:
-
-            def _fetch_symbol(
-                src: DataSource, target_instrument: str = instrument_id
-            ) -> pd.DataFrame:
-                return cast(
-                    FinancialPitDataSource, src
-                ).fetch_financial_pit_by_symbol(target_instrument)
-
-            report.steps.append(
-                self._run_routed_step(
-                    dataset=_FINANCIAL_DATASET,
-                    checkpoint_key=instrument_id,
-                    raw_key=_safe_raw_key(instrument_id),
-                    fetcher=_fetch_symbol,
-                    resume=resume,
-                    fill_missing_from_fallback=fill_missing_from_fallback,
-                )
-            )
+        self._run_financial_by_symbol(
+            report,
+            symbols=symbols,
+            start=start,
+            end=end,
+            checkpoint_suffix=f"{start.isoformat()}_{end.isoformat()}",
+            resume=resume,
+            fill_missing_from_fallback=fill_missing_from_fallback,
+        )
 
     def _previous_open_session(
         self, trade_date: date, cal_map: Mapping[date, bool] | None
@@ -733,11 +775,33 @@ class DataSyncer:
             start_exclusive = watermark
         else:
             previous_open = self._previous_open_session(trade_date, cal_map)
-            start_exclusive = (
-                previous_open
-                if previous_open is not None
-                else trade_date - timedelta(days=1)
-            )
+            if previous_open is None and "trade_cal" in self.sources_config.datasets:
+                lookback_start = trade_date - timedelta(days=30)
+                lookback_key = (
+                    f"lookback:{lookback_start.isoformat()}_{trade_date.isoformat()}"
+                )
+                lookback_step = self._run_routed_step(
+                    dataset="trade_cal",
+                    checkpoint_key=lookback_key,
+                    raw_key=_safe_raw_key(lookback_key),
+                    fetcher=lambda src: src.fetch_trade_cal(lookback_start, trade_date),
+                    resume=False,
+                    fill_missing_from_fallback=fill_missing_from_fallback,
+                )
+                report.steps.append(lookback_step)
+                refreshed_cal = self._read_trade_cal_status()
+                if refreshed_cal is not None:
+                    cal_map = refreshed_cal
+                previous_open = self._previous_open_session(trade_date, cal_map)
+            if previous_open is not None:
+                start_exclusive = previous_open
+            else:
+                logger.warning(
+                    "financial_pit VIP update found no prior open session before %s "
+                    "after trade_cal lookback; falling back to target natural day only",
+                    trade_date.isoformat(),
+                )
+                start_exclusive = trade_date - timedelta(days=1)
 
         days = _natural_days_after(start_exclusive, trade_date)
         day_row_total = 0
@@ -797,25 +861,15 @@ class DataSyncer:
                 "(canonical stock_basic missing/empty and instruments not provided)"
             )
             return
-        for instrument_id in symbols:
-
-            def _fetch_symbol(
-                src: DataSource, target_instrument: str = instrument_id
-            ) -> pd.DataFrame:
-                return cast(
-                    FinancialPitDataSource, src
-                ).fetch_financial_pit_by_symbol(target_instrument)
-
-            report.steps.append(
-                self._run_routed_step(
-                    dataset=_FINANCIAL_DATASET,
-                    checkpoint_key=instrument_id,
-                    raw_key=_safe_raw_key(instrument_id),
-                    fetcher=_fetch_symbol,
-                    resume=False,
-                    fill_missing_from_fallback=fill_missing_from_fallback,
-                )
-            )
+        self._run_financial_by_symbol(
+            report,
+            symbols=symbols,
+            start=None,
+            end=trade_date,
+            checkpoint_suffix=None,
+            resume=False,
+            fill_missing_from_fallback=fill_missing_from_fallback,
+        )
 
     def sync(
         self,
@@ -954,12 +1008,8 @@ class DataSyncer:
         report = SyncReport(start=trade_date, end=trade_date)
         day_key = trade_date.isoformat()
         financial_only = (
-            datasets is not None
-            and len(target_datasets) == 1
-            and target_datasets[0] == _FINANCIAL_DATASET
+            datasets is not None and set(datasets) == {_FINANCIAL_DATASET}
         )
-        if not target_datasets:
-            return report
 
         trade_cal_refreshed = False
         if "trade_cal" in target_datasets:
@@ -977,7 +1027,7 @@ class DataSyncer:
 
         cal_map = self._read_trade_cal_status()
         calendar_covers = cal_map is not None and trade_date in cal_map
-        if not calendar_covers and not financial_only:
+        if not calendar_covers:
             if not trade_cal_refreshed and "trade_cal" in self.sources_config.datasets:
                 report.steps.append(
                     self._run_routed_step(
@@ -1015,8 +1065,13 @@ class DataSyncer:
                     },
                 )
 
-        if calendar_covers and cal_map is not None:
-            report.is_trading_day = bool(cal_map[trade_date])
+        if cal_map is None:
+            raise QuantError(
+                code=CFG_INVALID,
+                message="canonical trade_cal.parquet unavailable after update guard",
+                details={"trade_date": trade_date.isoformat()},
+            )
+        report.is_trading_day = bool(cal_map[trade_date])
 
         if not report.is_trading_day and not financial_only:
             logger.info(

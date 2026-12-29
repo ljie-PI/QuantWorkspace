@@ -363,6 +363,30 @@
       "gross_margin": 999999999.0
     },
     {
+      "ts_code": "600222.SH",
+      "ann_date": "20240428",
+      "end_date": "20240331",
+      "update_flag": "0",
+      "roe_waa": 5.0,
+      "roa": 2.0,
+      "grossprofit_margin": 20.0,
+      "netprofit_margin": 8.0,
+      "debt_to_assets": 50.0,
+      "profit_dedt": 100000000.0
+    },
+    {
+      "ts_code": "600222.SH",
+      "ann_date": "20240428",
+      "end_date": "20240331",
+      "update_flag": "1",
+      "roe_waa": 6.0,
+      "roa": 2.5,
+      "grossprofit_margin": 21.0,
+      "netprofit_margin": 9.0,
+      "debt_to_assets": 49.0,
+      "profit_dedt": 110000000.0
+    },
+    {
       "ts_code": "600000.SH",
       "ann_date": "20240430",
       "end_date": "20240331",

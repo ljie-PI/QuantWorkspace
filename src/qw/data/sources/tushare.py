@@ -299,30 +299,39 @@ def _parse_report_type(val: Any, default: str | None = None) -> str | None:
     return text
 
 
-def _parse_update_flag(val: Any, default: int = 0) -> int:
+def _parse_update_flag(val: Any, default: int = 0) -> int | None:
+    """Parse update_flag, returning ``None`` for malformed non-0/1 values."""
     if _is_scalar_na(val):
         return default
     if isinstance(val, (bool, np.bool_)):
         return int(bool(val))
-    try:
-        return int(float(val))
-    except (TypeError, ValueError):
-        text = str(val).strip()
-        if text in ("0", "1"):
-            return int(text)
+    if isinstance(val, str) and not val.strip():
         return default
-
-
-def _coerce_finite_float(val: Any) -> float | None:
-    if _is_scalar_na(val):
-        return None
     try:
         numeric = float(val)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(numeric):
+    if not math.isfinite(numeric) or not numeric.is_integer():
         return None
-    return numeric
+    flag = int(numeric)
+    if flag not in (0, 1):
+        return None
+    return flag
+
+
+def _extract_finite_float(val: Any) -> tuple[float | None, bool]:
+    """Return ``(finite_value_or_none, is_malformed_non_finite)``."""
+    if _is_scalar_na(val):
+        return None, False
+    if isinstance(val, str) and not val.strip():
+        return None, False
+    try:
+        numeric = float(val)
+    except (TypeError, ValueError):
+        return None, True
+    if not math.isfinite(numeric):
+        return None, True
+    return numeric, False
 
 
 def _quarter_period_info(report_period_end: date) -> tuple[int, int] | None:
@@ -1120,17 +1129,13 @@ class TushareSource:
         *,
         report_type: str | None,
         filters: dict[str, Any],
-        paginate: bool = True,
     ) -> list[dict[str, Any]]:
         kwargs = dict(filters)
         if report_type is not None:
             kwargs["report_type"] = report_type
-        if paginate:
-            raw = self._fetch_paginated(
-                endpoint, page_size=_FINANCIAL_PAGE_SIZE, **kwargs
-            )
-        else:
-            raw = self._call_api(endpoint, **kwargs)
+        raw = self._fetch_paginated(
+            endpoint, page_size=_FINANCIAL_PAGE_SIZE, **kwargs
+        )
         if raw.empty:
             return []
         working = raw.drop_duplicates()
@@ -1158,7 +1163,6 @@ class TushareSource:
         filters: dict[str, Any],
     ) -> list[tuple[str, dict[str, Any], str | None]]:
         records: list[tuple[str, dict[str, Any], str | None]] = []
-        paginate = not vip
         for statement in _FINANCIAL_STATEMENTS:
             endpoint = f"{statement}_vip" if vip else statement
             if statement == "fina_indicator":
@@ -1166,7 +1170,6 @@ class TushareSource:
                     endpoint,
                     report_type=None,
                     filters=filters,
-                    paginate=paginate,
                 )
                 records.extend((statement, rec, None) for rec in recs)
             else:
@@ -1175,7 +1178,6 @@ class TushareSource:
                         endpoint,
                         report_type=report_type,
                         filters=filters,
-                        paginate=paginate,
                     )
                     records.extend((statement, rec, report_type) for rec in recs)
         return records
@@ -1191,10 +1193,16 @@ class TushareSource:
             "missing_ann_date": 0,
             "ann_date_before_period_end": 0,
             "unknown_report_type": 0,
+            "malformed_update_flag": 0,
+            "non_finite_value": 0,
         }
         flattened: list[dict[str, Any]] = []
         fina_candidates: list[
-            tuple[int, dict[str, Any], dict[str, Any]]
+            tuple[
+                tuple[int, tuple[tuple[str, int, float], ...]],
+                dict[str, Any],
+                list[tuple[FinancialFieldMapping, float]],
+            ]
         ] = []
 
         for statement, rec, requested_rt in records:
@@ -1230,22 +1238,41 @@ class TushareSource:
                 if ann_date < report_period_end:
                     counts["ann_date_before_period_end"] += 1
                     continue
-                non_null_count = sum(
-                    1
-                    for mapping in _FINANCIAL_MAPPINGS_BY_STATEMENT[statement]
-                    if _coerce_finite_float(rec.get(mapping.source_field)) is not None
-                )
+                if "update_flag" in rec:
+                    parsed_flag = _parse_update_flag(rec.get("update_flag"), default=0)
+                    if parsed_flag is None:
+                        counts["malformed_update_flag"] += 1
+                        continue
+                    update_flag = parsed_flag
+                else:
+                    update_flag = 0
+                finite_values: list[tuple[FinancialFieldMapping, float]] = []
+                rank_parts: list[tuple[str, int, float]] = []
+                for mapping in _FINANCIAL_MAPPINGS_BY_STATEMENT[statement]:
+                    numeric, bad = _extract_finite_float(rec.get(mapping.source_field))
+                    if bad:
+                        counts["non_finite_value"] += 1
+                    if numeric is not None:
+                        finite_values.append((mapping, numeric))
+                    rank_parts.append(
+                        (
+                            mapping.source_field,
+                            1 if numeric is not None else 0,
+                            numeric if numeric is not None else 0.0,
+                        )
+                    )
+                rank = (len(finite_values), tuple(sorted(rank_parts)))
                 base: dict[str, Any] = {
                     "instrument_id": instrument_id,
                     "report_period_end": report_period_end,
                     "report_period": report_period,
                     "ann_date": ann_date,
-                    "update_flag": 0,
+                    "update_flag": update_flag,
                     "report_type": "1",
                     "statement": statement,
                     "source": self.name,
                 }
-                fina_candidates.append((non_null_count, base, rec))
+                fina_candidates.append((rank, base, finite_values))
                 continue
 
             report_type = _parse_report_type(rec.get("report_type"), requested_rt)
@@ -1254,7 +1281,14 @@ class TushareSource:
                 continue
             if requested_rt is not None and report_type != requested_rt:
                 continue
-            update_flag = _parse_update_flag(rec.get("update_flag"), 0)
+            if "update_flag" in rec:
+                parsed_flag = _parse_update_flag(rec.get("update_flag"), default=0)
+                if parsed_flag is None:
+                    counts["malformed_update_flag"] += 1
+                    continue
+                update_flag = parsed_flag
+            else:
+                update_flag = 0
             ann_raw = _parse_financial_date(rec.get("ann_date"))
             f_ann_raw = _parse_financial_date(rec.get("f_ann_date"))
             if report_type == "5":
@@ -1273,7 +1307,9 @@ class TushareSource:
                 continue
 
             for mapping in _FINANCIAL_MAPPINGS_BY_STATEMENT[statement]:
-                numeric = _coerce_finite_float(rec.get(mapping.source_field))
+                numeric, bad = _extract_finite_float(rec.get(mapping.source_field))
+                if bad:
+                    counts["non_finite_value"] += 1
                 if numeric is None:
                     continue
                 flattened.append(
@@ -1292,24 +1328,25 @@ class TushareSource:
                     }
                 )
 
-        # fina_indicator: choose row with most non-null mapped values per disclosure key.
+        # fina_indicator: collapse only rows sharing the full business key
+        # (instrument, report_period_end, ann_date, update_flag), choosing the row
+        # with the most finite mapped values and an API-order-independent tie-break.
         fina_best: dict[
-            tuple[str, date, date], tuple[int, dict[str, Any], dict[str, Any]]
+            tuple[str, date, date, int],
+            tuple[Any, dict[str, Any], list[tuple[FinancialFieldMapping, float]]],
         ] = {}
-        for non_null_count, base, rec in fina_candidates:
+        for rank, base, finite_values in fina_candidates:
             group_key = (
                 str(base["instrument_id"]),
                 base["report_period_end"],
                 base["ann_date"],
+                int(base["update_flag"]),
             )
             existing_best = fina_best.get(group_key)
-            if existing_best is None or non_null_count > existing_best[0]:
-                fina_best[group_key] = (non_null_count, base, rec)
-        for _count, base, rec in fina_best.values():
-            for mapping in _FINANCIAL_MAPPINGS_BY_STATEMENT["fina_indicator"]:
-                numeric = _coerce_finite_float(rec.get(mapping.source_field))
-                if numeric is None:
-                    continue
+            if existing_best is None or rank > existing_best[0]:
+                fina_best[group_key] = (rank, base, finite_values)
+        for _rank, base, finite_values in fina_best.values():
+            for mapping, numeric in finite_values:
                 flattened.append(
                     {
                         **base,
@@ -1340,13 +1377,16 @@ class TushareSource:
             logger.warning(
                 "tushare financial_pit dropped dirty rows: non_standard_period=%d, "
                 "b_share=%d, invalid_instrument=%d, missing_ann_date=%d, "
-                "ann_date_before_period_end=%d, unknown_report_type=%d",
+                "ann_date_before_period_end=%d, unknown_report_type=%d, "
+                "malformed_update_flag=%d, non_finite_value=%d",
                 counts["non_standard_period"],
                 counts["b_share"],
                 counts["invalid_instrument"],
                 counts["missing_ann_date"],
                 counts["ann_date_before_period_end"],
                 counts["unknown_report_type"],
+                counts["malformed_update_flag"],
+                counts["non_finite_value"],
             )
 
         rows = list(deduped.values())

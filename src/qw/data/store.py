@@ -35,6 +35,7 @@ _DEFAULT_FORBID_CROSS_SOURCE_MIX_DATASETS: frozenset[str] = frozenset(
     {"adj_factor", "financial_pit"}
 )
 _VALID_QUALITY_SCOPES: frozenset[str] = frozenset(get_args(QualityScope))
+_FINANCIAL_REPORT_TYPE_PRIORITY: dict[str, int] = {"4": 3, "1": 2, "5": 1}
 
 
 @dataclass(frozen=True)
@@ -1377,6 +1378,23 @@ class DataStore:
                     deduped_incoming[key] = row
                     continue
 
+            if spec.name == "financial_pit" and prev is not None:
+                prev_src_fin = _coerce_optional_str(prev.get("source"))
+                curr_src_fin = _coerce_optional_str(row.get("source"))
+                if prev_src_fin == curr_src_fin:
+                    prev_priority = _FINANCIAL_REPORT_TYPE_PRIORITY.get(
+                        str(prev.get("report_type")), 0
+                    )
+                    curr_priority = _FINANCIAL_REPORT_TYPE_PRIORITY.get(
+                        str(row.get("report_type")), 0
+                    )
+                    if curr_priority < prev_priority:
+                        skipped_existing += 1
+                        continue
+                    if curr_priority > prev_priority:
+                        deduped_incoming[key] = row
+                        continue
+
             deduped_incoming[key] = row
 
         value_columns = [c for c in spec.columns if c not in spec.key_columns]
@@ -1431,6 +1449,19 @@ class DataStore:
                 skipped_existing += 1
                 fallback_sources.add(new_src or effective_source or "unknown")
                 continue
+
+            if spec.name == "financial_pit" and spec.has_source:
+                old_src = _coerce_optional_str(old_row.get("source"))
+                if old_src == new_src:
+                    old_priority = _FINANCIAL_REPORT_TYPE_PRIORITY.get(
+                        str(old_row.get("report_type")), 0
+                    )
+                    new_priority = _FINANCIAL_REPORT_TYPE_PRIORITY.get(
+                        str(new_row.get("report_type")), 0
+                    )
+                    if new_priority < old_priority:
+                        skipped_existing += 1
+                        continue
 
             changed_fields = [
                 col
