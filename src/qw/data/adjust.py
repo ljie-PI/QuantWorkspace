@@ -13,6 +13,7 @@ from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import QualityLogRecord, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._canonical_io import canonical_read_guard
 from qw.data._pit_helpers import (
     coerce_optional_date,
     is_null,
@@ -366,11 +367,11 @@ def compute_holding_period_labels(
             details={"long_suspend_sessions": long_suspend_sessions},
         )
 
-    cal = (
-        calendar
-        if calendar is not None
-        else TradingCalendar.from_parquet(store.canonical_path("trade_cal"))
-    )
+    if calendar is not None:
+        cal = calendar
+    else:
+        with canonical_read_guard(store.root):
+            cal = TradingCalendar.from_parquet(store.canonical_path("trade_cal"))
     if not cal.is_open(decision_date):
         raise QuantError(
             code=CFG_INVALID,

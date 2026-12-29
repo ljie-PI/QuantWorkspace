@@ -39,6 +39,9 @@ from qw.core.models import (
     normalize_instrument_id,
 )
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._canonical_io import store_workflow
+from qw.data.financial_pit_policy import INVALID_FINANCIAL_UPDATE_FLAG_SQL
+from qw.data.quality_evidence import policy_fingerprint as compute_policy_fingerprint
 from qw.data.sources.base import DataSource
 from qw.data.store import DataStore
 
@@ -371,6 +374,8 @@ class DataQualityChecker:
         report_uri: str | None,
         persist_log: bool,
         scope: QualityScope = "market",
+        data_generation: int | None = None,
+        policy_fingerprint: str | None = None,
     ) -> QualityReport:
         checked_at = self._now_fn()
         available_at, availability_basis = compute_availability(trade_date, checked_at)
@@ -388,6 +393,7 @@ class DataQualityChecker:
             checks=checks,
             blocker_count=blocker_count,
             warning_count=warning_count,
+            report_uri=report_uri,
         )
         if persist_log:
             log_record = QualityLogRecord(
@@ -401,6 +407,8 @@ class DataQualityChecker:
                 available_at=available_at,
                 availability_basis=availability_basis,
                 report_uri=report_uri,
+                data_generation=data_generation,
+                policy_fingerprint=policy_fingerprint,
             )
             self.store.append_quality_log(log_record)
         return report
@@ -1188,39 +1196,48 @@ class DataQualityChecker:
         # Validate clock / date availability upfront before touching disk artifacts.
         compute_availability(trade_date, self._now_fn())
 
-        self.store.refresh_views(list(_LAYER1_VIEWS))
+        with store_workflow(self.store.root):
+            data_gen: int | None = None
+            policy_fp: str | None = None
+            if persist_log:
+                data_gen = self.store.current_generation("market", trade_date)
+                policy_fp = compute_policy_fingerprint("market", self.sources_config)
 
-        pending: list[_PendingLayer1Check] = []
-        with self.store.duckdb_connection() as con:
-            daily_cal_checks, distinct_stocks, has_trade_cal = (
-                self._layer1_check_daily_and_calendar(con, trade_date)
-            )
-            pending.extend(daily_cal_checks)
-            pending.append(self._layer1_check_ohlc_order(con, trade_date))
-            pending.append(self._layer1_check_avg_price_unit(con, trade_date))
-            pending.extend(
-                self._layer1_check_coverage_drop(
-                    con,
-                    trade_date,
-                    current_count=distinct_stocks,
-                    has_trade_cal=has_trade_cal,
+            self.store.refresh_views(list(_LAYER1_VIEWS))
+
+            pending: list[_PendingLayer1Check] = []
+            with self.store.duckdb_connection() as con:
+                daily_cal_checks, distinct_stocks, has_trade_cal = (
+                    self._layer1_check_daily_and_calendar(con, trade_date)
                 )
+                pending.extend(daily_cal_checks)
+                pending.append(self._layer1_check_ohlc_order(con, trade_date))
+                pending.append(self._layer1_check_avg_price_unit(con, trade_date))
+                pending.extend(
+                    self._layer1_check_coverage_drop(
+                        con,
+                        trade_date,
+                        current_count=distinct_stocks,
+                        has_trade_cal=has_trade_cal,
+                    )
+                )
+                pending.append(self._layer1_check_pk_unique(con, trade_date))
+                pending.extend(self._layer1_check_ex_dividend_consistency(con, trade_date))
+
+            pending.extend(self._layer1_check_dataset_availability(trade_date, distinct_stocks))
+
+            # Write CSV artifacts strictly after closing the DuckDB connection.
+            checks, report_uri = self._materialize_layer1_checks(pending, trade_date)
+
+            report = self._build_report_and_persist(
+                trade_date=trade_date,
+                layer="layer1",
+                checks=checks,
+                report_uri=report_uri,
+                persist_log=persist_log,
+                data_generation=data_gen,
+                policy_fingerprint=policy_fp,
             )
-            pending.append(self._layer1_check_pk_unique(con, trade_date))
-            pending.extend(self._layer1_check_ex_dividend_consistency(con, trade_date))
-
-        pending.extend(self._layer1_check_dataset_availability(trade_date, distinct_stocks))
-
-        # Write CSV artifacts strictly after closing the DuckDB connection.
-        checks, report_uri = self._materialize_layer1_checks(pending, trade_date)
-
-        report = self._build_report_and_persist(
-            trade_date=trade_date,
-            layer="layer1",
-            checks=checks,
-            report_uri=report_uri,
-            persist_log=persist_log,
-        )
 
         if raise_on_blocker and report.status == "blocked":
             failed_ids = [c.check_id for c in report.checks if c.severity == "blocker"]
@@ -1642,6 +1659,53 @@ class DataQualityChecker:
             ),
         )
 
+    def _fin_pit_check_update_flag(
+        self, con: duckdb.DuckDBPyConnection, as_of_date: date
+    ) -> _PendingLayer1Check:
+        bad_df = con.execute(
+            f"""
+            SELECT
+                instrument_id,
+                report_period_end,
+                report_period,
+                ann_date,
+                update_flag,
+                statement,
+                field,
+                value,
+                source
+            FROM financial_pit
+            WHERE ann_date <= ?
+              AND ({INVALID_FINANCIAL_UPDATE_FLAG_SQL})
+            ORDER BY instrument_id, report_period, field, ann_date
+            """,
+            [as_of_date],
+        ).fetchdf()
+        count = len(bad_df)
+        if count > 0:
+            return _PendingLayer1Check(
+                check_id="layer1_financial_pit_update_flag",
+                severity="blocker",
+                message=(
+                    f"{count} financial_pit row(s) with ann_date <= {as_of_date.isoformat()} "
+                    "have invalid update_flag (expected 0 or 1)"
+                ),
+                affected_count=count,
+                sample_df=bad_df,
+                sample_filename=(
+                    f"layer1_financial_pit_update_flag_{as_of_date.strftime('%Y%m%d')}.csv"
+                ),
+            )
+        return _PendingLayer1Check(
+            check_id="layer1_financial_pit_update_flag",
+            severity="pass",
+            message=(
+                f"All financial_pit rows with ann_date <= {as_of_date.isoformat()} "
+                "have valid update_flag in {{0, 1}}"
+            ).replace("{{", "{").replace("}}", "}"),
+            affected_count=0,
+        )
+
     def check_financial_pit(
         self,
         as_of_date: date,
@@ -1651,32 +1715,49 @@ class DataQualityChecker:
     ) -> QualityReport:
         """Run Financial PIT Layer 1 DuckDB quality checks for ``ann_date <= as_of_date``."""
         compute_availability(as_of_date, self._now_fn())
-        self.store.refresh_views(["financial_pit"])
 
-        pending: list[_PendingLayer1Check] = []
-        with self.store.duckdb_connection() as con:
-            pending.append(self._fin_pit_check_ann_date_order(con, as_of_date))
-            pending.append(self._fin_pit_check_report_period(con, as_of_date))
-            pending.append(self._fin_pit_check_finite_value(con, as_of_date))
-            pending.append(self._fin_pit_check_metric_kind(con, as_of_date))
-            pending.append(self._fin_pit_check_total_assets_positive(con, as_of_date))
-            pending.append(self._fin_pit_check_orphan_restatement(con, as_of_date))
-            pending.append(self._fin_pit_check_balance_sheet_identity(con, as_of_date))
+        with store_workflow(self.store.root):
+            data_gen: int | None = None
+            policy_fp: str | None = None
+            if persist_log:
+                data_gen = self.store.current_generation("financial_pit", as_of_date)
+                policy_fp = compute_policy_fingerprint("financial_pit", self.sources_config)
 
-        checks, report_uri = self._materialize_layer1_checks(
-            pending,
-            as_of_date,
-            consolidated_prefix="layer1_financial_pit_anomalies",
-        )
+            # Physical-schema-first preflight over participating files only; do NOT bind
+            # the persistent full-table financial_pit DuckDB view.
+            fin_table = self.store.read_financial_qa_arrow_table(as_of_date)
 
-        report = self._build_report_and_persist(
-            trade_date=as_of_date,
-            layer="layer1",
-            scope="financial_pit",
-            checks=checks,
-            report_uri=report_uri,
-            persist_log=persist_log,
-        )
+            pending: list[_PendingLayer1Check] = []
+            con = duckdb.connect(":memory:")
+            try:
+                con.register("financial_pit", fin_table)
+                pending.append(self._fin_pit_check_ann_date_order(con, as_of_date))
+                pending.append(self._fin_pit_check_report_period(con, as_of_date))
+                pending.append(self._fin_pit_check_update_flag(con, as_of_date))
+                pending.append(self._fin_pit_check_finite_value(con, as_of_date))
+                pending.append(self._fin_pit_check_metric_kind(con, as_of_date))
+                pending.append(self._fin_pit_check_total_assets_positive(con, as_of_date))
+                pending.append(self._fin_pit_check_orphan_restatement(con, as_of_date))
+                pending.append(self._fin_pit_check_balance_sheet_identity(con, as_of_date))
+            finally:
+                con.close()
+
+            checks, report_uri = self._materialize_layer1_checks(
+                pending,
+                as_of_date,
+                consolidated_prefix="layer1_financial_pit_anomalies",
+            )
+
+            report = self._build_report_and_persist(
+                trade_date=as_of_date,
+                layer="layer1",
+                scope="financial_pit",
+                checks=checks,
+                report_uri=report_uri,
+                persist_log=persist_log,
+                data_generation=data_gen,
+                policy_fingerprint=policy_fp,
+            )
 
         if raise_on_blocker and report.status == "blocked":
             failed_ids = [c.check_id for c in report.checks if c.severity == "blocker"]

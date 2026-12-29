@@ -1765,3 +1765,377 @@ class TestStandaloneFinancialQaGate:
             )
         assert exc_blocked.value.code == DATA_QUALITY_BLOCKER
         assert _snapshot_tree_bytes(out_dir) == snapshot
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.6 / T1.6.6 (#85) — Physical Preflight, Friday Shift & Registry Gate
+# ---------------------------------------------------------------------------
+
+
+def _write_raw_fin_partition_typed(
+    store: DataStore,
+    *,
+    partition_year: int,
+    rows: list[dict[str, Any]],
+    flag_type: Any,
+) -> Path:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    part_path = store.canonical_path("financial_pit", year=partition_year)
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    schema = pa.schema(
+        [
+            ("instrument_id", pa.string()),
+            ("report_period_end", pa.date32()),
+            ("report_period", pa.int32()),
+            ("ann_date", pa.date32()),
+            ("update_flag", flag_type),
+            ("report_type", pa.string()),
+            ("statement", pa.string()),
+            ("field", pa.string()),
+            ("metric_kind", pa.string()),
+            ("value", pa.float64()),
+            ("source", pa.string()),
+        ]
+    )
+    data = {name: [r.get(name) for r in rows] for name in schema.names}
+    pq.write_table(pa.Table.from_pydict(data, schema=schema), part_path)
+    return part_path
+
+
+class TestPhase16FinancialExportPreflightAndGate:
+    """T1.6.6 (#85): Friday shift=0 vs shift=1 update_flag clock, preflight, and registry gate."""
+
+    @pytest.mark.parametrize("bad_int_flag", [2, -1, None])
+    def test_friday_bad_integer_flag_blocks_shift0_and_next_open_but_not_friday_shift1(
+        self, tmp_path: Path, bad_int_flag: int | None
+    ) -> None:
+        import pyarrow as pa
+
+        from qw.data.qlib_financial_export import prepare_qlib_financial_export
+
+        store = DataStore(tmp_path)
+        friday = date(2024, 5, 10)
+        monday = date(2024, 5, 13)
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [
+                    {"exchange": "XSHG", "trade_date": date(2024, 5, 9), "is_open": True},
+                    {"exchange": "XSHG", "trade_date": friday, "is_open": True},
+                    {"exchange": "XSHG", "trade_date": monday, "is_open": True},
+                ]
+            ),
+        )
+        _write_raw_fin_partition_typed(
+            store,
+            partition_year=2024,
+            rows=[
+                # Earlier valid row so shift=1 still has an exportable series
+                _make_fin_row(
+                    report_period=202304,
+                    report_period_end=date(2023, 12, 31),
+                    ann_date=date(2024, 4, 20),
+                    field="roe_wa",
+                    metric_kind="ratio",
+                    value=0.10,
+                    update_flag=0,
+                ),
+                # Friday disclosure with invalid integer flag (2 / -1 / NULL) inside int8 column
+                {
+                    **_make_fin_row(
+                        report_period=202401,
+                        report_period_end=date(2024, 3, 31),
+                        ann_date=friday,
+                        field="roe_wa",
+                        metric_kind="ratio",
+                        value=0.12,
+                    ),
+                    "update_flag": bad_int_flag,
+                },
+            ],
+            flag_type=pa.int8(),
+        )
+
+        # Friday shift=0 sees the Friday row as effective -> DATA_QUALITY_BLOCKER
+        with pytest.raises(QuantError) as exc_s0:
+            prepare_qlib_financial_export(
+                store, as_of_date=friday, ann_date_shift_sessions=0
+            )
+        assert exc_s0.value.code == DATA_QUALITY_BLOCKER
+
+        # Friday shift=1 shifts Friday row to Monday -> excluded before value validation!
+        prep_s1 = prepare_qlib_financial_export(
+            store, as_of_date=friday, ann_date_shift_sessions=1
+        )
+        assert prep_s1.has_exportable_records is True
+        assert prep_s1.record_count == 1
+
+        # Monday shift=1 makes Friday row effective -> DATA_QUALITY_BLOCKER!
+        with pytest.raises(QuantError) as exc_mon:
+            prepare_qlib_financial_export(
+                store, as_of_date=monday, ann_date_shift_sessions=1
+            )
+        assert exc_mon.value.code == DATA_QUALITY_BLOCKER
+
+    @pytest.mark.parametrize(
+        ("flag_type_name", "raw_val"),
+        [("double", 1.0), ("bool", True)],
+    )
+    def test_friday_non_integer_physical_flag_blocks_both_shift0_and_shift1(
+        self, tmp_path: Path, flag_type_name: str, raw_val: Any
+    ) -> None:
+        import pyarrow as pa
+
+        from qw.data.qlib_financial_export import prepare_qlib_financial_export
+
+        flag_type = pa.float64() if flag_type_name == "double" else pa.bool_()
+        store = DataStore(tmp_path)
+        friday = date(2024, 5, 10)
+        monday = date(2024, 5, 13)
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [
+                    {"exchange": "XSHG", "trade_date": friday, "is_open": True},
+                    {"exchange": "XSHG", "trade_date": monday, "is_open": True},
+                ]
+            ),
+        )
+        # File contains ONLY the not-yet-effective Friday announcement
+        _write_raw_fin_partition_typed(
+            store,
+            partition_year=2024,
+            rows=[
+                {
+                    **_make_fin_row(
+                        report_period=202401,
+                        report_period_end=date(2024, 3, 31),
+                        ann_date=friday,
+                        field="roe_wa",
+                        metric_kind="ratio",
+                        value=0.12,
+                    ),
+                    "update_flag": raw_val,
+                }
+            ],
+            flag_type=flag_type,
+        )
+
+        # Physical column type MUST block BEFORE shift (both shift=0 and shift=1)!
+        for shift in (0, 1):
+            with pytest.raises(QuantError) as exc_info:
+                prepare_qlib_financial_export(
+                    store, as_of_date=friday, ann_date_shift_sessions=shift
+                )
+            assert exc_info.value.code == DATA_QUALITY_BLOCKER
+            assert exc_info.value.details["column"] == "update_flag"
+
+    def test_preshift_missing_report_period_and_misplaced_double_null_block_export(
+        self, tmp_path: Path
+    ) -> None:
+        import pyarrow as pa
+
+        from qw.data.qlib_financial_export import prepare_qlib_financial_export
+
+        friday = date(2024, 5, 10)
+        monday = date(2024, 5, 13)
+
+        # Case 1: NULL report_period_end with Friday ann_date blocks even under shift=1
+        store1 = DataStore(tmp_path / "s1")
+        store1.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [
+                    {"exchange": "XSHG", "trade_date": friday, "is_open": True},
+                    {"exchange": "XSHG", "trade_date": monday, "is_open": True},
+                ]
+            ),
+        )
+        _write_raw_fin_partition_typed(
+            store1,
+            partition_year=2024,
+            rows=[
+                {
+                    **_make_fin_row(ann_date=friday),
+                    "report_period_end": None,
+                    "report_period": None,
+                }
+            ],
+            flag_type=pa.int8(),
+        )
+        with pytest.raises(QuantError) as exc_rpe:
+            prepare_qlib_financial_export(
+                store1, as_of_date=friday, ann_date_shift_sessions=1
+            )
+        assert exc_rpe.value.code == DATA_QUALITY_BLOCKER
+
+        # Case 2: double-NULL misplaced in year=2099 blocks historical export
+        store2 = DataStore(tmp_path / "s2")
+        _write_raw_fin_partition_typed(
+            store2,
+            partition_year=2099,
+            rows=[
+                {
+                    **_make_fin_row(),
+                    "report_period_end": None,
+                    "report_period": None,
+                    "ann_date": None,
+                }
+            ],
+            flag_type=pa.int8(),
+        )
+        with pytest.raises(QuantError) as exc_dn:
+            prepare_qlib_financial_export(
+                store2, as_of_date=friday, ann_date_shift_sessions=0
+            )
+        assert exc_dn.value.code == DATA_QUALITY_BLOCKER
+
+    def test_enabled_gate_rejects_corrupt_or_missing_registry_even_allow_unverified(
+        self, tmp_path: Path
+    ) -> None:
+        from qw.data.quality_evidence import policy_fingerprint
+
+        store = _make_standalone_qa_store(tmp_path, "store_bad_reg")
+        _seed_financial_qa(store, [_QA_AS_OF], status="pass")
+        out_dir = tmp_path / "out_keep"
+        export_qlib_financial(store, out_dir, as_of_date=_QA_AS_OF)
+        snapshot = _snapshot_tree_bytes(out_dir)
+
+        # Corrupt canonical_generations.parquet -> fails even with require_qa_passed=False
+        gen_path = store.canonical_path("canonical_generations")
+        gen_path.write_bytes(b"corrupt-registry")
+        with pytest.raises(QuantError) as exc_corrupt:
+            export_qlib_financial(
+                store, out_dir, as_of_date=_QA_AS_OF, require_qa_passed=False
+            )
+        assert exc_corrupt.value.code == DATA_QUALITY_BLOCKER
+        assert _snapshot_tree_bytes(out_dir) == snapshot
+
+        # Missing registry after non-NULL generation evidence (even on another date/scope!)
+        store2 = _make_standalone_qa_store(tmp_path, "store_missing_reg")
+        store2.append_quality_log(
+            QualityLogRecord(
+                trade_date=date(2024, 5, 1),
+                layer="layer1",
+                scope="market",
+                status="pass",
+                blocker_count=0,
+                warning_count=0,
+                checked_at=_FIXED_NOW,
+                available_at=_FIXED_NOW,
+                availability_basis="observed",
+                data_generation=0,
+                policy_fingerprint=policy_fingerprint("market"),
+            )
+        )
+        store2.canonical_path("canonical_generations").unlink()
+        with pytest.raises(QuantError) as exc_missing:
+            export_qlib_financial(
+                store2, out_dir, as_of_date=_QA_AS_OF, require_qa_passed=False
+            )
+        assert exc_missing.value.code == DATA_QUALITY_BLOCKER
+        assert _snapshot_tree_bytes(out_dir) == snapshot
+
+    def test_empty_standalone_financial_export_skips_bad_registry_and_cleans_only_financial_dir(
+        self, tmp_path: Path
+    ) -> None:
+        store = _make_standalone_qa_store(tmp_path, "store_empty_bad_reg", rows=[])
+        gen_path = store.canonical_path("canonical_generations")
+        gen_path.write_bytes(b"corrupt-registry")
+
+        out_dir = tmp_path / "out_empty_bad_reg"
+        stale = out_dir / "financial" / "sh600000" / "old_q.data"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale")
+        root_keep = out_dir / "features" / "sh600000" / "close.day.bin"
+        root_keep.parent.mkdir(parents=True)
+        root_keep.write_bytes(b"keep-root")
+
+        res = export_qlib_financial(
+            store, out_dir, as_of_date=_QA_AS_OF, require_qa_passed=True
+        )
+        assert res.instrument_count == 0
+        assert not (out_dir / "financial").exists()
+        assert root_keep.read_bytes() == b"keep-root"
+        # Corrupt registry untouched; fresh empty store also does NOT create registry
+        assert gen_path.read_bytes() == b"corrupt-registry"
+
+        # Fresh empty store (no canonical writes) MUST NOT have registry created by empty export
+        store_fresh = DataStore(tmp_path / "store_empty_fresh")
+        assert not store_fresh.canonical_path("canonical_generations").exists()
+        export_qlib_financial(
+            store_fresh,
+            tmp_path / "out_fresh",
+            as_of_date=_QA_AS_OF,
+            ann_date_shift_sessions=0,
+        )
+        assert not store_fresh.canonical_path("canonical_generations").exists()
+
+    @pytest.mark.parametrize("bad_rp", [None, 202405])
+    def test_preshift_missing_or_invalid_report_period_blocks_even_under_shift1(
+        self, tmp_path: Path, bad_rp: int | None
+    ) -> None:
+        import pyarrow as pa
+
+        from qw.data.qlib_financial_export import prepare_qlib_financial_export
+
+        friday = date(2024, 5, 10)
+        monday = date(2024, 5, 13)
+        store = DataStore(tmp_path)
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [
+                    {"exchange": "XSHG", "trade_date": friday, "is_open": True},
+                    {"exchange": "XSHG", "trade_date": monday, "is_open": True},
+                ]
+            ),
+        )
+        _write_raw_fin_partition_typed(
+            store,
+            partition_year=2024,
+            rows=[
+                {
+                    **_make_fin_row(
+                        report_period_end=date(2024, 3, 31),
+                        ann_date=friday,
+                    ),
+                    "report_period": bad_rp,
+                }
+            ],
+            flag_type=pa.int8(),
+        )
+        with pytest.raises(QuantError) as exc_info:
+            prepare_qlib_financial_export(
+                store, as_of_date=friday, ann_date_shift_sessions=1
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+
+    def test_corrupt_evidence_seq_blocks_financial_export_even_allow_unverified(
+        self, tmp_path: Path
+    ) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        store = _make_standalone_qa_store(tmp_path, "store_bad_seq")
+        _seed_financial_qa(store, [_QA_AS_OF], status="pass")
+        out_dir = tmp_path / "out_keep"
+        export_qlib_financial(store, out_dir, as_of_date=_QA_AS_OF)
+        snapshot = _snapshot_tree_bytes(out_dir)
+
+        qlog_path = store.canonical_path("quality_log")
+        tbl = pq.read_table(qlog_path)
+        # Duplicate the row with identical evidence_seq=1 to corrupt sequence uniqueness
+        dup = pa.concat_tables([tbl, tbl])
+        pq.write_table(dup, qlog_path)
+
+        with pytest.raises(QuantError) as exc_info:
+            export_qlib_financial(
+                store, out_dir, as_of_date=_QA_AS_OF, require_qa_passed=False
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert _snapshot_tree_bytes(out_dir) == snapshot
+
+
