@@ -831,6 +831,7 @@ class DataSyncer:
                     FinancialPitDataSource, src
                 ).fetch_financial_pit_by_ann_date(target_day)
 
+            in_overlap = day in overlap_days
             step = self._run_routed_step(
                 dataset=_FINANCIAL_DATASET,
                 checkpoint_key=ann_key,
@@ -839,10 +840,29 @@ class DataSyncer:
                 # The overlap band is always re-fetched so completed ann:* checkpoints
                 # cannot hide late announcements; only genuinely new uncovered days
                 # outside the overlap band may reuse resumable checkpoints.
-                resume=day not in overlap_days,
+                resume=not in_overlap,
                 fill_missing_from_fallback=fill_missing_from_fallback,
             )
             report.steps.append(step)
+            allowed_statuses = {"completed"} if in_overlap else {"completed", "resumed"}
+            if step.status not in allowed_statuses:
+                raise QuantError(
+                    code=SOURCE_DATA_NOT_READY,
+                    message=(
+                        "financial_pit VIP update cannot advance watermark: required day "
+                        f"{day.isoformat()} returned non-acceptable status {step.status!r}; "
+                        "missing_policy skips are not allowed for required financial days"
+                    ),
+                    details={
+                        "trade_date": trade_date.isoformat(),
+                        "required_day": day.isoformat(),
+                        "checkpoint_key": ann_key,
+                        "status": step.status,
+                        "overlap": in_overlap,
+                        "allowed_statuses": sorted(allowed_statuses),
+                        "watermark": watermark.isoformat() if watermark is not None else None,
+                    },
+                )
             day_row_total += step.row_count
 
         if watermark is None or trade_date > watermark:

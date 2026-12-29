@@ -1208,6 +1208,25 @@ class TushareSource:
                 ),
                 details={"statement": capability.statement, "filter": "f_ann_date"},
             )
+        if "f_ann_date" in filters and (
+            report_type is None
+            or report_type not in capability.f_ann_date_report_types
+        ):
+            raise QuantError(
+                code=CFG_INVALID,
+                message=(
+                    f"financial statement {capability.statement!r} does not allow "
+                    f"f_ann_date input for report_type {report_type!r}"
+                ),
+                details={
+                    "statement": capability.statement,
+                    "filter": "f_ann_date",
+                    "report_type": report_type,
+                    "supported_f_ann_date_report_types": list(
+                        capability.f_ann_date_report_types
+                    ),
+                },
+            )
         if "period" in filters and not capability.supports_period:
             raise QuantError(
                 code=CFG_INVALID,
@@ -1326,14 +1345,15 @@ class TushareSource:
                     and capability.supports_f_ann_date
                     and report_type in capability.f_ann_date_report_types
                 ):
-                    fann_recs = self._fetch_financial_statement_records(
+                    f_ann_records = self._fetch_financial_statement_records(
                         capability,
                         vip=vip,
                         report_type=report_type,
                         filters={"f_ann_date": target_text},
                     )
                     records.extend(
-                        (capability.statement, rec, report_type) for rec in fann_recs
+                        (capability.statement, rec, report_type)
+                        for rec in f_ann_records
                     )
         return records
 

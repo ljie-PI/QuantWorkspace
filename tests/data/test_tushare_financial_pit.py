@@ -22,6 +22,8 @@ from qw.core.config import (
 )
 from qw.core.errors import (
     CFG_INVALID,
+    FROZEN_ERROR_CODES,
+    SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
     QuantError,
@@ -1714,6 +1716,126 @@ def test_update_vip_normal_tuesday_overlap_is_bounded(tmp_path: Path) -> None:
     assert all(step.status == "completed" for step in report.steps)
 
 
+def test_update_vip_missing_policy_skipped_day_fails_closed_without_advancing_watermark(
+    tmp_path: Path,
+) -> None:
+    cfg = SourcesConfig(
+        datasets={
+            "financial_pit": DatasetRouteConfig(
+                primary="tushare",
+                fallback=[],
+                forbid_cross_source_mix=True,
+                missing_policy="derive_in_backtest",
+            )
+        }
+    )
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 26),
+        datasets=["financial_pit"],
+    )
+    watermark_before = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_before is not None and watermark_before.note == "2024-04-26"
+
+    client.endpoint_errors["income_vip"] = RuntimeError("permission denied: no access")
+    client.calls.clear()
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},
+            cfg,
+            date(2024, 4, 29),
+            datasets=["financial_pit"],
+        )
+    assert exc_info.value.code == SOURCE_DATA_NOT_READY
+    assert exc_info.value.code in FROZEN_ERROR_CODES
+    watermark_after = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_after is not None and watermark_after.note == "2024-04-26"
+    assert watermark_after.status == "completed"
+    skipped_cp = store.get_checkpoint("financial_pit", "ann:2024-04-26")
+    assert skipped_cp is not None and skipped_cp.status == "skipped"
+
+    # Restoring the source lets the retry complete and only then advance the watermark.
+    client.endpoint_errors.clear()
+    client.calls.clear()
+    report_retry = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    assert _ann_query_dates(client.calls) == {
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+    assert all(step.status == "completed" for step in report_retry.steps)
+    watermark_retry = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark_retry is not None and watermark_retry.note == "2024-04-29"
+
+
+def test_update_vip_allows_resumed_non_overlap_uncovered_day_and_advances_watermark(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    store.record_checkpoint(
+        "financial_pit",
+        "vip_ann_watermark",
+        status="completed",
+        source="tushare",
+        row_count=0,
+        note="2024-04-22",
+    )
+    store.record_checkpoint(
+        "financial_pit",
+        "ann:2024-04-23",
+        status="completed",
+        source="tushare",
+        row_count=0,
+    )
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    report = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+    statuses = {step.checkpoint_key: step.status for step in report.steps}
+    assert statuses == {
+        "ann:2024-04-23": "resumed",
+        "ann:2024-04-24": "completed",
+        "ann:2024-04-25": "completed",
+        "ann:2024-04-26": "completed",
+        "ann:2024-04-27": "completed",
+        "ann:2024-04-28": "completed",
+        "ann:2024-04-29": "completed",
+    }
+    assert _ann_query_dates(client.calls) == {
+        "20240424",
+        "20240425",
+        "20240426",
+        "20240427",
+        "20240428",
+        "20240429",
+    }
+    watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark is not None and watermark.note == "2024-04-29"
+
+
 def test_update_vip_fails_closed_when_no_previous_open_session_exists(
     tmp_path: Path,
 ) -> None:
@@ -1900,6 +2022,28 @@ def test_by_ann_date_query_matrix_is_endpoint_safe_and_bounded() -> None:
     assert len(cashflow_ocf) == 1
     assert cashflow_ocf.iloc[0]["ann_date"] == date(2020, 6, 18)
     assert cashflow_ocf.iloc[0]["value"] == pytest.approx(123_000_000.0)
+
+
+def test_financial_query_validator_rejects_rt5_f_ann_before_client_call() -> None:
+    from qw.data.sources.tushare import FINANCIAL_STATEMENT_CAPABILITIES
+
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+    for statement in ("income", "cashflow"):
+        capability = next(
+            cap
+            for cap in FINANCIAL_STATEMENT_CAPABILITIES
+            if cap.statement == statement
+        )
+        with pytest.raises(QuantError) as exc_info:
+            source._fetch_financial_statement_records(
+                capability,
+                vip=True,
+                report_type="5",
+                filters={"f_ann_date": "20240430"},
+            )
+        assert exc_info.value.code == CFG_INVALID
+    assert client.calls == []
 
 
 def test_f_ann_only_income_and_cashflow_enter_canonical_without_duplicate_pks(
