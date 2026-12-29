@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import qw.data.qlib_export as qlib_export_module
 from qw.__main__ import main
 from qw.core.calendar import TradingCalendar
 from qw.core.config import RuntimePathsConfig, SourcesConfig, load_capabilities_manifest
@@ -36,7 +37,7 @@ from qw.core.run_log import SHANGHAI_TZ
 from qw.data.adjust import compute_holding_period_labels
 from qw.data.cli import EXIT_BLOCKED, EXIT_FAILED, EXIT_OK
 from qw.data.qlib_export import QLIB_FIELDS, export_qlib
-from qw.data.qlib_financial_export import PER_SHARE_RAW_WARNING
+from qw.data.qlib_financial_export import PER_SHARE_RAW_WARNING, export_qlib_financial
 from qw.data.sources._common import FINANCIAL_PIT_COLS, INDEX_DAILY_COLS
 from qw.data.sources.base import DataSource
 from qw.data.store import DataStore
@@ -3209,6 +3210,32 @@ def test_export_qlib_change_ex_div_fallback_and_first_valid_bar(tmp_path: Path) 
                     "turnover_cny": 10972.5,
                     "source": "tushare",
                 },
+                # Stock C: trusted IPO date with an issue price incorrectly supplied as
+                # pre_close; the next session deliberately omits pre_close.
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHG:600111",
+                    "open": 9.8,
+                    "high": 10.2,
+                    "low": 9.7,
+                    "close": 10.0,
+                    "pre_close": 8.0,
+                    "volume_shares": 1000,
+                    "turnover_cny": 10000.0,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHG:600111",
+                    "open": 10.8,
+                    "high": 11.2,
+                    "low": 10.7,
+                    "close": 11.0,
+                    "pre_close": None,
+                    "volume_shares": 1000,
+                    "turnover_cny": 11000.0,
+                    "source": "tushare",
+                },
             ]
         ),
         source="tushare",
@@ -3247,9 +3274,37 @@ def test_export_qlib_change_ex_div_fallback_and_first_valid_bar(tmp_path: Path) 
                     "adj_factor": adj_post,
                     "source": "tushare",
                 },
+                {
+                    "trade_date": dates[0],
+                    "instrument_id": "XSHG:600111",
+                    "adj_factor": adj_pre,
+                    "source": "tushare",
+                },
+                {
+                    "trade_date": dates[1],
+                    "instrument_id": "XSHG:600111",
+                    "adj_factor": adj_pre,
+                    "source": "tushare",
+                },
             ]
         ),
         source="tushare",
+    )
+    store.write_canonical(
+        "stock_basic",
+        pd.DataFrame(
+            [
+                {
+                    "instrument_id": "XSHG:600111",
+                    "symbol": "600111",
+                    "exchange": "XSHG",
+                    "board": "main",
+                    "list_status": "L",
+                    "list_date": dates[0],
+                    "delist_date": None,
+                }
+            ]
+        ),
     )
     _seed_layer1_qa(store, dates, status="pass")
 
@@ -3265,6 +3320,10 @@ def test_export_qlib_change_ex_div_fallback_and_first_valid_bar(tmp_path: Path) 
     assert math.isnan(float(sz_chg[1]))
     assert abs(float(sz_chg[2]) - 0.05) < 1e-6
     assert abs(float(sz_chg[3]) - 0.10) < 1e-6
+
+    _, ipo_chg = read_qlib_bin(out_full / "features" / "sh600111" / "change.day.bin")
+    assert math.isnan(float(ipo_chg[0]))
+    assert float(ipo_chg[1]) == pytest.approx(0.10, abs=1e-6)
 
     # Sub-range export [d2, d3]: d2 has missing pre_close, seamlessly looks back to d0 (< start)
     out_sub = tmp_path / "qlib_sub"
@@ -4971,6 +5030,184 @@ def test_non_empty_financial_pit_with_null_ann_date_blocks_without_mutating_outp
     assert _snapshot_tree_bytes(out_dir) == snapshot
 
 
+# ---------------------------------------------------------------------------
+# Phase 1.6 / T1.6.5 (Issue #83) — Unified open-session cutoff
+# ---------------------------------------------------------------------------
 
 
+def test_unified_export_freezes_last_open_date_for_financial_and_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    friday = date(2026, 7, 17)
+    saturday = date(2026, 7, 18)
+    sunday = date(2026, 7, 19)
+    calendar = TradingCalendar([friday])
+    store = DataStore(tmp_path / "shared_store")
+    store.write_canonical(
+        "trade_cal",
+        pd.DataFrame(
+            [
+                {"exchange": "XSHG", "trade_date": friday, "is_open": True},
+                {"exchange": "XSHG", "trade_date": saturday, "is_open": False},
+                {"exchange": "XSHG", "trade_date": sunday, "is_open": False},
+            ]
+        ),
+    )
+    store.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": friday,
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.0,
+                    "high": 10.8,
+                    "low": 9.9,
+                    "close": 10.5,
+                    "pre_close": 10.0,
+                    "volume_shares": 1_000_000,
+                    "turnover_cny": 10_500_000.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "adj_factor",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": friday,
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": 2.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "stock_basic",
+        pd.DataFrame(
+            [
+                {
+                    "instrument_id": "XSHG:600000",
+                    "symbol": "600000",
+                    "exchange": "XSHG",
+                    "board": "main",
+                    "list_status": "L",
+                    "list_date": date(2020, 1, 2),
+                    "delist_date": None,
+                }
+            ]
+        ),
+    )
+    store.write_canonical(
+        "financial_pit",
+        pd.DataFrame(
+            [
+                _make_fin_row(
+                    report_period=202601,
+                    ann_date=friday,
+                    field="roe_wa",
+                    metric_kind="ratio",
+                    value=0.10,
+                ),
+                _make_fin_row(
+                    report_period=202602,
+                    ann_date=sunday,
+                    field="roe_wa",
+                    metric_kind="ratio",
+                    value=0.20,
+                ),
+            ]
+        ),
+    )
+    _seed_layer1_qa(store, [friday], status="pass")
+    _seed_layer1_qa(store, [friday], status="pass", scope="financial_pit")
+
+    prepared_cutoffs: list[date] = []
+    gate_cutoffs: list[date] = []
+    original_prepare = qlib_export_module.prepare_qlib_financial_export
+    original_gate = qlib_export_module.enforce_financial_layer1_quality_gate
+
+    def record_prepare(*args: Any, **kwargs: Any) -> Any:
+        prepared_cutoffs.append(kwargs["as_of_date"])
+        return original_prepare(*args, **kwargs)
+
+    def record_gate(*args: Any, **kwargs: Any) -> Any:
+        gate_cutoffs.append(kwargs["resolved_end"])
+        return original_gate(*args, **kwargs)
+
+    monkeypatch.setattr(qlib_export_module, "prepare_qlib_financial_export", record_prepare)
+    monkeypatch.setattr(qlib_export_module, "enforce_financial_layer1_quality_gate", record_gate)
+
+    common_kwargs = {
+        "start": friday,
+        "universe_policy": _integration_policy(),
+        "calendar": calendar,
+        "now_fn": lambda: _INTEGRATION_NOW,
+        "ann_date_shift_sessions": 0,
+    }
+    out_friday = tmp_path / "out_friday"
+    out_sunday = tmp_path / "out_sunday"
+    result_friday = export_qlib(store, out_friday, end=friday, **common_kwargs)
+    result_sunday = export_qlib(store, out_sunday, end=sunday, **common_kwargs)
+
+    assert result_friday.manifest.end_date == friday
+    assert result_sunday.manifest.end_date == friday
+    assert prepared_cutoffs == [friday, friday]
+    assert gate_cutoffs == [friday, friday]
+    assert _snapshot_tree_bytes(out_sunday) == _snapshot_tree_bytes(out_friday)
+    assert result_friday.manifest.source_data_dir == str(store.root)
+    assert result_sunday.manifest.source_data_dir == str(store.root)
+    assert _query_pit_period(
+        out_sunday / "financial" / "sh600000", "roe_wa_q", 202602, sunday
+    ) is None
+
+    standalone = export_qlib_financial(
+        store,
+        tmp_path / "standalone_sunday",
+        as_of_date=sunday,
+        ann_date_shift_sessions=0,
+        calendar=calendar,
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert standalone.as_of_date == sunday
+    assert _query_pit_period(
+        standalone.financial_dir / "sh600000", "roe_wa_q", 202602, sunday
+    ) == pytest.approx(0.20)
+    sunday_records, _, _ = _read_pit_series(
+        standalone.financial_dir / "sh600000", "roe_wa_q"
+    )
+    assert (20260719, 202602) in [(d, period) for d, period, _, _ in sunday_records]
+
+    _seed_layer1_qa(
+        store,
+        [sunday],
+        status="blocked",
+        scope="financial_pit",
+        checked_at=_INTEGRATION_NOW + timedelta(days=1),
+    )
+    out_sunday_future_block = tmp_path / "out_sunday_future_block"
+    export_qlib(store, out_sunday_future_block, end=sunday, **common_kwargs)
+    assert gate_cutoffs[-1] == friday
+    assert _snapshot_tree_bytes(out_sunday_future_block) == _snapshot_tree_bytes(out_friday)
+
+
+def test_unified_export_closed_only_calendar_range_is_cfg_invalid(tmp_path: Path) -> None:
+    store = DataStore(tmp_path / "store")
+    out_dir = tmp_path / "out"
+    with pytest.raises(QuantError) as exc_info:
+        export_qlib(
+            store,
+            out_dir,
+            start=date(2026, 7, 18),
+            end=date(2026, 7, 19),
+            calendar=TradingCalendar([date(2026, 7, 17)]),
+        )
+    assert exc_info.value.code == CFG_INVALID
+    assert not out_dir.exists()
 

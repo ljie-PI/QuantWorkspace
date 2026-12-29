@@ -121,6 +121,7 @@ QLIB_FIELD_DEFINITIONS: Final[dict[str, dict[str, str]]] = {
         "unit": "decimal return",
         "adjustment": "adjustment_invariant",
         "formula": (
+            "NaN when stock_basic.list_date == trade_date; otherwise "
             "raw_close / raw_pre_close - 1 when raw_pre_close > 0 "
             "else tr_close / prev_valid_tr_close - 1 "
             "(NaN on first valid bar without pre_close or on suspended days)"
@@ -737,6 +738,7 @@ def export_qlib(
             ),
             details={"start": resolved_start.isoformat(), "end": resolved_end.isoformat()},
         )
+    resolved_end = cal_dates[-1]
     if len(cal_dates) > _MAX_FLOAT32_EXACT_INT:
         raise QuantError(
             code=CFG_INVALID,
@@ -1054,10 +1056,14 @@ def export_qlib(
             if turnover_cny is not None and turnover_cny >= 0.0:
                 field_arrays["vwap"][pos] = np.float32((turnover_cny / vol_shares) * adj_factor)
 
-            if raw_pre_close is not None and raw_pre_close > 0.0:
-                field_arrays["change"][pos] = np.float32(raw_close / raw_pre_close - 1.0)
-            elif prev_valid_tr_close is not None and prev_valid_tr_close > 0.0:
-                field_arrays["change"][pos] = np.float32(tr_close / prev_valid_tr_close - 1.0)
+            is_listing_day = (
+                inst_id in life_bounds and life_bounds[inst_id].list_date == td
+            )
+            if not is_listing_day:
+                if raw_pre_close is not None and raw_pre_close > 0.0:
+                    field_arrays["change"][pos] = np.float32(raw_close / raw_pre_close - 1.0)
+                elif prev_valid_tr_close is not None and prev_valid_tr_close > 0.0:
+                    field_arrays["change"][pos] = np.float32(tr_close / prev_valid_tr_close - 1.0)
             prev_valid_tr_close = tr_close
 
             limits = limit_lookup.get((inst_id, td))
