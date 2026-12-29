@@ -2420,6 +2420,7 @@ def test_cli_update_records_layer1_warning_and_clean_pass_in_run_meta(
     }
     warning_qlog = str(DataStore(data_dir).canonical_path("quality_log"))
     assert metas[0].artifacts.count(warning_qlog) == 1
+    assert set(metas[0].artifacts) == {str(data_dir), warning_qlog}
 
     store = DataStore(data_dir)
     logs = store.read_quality_log_records(trade_date=target_date, layer="layer1")

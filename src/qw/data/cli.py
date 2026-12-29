@@ -465,10 +465,10 @@ def _handle_update(
             qlog_path = store.canonical_path("quality_log")
             if qlog_path.is_file():
                 add_artifact(str(qlog_path))
-            for chk in l1.checks:
-                if chk.sample_uri:
-                    add_artifact(chk.sample_uri)
             if l1.status == "blocked":
+                for chk in l1.checks:
+                    if chk.sample_uri:
+                        add_artifact(chk.sample_uri)
                 failed_ids = [c.check_id for c in l1.checks if c.severity == "blocker"]
                 quality_records = store.read_quality_log_records(
                     trade_date=trade_d,
