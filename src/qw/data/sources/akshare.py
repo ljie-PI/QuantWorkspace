@@ -213,10 +213,10 @@ class AKShareSource:
         raise self._unsupported("daily_basic", "daily valuation metrics require tushare")
 
     def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
-        raise self._unsupported("stk_limit", "daily price limits require tushare or qmt_export")
+        raise self._unsupported("stk_limit", "daily price limits require tushare")
 
     def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
-        raise self._unsupported("suspend", "daily suspend list requires tushare or qmt_export")
+        raise self._unsupported("suspend", "daily suspend list requires tushare")
 
     # --- Financial PIT protocol methods (explicitly unsupported, ADR-0006) ---
 

@@ -9,7 +9,7 @@ QuantWorkspace 是一个**个人 A 股日频实盘（现金账户、纯多头、
 | 模块 | 目录 | 职责边界 |
 |---|---|---|
 | 核心契约 | `src/qw/core/` | 共享数据模型、配置加载、交易日历工具、结构化错误码与轻量运行日志 |
-| 数据底座 | `src/qw/data/` | 多源采集（Tushare 2,000 积分 + QMT 内置导出 + AKShare，可扩展）、原始归档、Parquet/DuckDB 存储、分层质检、历史 PIT 股票池、本地复权与 Qlib 单向导出 |
+| 数据底座 | `src/qw/data/` | 多源采集（Tushare 2,000 积分 + AKShare，可扩展）、原始归档、Parquet/DuckDB 存储、分层质检、历史 PIT 股票池、本地复权与 Qlib 单向导出 |
 | 研究桥接 | `src/qw/research/` | 标准 `signals.parquet` 契约加载、Purged/Embargo 切分校验、HAC 稳健统计与 5 元最低佣金资金敏感性诊断、原生 Qlib 工作流模板 |
 | 组合构建 | `src/qw/portfolio/` | 面向个人资金的可交易 Top-K（停牌锁仓、行业/单票上限、百股整手可买性）、可选轻量 CVXPY 优化、先卖后买持仓差额计算 |
 | 回测与账本 | `src/qw/backtest/` | 版本化 A 股规则库、含 5 元最低佣金的成本模型、未复权事件溯源账本、无前视保守日 bar 撮合器、原生 A 股日频回测引擎与双轨归因报告 |
@@ -29,7 +29,8 @@ QuantWorkspace 是一个**个人 A 股日频实盘（现金账户、纯多头、
 - **`metric_kind`（指标口径）**：财报指标的会计与复权语义分类，取值为 `flow_ytd`（年初至今累计流量，如利润表/现金流量表项）、`stock_point`（期末时点存量，如资产负债表项）、`ratio`（无量纲小数比率，如 ROE/毛利率）或 `per_share_raw`（未复权每股指标，禁止直接除以复权价）。
 - **`signals.parquet`**：研究层与下游组合/回测/实盘之间的唯一信号契约表，必含 `decision_date`、`instrument_id`、`score`、`model_version`、`signal_id`。
 - **`AccountSnapshot`**：账户在某一时点的真实资金、冻结资金、持仓股数、`sellable_shares`（T+1 可卖量）、`today_bought`、应收分红与净值（NAV）。
-- **`TargetFilePackage`**：主系统与券商托管薄策略（QMT 内置 / PTrade）共享的不可变目标仓位包，含 `package_id`、有效时间窗、`execution_policy` 与 `content_sha256`，采用临时文件 + `fsync` + `os.replace` + `.fin` 原子落盘。
+- **`TargetFilePackage`**：主系统与券商托管薄策略（QMT 内置 / PTrade）共享的不可变目标仓位包，含 `package_id`、有效时间窗、`execution_policy` 与 `content_sha256`，采用临时文件 + `fsync` + `os.replace` + `qw.core.atomic_package` 定义的 `.fin` 原子落盘契约（共享 `FinMarker` 与 sha256 校验）。
+- **模拟盘行情与盘前状态降级**：模拟盘实时价格使用 AKShare 实时快照；AKShare 不提供权威的盘前涨跌停价与停牌状态，因此在接入独立权威数据源前，盘前涨跌停/停牌校验必须处于降级/人工确认模式，禁止将其当作权威交易所状态。QMT 仅保留 Phase 4 目标文件实盘跟随设计，不再承担行情采集。
 - **Kill Switch**：异常保护开关（账实不平、数据质检阻断、行情/心跳超时时触发），暂停下发新目标包，必须人工排查后显式解除。
 
 ## 3. 不可妥协的工程不变量

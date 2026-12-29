@@ -1,6 +1,6 @@
 # ADR-0003: 多源数据架构（Tushare 2,000 积分 + QMT 内置导出 + AKShare）、原价/复权分离与分层质检
 
-- 状态：已采纳（2026-12-28；补充 QMT 内置行情导出模块）
+- 状态：已采纳（2026-12-28；补充 QMT 内置行情导出模块）；修订于 2026-12-29（移除 QMT 行情采集，见文末 Amendment，原决策保留作历史）
 
 ## 背景
 
@@ -28,3 +28,15 @@ Qlib 官方 A 股数据长期断更，且个人实盘常面临单一免费/低�
 
 - **正面**：兼顾低成本（2,000 积分 + 券商自带 QMT 行情 + 免费 AKShare）、全历史无幸存者偏差、盘后校验零反爬且与实盘柜台口径一致、零 `xtquant` 依赖。
 - **权衡**：QMT 导出依赖本地 Windows QMT 客户端开启；未开机时系统可平滑降级至 AKShare 快照校验。
+
+## Amendment (2026-12-29): QMT market-data ingestion removed
+
+> 本节显式修订上文决策；上文原决策与背景保留，作为决策历史，不再作为实现指令。
+
+- **移除 QMT 行情采集**：删除 `qmt_export.py`、`qmt_exporter_script.py` 及 QMT 行情采集路由/配置/测试；`qw data probe` 与 `config/capabilities.yaml` 不再包含 `qmt_export` 数据源。当前内建行情采集仅保留 **Tushare Pro（2,000 积分） + AKShare**。
+- **保留 Phase 4 目标文件实盘设计**：ADR-0005 的 QMT 内置目标文件跟随与实际执行（`qmt_target_follower.py` / `ptrade_target_follower.py`）不受影响；`QUANT_QMT_EXPORT_DIR` 仅作为 Phase 4 文件跟随后续配置的独立关注点，行情采集侧若检测到该环境变量会显式告警并忽略。
+- **共享 `.fin` 原子契约迁入中性核心**：原 `qmt_export.py` 中的 `FinMarker`、`sha256` 校验、`verify_fin_and_read_bytes` 及原子写出工具迁移至 `qw.core.atomic_package`，继续为 Phase 4 目标包/快照服务。`producer="qmt_exporter"` 仅为校验历史遗留包而保留兼容，新写入使用 `quant_live` / `qmt_follower`；不保留 QMT 行情适配器类或 `QmtMeta`。
+- **当前默认路由**：`daily` fallback / `daily_verify` 为 `[akshare]`；`stk_limit` 与 `suspend` primary `tushare`、fallback `[]`，保留既有 `missing_policy`。被跳过或显式失败的 `stk_limit`/`suspend` 同步断点会在对应交易日的 Layer 1 质检中产生 warning（不影响 blocker 优先级，也不因空 suspend 表误报）。
+- **AKShare 能力边界与降级要求**：AKShare 作为盘后全市场快照校验源与模拟盘实时价格源；**AKShare 不提供权威的盘前涨跌停价或停牌状态**。在接入独立权威数据源前，模拟盘/盘前的涨跌停与停牌校验必须处于降级/人工确认模式，不得假装存在 QMT 行情馈送。
+- **配置迁移**：旧 `sources.yaml` 顶层 `qmt_export:` 块会被显式 warning 忽略；任何数据集 `primary` / `fallback` / `daily_verify` 仍写 `qmt_export` 会在配置加载时以 `CFG_INVALID` 失败，并在错误中指明数据集/字段及替代项 `tushare` / `akshare`。
+- **分层质检调整**：Layer 1 均价检查继续作为通用单位换算/均价合理性校验；Layer 2 使用配置的 `daily_verify`（默认 `[akshare]`）做盘后快照对账；Layer 3 对异常标的按配置 fallback 调 AKShare 等备源复核。

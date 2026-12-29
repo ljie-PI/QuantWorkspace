@@ -14,7 +14,7 @@ Qlib 擅长因子表达式（Alpha158/360）与 ML 模型训练，但在个人 A
 QuantWorkspace 与 Qlib 采用**上游单向文件契约解耦**：
 
 ```text
-[QuantWorkspace data/] Tushare(2000积分) + QMT 内置导出 + AKShare → Parquet/DuckDB (唯一真相源)
+[QuantWorkspace data/] Tushare(2000积分) + AKShare → Parquet/DuckDB (唯一真相源)
         │
         ├── qw data export-qlib ──▶ [独立 Qlib 研究环境：因子 / 模型训练]
         │                                             │
