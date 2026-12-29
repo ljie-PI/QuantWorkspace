@@ -34,7 +34,6 @@ from qw.data.sources._common import redact_token
 from qw.data.sources.akshare import AKShareSource
 from qw.data.sources.base import DataSource
 from qw.data.sources.probe import run_probe
-from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.sources.tushare import TushareSource
 from qw.data.store import DataStore
 from qw.data.sync import DataSyncer
@@ -145,17 +144,15 @@ def _build_universe_policy(args: argparse.Namespace) -> UniversePolicy:
 def build_default_sources(
     sources_config: SourcesConfig,
     runtime_paths: RuntimePathsConfig,
-    *,
-    now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, DataSource]:
-    """Instantiate default production DataSource adapters (tushare, qmt_export, akshare)."""
+    """Instantiate default production DataSource adapters (tushare, akshare).
+
+    ``runtime_paths`` is accepted only to match the public ``SourceFactory`` signature;
+    built-in network adapters no longer read local runtime directories.
+    """
+    del runtime_paths
     return {
         "tushare": TushareSource(config=sources_config.tushare),
-        "qmt_export": QmtExportDataSource(
-            config=sources_config.qmt_export,
-            export_dir=runtime_paths.qmt_export_dir,
-            clock=now_fn,
-        ),
         "akshare": AKShareSource(),
     }
 
@@ -174,7 +171,7 @@ def _load_config_and_paths(
     sources_config_path: Path,
 ) -> tuple[SourcesConfig, RuntimePathsConfig]:
     sources_cfg = load_sources_config(sources_config_path)
-    runtime_paths = load_runtime_paths(qmt_export_dir_env=sources_cfg.qmt_export.export_dir_env)
+    runtime_paths = load_runtime_paths()
     return sources_cfg, runtime_paths
 
 
@@ -183,18 +180,16 @@ def _resolve_sources(
     runtime_paths: RuntimePathsConfig,
     *,
     source_factory: SourceFactory | None,
-    now_fn: Callable[[], datetime] | None,
 ) -> Mapping[str, DataSource]:
     if source_factory is not None:
         return source_factory(sources_cfg, runtime_paths)
-    return build_default_sources(sources_cfg, runtime_paths, now_fn=now_fn)
+    return build_default_sources(sources_cfg, runtime_paths)
 
 
 def _bootstrap_store_and_sources(
     args: argparse.Namespace,
     *,
     source_factory: SourceFactory | None,
-    now_fn: Callable[[], datetime] | None,
 ) -> tuple[SourcesConfig, DataStore, Mapping[str, DataSource]]:
     sources_cfg, runtime_paths = _load_config_and_paths(Path(args.sources_config))
     data_dir = _resolve_data_dir(args, runtime_paths)
@@ -202,7 +197,6 @@ def _bootstrap_store_and_sources(
         sources_cfg,
         runtime_paths,
         source_factory=source_factory,
-        now_fn=now_fn,
     )
     store = DataStore(data_dir, sources_config=sources_cfg)
     return sources_cfg, store, sources
@@ -256,7 +250,6 @@ def _handle_probe(
     args: argparse.Namespace,
     *,
     source_factory: SourceFactory | None,
-    now_fn: Callable[[], datetime] | None,
 ) -> int:
     sources_cfg_path = Path(args.sources_config)
     output_path = Path(args.output)
@@ -273,7 +266,6 @@ def _handle_probe(
             sources_cfg,
             runtime_paths,
             source_factory=source_factory,
-            now_fn=now_fn,
         )
         manifest = run_probe(
             sources,
@@ -309,6 +301,7 @@ def _handle_sync(
     datasets = _parse_str_list(args.datasets)
     index_ids = _parse_str_list(args.index_ids) or []
     instruments = _parse_str_list(args.instruments)
+    layer1_quality: list[dict[str, Any]] = []
     params: dict[str, Any] = {
         "start": args.start,
         "end": args.end,
@@ -319,6 +312,7 @@ def _handle_sync(
         "fill_fallback": bool(args.fill_fallback),
         "skip_quality": bool(args.skip_quality),
         "sources_config": str(Path(args.sources_config)),
+        "layer1_quality": layer1_quality,
     }
 
     def _run(add_artifact: ArtifactRegistrar) -> None:
@@ -327,7 +321,6 @@ def _handle_sync(
         sources_cfg, store, sources = _bootstrap_store_and_sources(
             args,
             source_factory=source_factory,
-            now_fn=now_fn,
         )
         syncer = DataSyncer(store, sources, sources_cfg)
         sync_report = syncer.sync(
@@ -356,12 +349,28 @@ def _handle_sync(
             )
             for td in cal.range(start_d, end_d):
                 l1 = checker.run_layer1(td, raise_on_blocker=False, persist_log=True)
+                layer1_quality.append(
+                    {
+                        "trade_date": l1.trade_date.isoformat(),
+                        "layer": l1.layer,
+                        "scope": l1.scope,
+                        "status": l1.status,
+                        "warning_count": l1.warning_count,
+                        "blocker_count": l1.blocker_count,
+                    }
+                )
+                print(f"qw data sync {td.isoformat()}:")
+                print(_format_quality_summary(l1))
                 if l1.status == "blocked":
                     blocked_dates.append(td.isoformat())
                     for chk in l1.checks:
                         if chk.sample_uri:
                             last_report_uri = chk.sample_uri
                             add_artifact(chk.sample_uri)
+
+        qlog_path = store.canonical_path("quality_log")
+        if layer1_quality and qlog_path.is_file():
+            add_artifact(str(qlog_path))
 
         if blocked_dates:
             raise QuantError(
@@ -400,6 +409,7 @@ def _handle_update(
     datasets = _parse_str_list(args.datasets)
     index_ids = _parse_str_list(args.index_ids) or []
     instruments = _parse_str_list(args.instruments)
+    layer1_quality: dict[str, Any] = {}
     params: dict[str, Any] = {
         "date": args.date,
         "refresh_metadata": bool(args.refresh_metadata),
@@ -409,6 +419,7 @@ def _handle_update(
         "fill_fallback": bool(args.fill_fallback),
         "skip_quality": bool(args.skip_quality),
         "sources_config": str(Path(args.sources_config)),
+        "layer1_quality": layer1_quality,
     }
 
     def _run(add_artifact: ArtifactRegistrar) -> None:
@@ -416,7 +427,6 @@ def _handle_update(
         sources_cfg, store, sources = _bootstrap_store_and_sources(
             args,
             source_factory=source_factory,
-            now_fn=now_fn,
         )
         syncer = DataSyncer(store, sources, sources_cfg)
         upd_report = syncer.update(
@@ -441,7 +451,47 @@ def _handle_update(
                 sources_config=sources_cfg,
                 now_fn=now_fn,
             )
-            checker.run_layer1(trade_d, raise_on_blocker=True, persist_log=True)
+            l1 = checker.run_layer1(trade_d, raise_on_blocker=False, persist_log=True)
+            layer1_quality.update(
+                {
+                    "trade_date": l1.trade_date.isoformat(),
+                    "layer": l1.layer,
+                    "scope": l1.scope,
+                    "status": l1.status,
+                    "warning_count": l1.warning_count,
+                    "blocker_count": l1.blocker_count,
+                }
+            )
+            qlog_path = store.canonical_path("quality_log")
+            if qlog_path.is_file():
+                add_artifact(str(qlog_path))
+            if l1.status == "blocked":
+                for chk in l1.checks:
+                    if chk.sample_uri:
+                        add_artifact(chk.sample_uri)
+                failed_ids = [c.check_id for c in l1.checks if c.severity == "blocker"]
+                quality_records = store.read_quality_log_records(
+                    trade_date=trade_d,
+                    layer="layer1",
+                    scope=l1.scope,
+                    latest_only=True,
+                )
+                report_uri = quality_records[0].report_uri if quality_records else None
+                raise QuantError(
+                    code=DATA_QUALITY_BLOCKER,
+                    message=(
+                        f"Layer 1 quality check blocked for {trade_d.isoformat()}: "
+                        f"{l1.blocker_count} blocker(s) ({', '.join(failed_ids)})"
+                    ),
+                    details={
+                        "trade_date": trade_d.isoformat(),
+                        "blocker_count": l1.blocker_count,
+                        "failed_checks": failed_ids,
+                        "report_uri": report_uri,
+                    },
+                )
+            print(f"qw data update {trade_d.isoformat()}:")
+            print(_format_quality_summary(l1))
 
         print(
             f"qw data update: {trade_d.isoformat()} "
@@ -488,7 +538,6 @@ def _handle_check(
         sources_cfg, store, sources = _bootstrap_store_and_sources(
             args,
             source_factory=source_factory,
-            now_fn=now_fn,
         )
         checker = DataQualityChecker(
             store,
@@ -711,7 +760,7 @@ def register_data_subcommands(
     # 1. qw data probe
     probe_parser = data_subparsers.add_parser(
         "probe",
-        help="Probe data source permissions (tushare, qmt_export, akshare) into capabilities.yaml",
+        help="Probe data source permissions (tushare, akshare) into capabilities.yaml",
     )
     probe_parser.add_argument(
         "--output",
@@ -725,7 +774,7 @@ def register_data_subcommands(
     )
     _add_common_storage_args(probe_parser, include_sources_config=True, include_data_dir=False)
     probe_parser.set_defaults(
-        handler=lambda a: _handle_probe(a, source_factory=source_factory, now_fn=now_fn)
+        handler=lambda a: _handle_probe(a, source_factory=source_factory)
     )
 
     # 2. qw data sync
@@ -820,7 +869,7 @@ def register_data_subcommands(
     # 4. qw data check
     check_parser = data_subparsers.add_parser(
         "check",
-        help="Run Layer 1/2/3 data quality checks (prioritizing qmt_export, fallback akshare)",
+        help="Run Layer 1/2/3 data quality checks (daily_verify defaults to akshare)",
     )
     check_parser.add_argument("--date", required=True, help="Trade date (YYYY-MM-DD)")
     check_parser.add_argument(

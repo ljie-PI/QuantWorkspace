@@ -15,13 +15,6 @@ providers:
       index_daily: {status: untested}
       industry_map: {status: untested}
       financial_pit: {status: untested}
-  qmt_export:
-    sdk_version: null
-    datasets:
-      daily: {status: untested}
-      stk_limit: {status: untested}
-      suspend: {status: untested}
-      market_spot: {status: untested}
   akshare:
     sdk_version: null
     datasets:

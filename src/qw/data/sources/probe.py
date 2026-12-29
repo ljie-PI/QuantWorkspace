@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from collections.abc import Mapping, Sequence
@@ -17,6 +18,8 @@ from qw.core.models import CapabilitiesManifest, EndpointCapability, ProviderCap
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data.sources._common import redact_token
 from qw.data.sources.base import DataSource
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _iter_named_sources(
@@ -143,6 +146,11 @@ def run_probe(
     base_manifest: CapabilitiesManifest | None = None
     if preserve_existing and target.is_file():
         base_manifest = load_capabilities_manifest(target)
+        if base_manifest.providers.pop("qmt_export", None) is not None:
+            _LOGGER.warning(
+                "Removed legacy qmt_export provider during capabilities migration; "
+                "QMT market ingestion is no longer supported"
+            )
     manifest = probe_sources(sources, base_manifest=base_manifest)
     write_capabilities_manifest(manifest, target)
     return manifest

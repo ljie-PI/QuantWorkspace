@@ -11,11 +11,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from qw.core.config import load_sources_config
+from qw.core.config import DatasetRouteConfig, SourcesConfig, load_sources_config
 from qw.core.errors import (
     CFG_INVALID,
     DATA_QUALITY_BLOCKER,
     DATA_SPOT_MISMATCH,
+    SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
     QuantError,
@@ -31,7 +32,6 @@ from qw.data.quality import (
     run_layer3,
 )
 from qw.data.sources.base import DataSource
-from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.store import CANONICAL_SPECS, DataStore
 
 
@@ -90,6 +90,22 @@ class TestAvailabilityRules:
         with pytest.raises(QuantError) as exc_info:
             compute_availability(td, naive_checked)
         assert exc_info.value.code == CFG_INVALID
+
+
+def _sources_config_with_routes(
+    *,
+    daily_verify: tuple[str, ...] = ("akshare",),
+    daily_fallback: tuple[str, ...] = ("akshare",),
+) -> SourcesConfig:
+    """Clone the repo sources config with explicit daily verify/fallback provider names."""
+    base = load_sources_config()
+    datasets = dict(base.datasets)
+    datasets["daily"] = DatasetRouteConfig(
+        primary="tushare",
+        fallback=list(daily_fallback),
+        daily_verify=list(daily_verify),
+    )
+    return base.model_copy(update={"datasets": datasets})
 
 
 def _make_clean_daily_rows(
@@ -738,6 +754,190 @@ class TestLayer1HardQualityChecks:
         assert cal_check.severity == "blocker"
 
 
+class TestLayer1CheckpointAvailability:
+    """Seam 2b: source-agnostic Layer 1 visibility for skipped/failed limit/suspend sync."""
+
+    @pytest.mark.parametrize("status", ["skipped", "failed"])
+    def test_skipped_or_failed_limit_suspend_checkpoints_warn_and_persist_quality_log(
+        self, tmp_path: Path, status: str
+    ) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        store.write_canonical("daily", _make_clean_daily_rows(td, count=5))
+        store.record_checkpoint(
+            "stk_limit",
+            td.isoformat(),
+            status=status,  # type: ignore[arg-type]
+            source=None,
+            row_count=0,
+            note="missing_policy=derive_in_backtest; tushare: [SOURCE_AUTH_FAILED] needs 5000 pts",
+        )
+        store.record_checkpoint(
+            "suspend",
+            td.isoformat(),
+            status=status,  # type: ignore[arg-type]
+            source=None,
+            row_count=0,
+            note="missing_policy=infer_missing_bar; tushare: [SOURCE_AUTH_FAILED] needs 5000 pts",
+        )
+        clock = datetime(2026, 7, 6, 15, 40, 0, tzinfo=SHANGHAI_TZ)
+        report = run_layer1(
+            store,
+            td,
+            sources_config=load_sources_config(),
+            now_fn=lambda: clock,
+        )
+        assert report.status == "warning"
+        assert report.blocker_count == 0
+        assert report.warning_count == 2
+
+        lim_check = next(
+            c for c in report.checks if c.check_id == "layer1_stk_limit_availability"
+        )
+        sus_check = next(
+            c for c in report.checks if c.check_id == "layer1_suspend_availability"
+        )
+        for check, dataset in ((lim_check, "stk_limit"), (sus_check, "suspend")):
+            assert check.severity == "warning"
+            assert check.affected_count == 5
+            assert dataset in check.message
+            assert status in check.message
+            assert "SOURCE_AUTH_FAILED" in check.message
+            assert check.sample_uri is not None
+            sample_df = pd.read_csv(Path(check.sample_uri))
+            row = sample_df.iloc[0]
+            assert row["dataset"] == dataset
+            assert row["status"] == status
+            assert row["checkpoint_key"] == td.isoformat()
+            assert int(row["active_instrument_count"]) == 5
+            assert "SOURCE_AUTH_FAILED" in str(row["reason"])
+
+        logs = store.read_quality_log_records(trade_date=td, layer="layer1")
+        assert len(logs) == 1
+        assert logs[0].status == "warning"
+        assert logs[0].blocker_count == 0
+        assert logs[0].warning_count == 2
+
+    def test_completed_zero_row_suspend_is_legitimate_no_false_warning(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        store.write_canonical("daily", _make_clean_daily_rows(td, count=5))
+        store.record_checkpoint(
+            "stk_limit",
+            td.isoformat(),
+            status="completed",
+            source="tushare",
+            row_count=5,
+        )
+        store.record_checkpoint(
+            "suspend",
+            td.isoformat(),
+            status="completed",
+            source="tushare",
+            row_count=0,
+        )
+        report = run_layer1(
+            store,
+            td,
+            sources_config=load_sources_config(),
+            now_fn=lambda: datetime(2026, 7, 6, 15, 40, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "pass"
+        assert report.warning_count == 0
+        sus_check = next(
+            c for c in report.checks if c.check_id == "layer1_suspend_availability"
+        )
+        assert sus_check.severity == "pass"
+        assert "row_count=0" in sus_check.message
+        logs = store.read_quality_log_records(trade_date=td, layer="layer1")
+        assert len(logs) == 1
+        assert logs[0].status == "pass"
+        assert logs[0].warning_count == 0
+
+    def test_normal_populated_limit_and_suspend_tables_pass_availability(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        store.write_canonical("daily", _make_clean_daily_rows(td, count=3))
+        store.write_canonical(
+            "stk_limit",
+            pd.DataFrame(
+                {
+                    "trade_date": [td, td, td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600002"],
+                    "up_limit": [11.0, 11.55, 12.1],
+                    "down_limit": [9.0, 9.45, 9.9],
+                    "source": ["tushare"] * 3,
+                }
+            ),
+        )
+        store.write_canonical(
+            "suspend",
+            pd.DataFrame(
+                {
+                    "trade_date": [td],
+                    "instrument_id": ["XSHE:000001"],
+                    "suspend_type": ["S"],
+                    "source": ["tushare"],
+                }
+            ),
+        )
+        store.record_checkpoint(
+            "stk_limit", td.isoformat(), status="completed", source="tushare", row_count=3
+        )
+        store.record_checkpoint(
+            "suspend", td.isoformat(), status="completed", source="tushare", row_count=1
+        )
+        report = run_layer1(
+            store,
+            td,
+            sources_config=load_sources_config(),
+            now_fn=lambda: datetime(2026, 7, 6, 15, 40, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "pass"
+        assert report.warning_count == 0
+        assert all(
+            c.severity != "warning"
+            for c in report.checks
+            if c.check_id.endswith("_availability")
+        )
+
+    def test_blocker_precedence_unchanged_when_availability_warning_also_present(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        bad_daily = _make_clean_daily_rows(td, count=3)
+        bad_daily.loc[0, "high"] = float(bad_daily.loc[0, "close"]) - 0.5
+        store.write_canonical("daily", bad_daily)
+        store.record_checkpoint(
+            "stk_limit",
+            td.isoformat(),
+            status="skipped",
+            source=None,
+            row_count=0,
+            note="missing_policy=derive_in_backtest",
+        )
+        report = run_layer1(
+            store,
+            td,
+            sources_config=load_sources_config(),
+            now_fn=lambda: datetime(2026, 7, 6, 15, 40, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "blocked"
+        assert report.blocker_count >= 1
+        assert report.warning_count >= 1
+        warn_check = next(
+            c for c in report.checks if c.check_id == "layer1_stk_limit_availability"
+        )
+        assert warn_check.severity == "warning"
+        logs = store.read_quality_log_records(trade_date=td, layer="layer1")
+        assert logs[-1].status == "blocked"
+
+
 class _FakeVerifySource:
     """Offline fake implementing the DataSource protocol for Layer 2 & Layer 3 tests."""
 
@@ -748,6 +948,7 @@ class _FakeVerifySource:
         spot_df: pd.DataFrame | None = None,
         spot_error: Exception | None = None,
         daily_by_symbol: dict[str, pd.DataFrame] | None = None,
+        symbol_error: Exception | None = None,
         adj_by_date: dict[date, pd.DataFrame] | None = None,
         adj_error: Exception | None = None,
     ) -> None:
@@ -755,6 +956,7 @@ class _FakeVerifySource:
         self._spot_df = spot_df
         self._spot_error = spot_error
         self._daily_by_symbol = daily_by_symbol or {}
+        self._symbol_error = symbol_error
         self._adj_by_date = adj_by_date
         self._adj_error = adj_error
         self.spot_calls: int = 0
@@ -783,6 +985,8 @@ class _FakeVerifySource:
         self, instrument_id: str, start: date, end: date
     ) -> pd.DataFrame:
         self.symbol_daily_queries.append(instrument_id)
+        if self._symbol_error is not None:
+            raise self._symbol_error
         df = self._daily_by_symbol.get(instrument_id)
         if df is None or df.empty:
             return pd.DataFrame(
@@ -857,29 +1061,32 @@ class _FakeVerifySource:
 
 
 class TestLayer2SpotReconciliation:
-    """Seam 3: Layer 2 post-close snapshot light reconciliation (qmt_export -> akshare)."""
+    """Seam 3: Layer 2 post-close snapshot light reconciliation (multi-source fallback)."""
 
-    def test_qmt_export_primary_used_first_without_calling_akshare(
+    def test_primary_verify_source_used_first_without_calling_fallback(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
-        sources_cfg = load_sources_config()
+        sources_cfg = _sources_config_with_routes(
+            daily_verify=("fake_primary", "fake_secondary")
+        )
         td = date(2026, 7, 6)
         canonical_df = _make_clean_daily_rows(td, count=4)
         store.write_canonical("daily", canonical_df)
 
-        qmt_df = canonical_df.copy()
-        qmt_df["source"] = "qmt_export"
-        qmt_src = _FakeVerifySource("qmt_export", spot_df=qmt_df)
-        ak_src = _FakeVerifySource("akshare", spot_df=canonical_df.assign(source="akshare"))
-        assert isinstance(qmt_src, DataSource)
-        assert isinstance(ak_src, DataSource)
+        primary_df = canonical_df.assign(source="fake_primary")
+        primary_src = _FakeVerifySource("fake_primary", spot_df=primary_df)
+        secondary_src = _FakeVerifySource(
+            "fake_secondary", spot_df=canonical_df.assign(source="fake_secondary")
+        )
+        assert isinstance(primary_src, DataSource)
+        assert isinstance(secondary_src, DataSource)
 
         clock = datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ)
         report = run_layer2(
             store,
             td,
-            sources={"qmt_export": qmt_src, "akshare": ak_src},
+            sources={"fake_primary": primary_src, "fake_secondary": secondary_src},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
@@ -887,8 +1094,8 @@ class TestLayer2SpotReconciliation:
         assert report.status == "pass"
         assert report.blocker_count == 0
         assert report.warning_count == 0
-        assert qmt_src.spot_calls == 1
-        assert ak_src.spot_calls == 0
+        assert primary_src.spot_calls == 1
+        assert secondary_src.spot_calls == 0
 
         logs = store.read_quality_log_records(trade_date=td, layer="layer2")
         assert len(logs) == 1
@@ -896,76 +1103,96 @@ class TestLayer2SpotReconciliation:
         assert logs[0].availability_basis == "observed"
         assert logs[0].available_at == clock
 
-    def test_falls_back_to_akshare_when_qmt_empty_unsupported_or_unregistered(
+    def test_falls_back_on_empty_unsupported_unregistered_stale_or_not_ready(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
-        sources_cfg = load_sources_config()
+        sources_cfg = _sources_config_with_routes(
+            daily_verify=("fake_primary", "fake_secondary")
+        )
         td = date(2026, 7, 6)
         canonical_df = _make_clean_daily_rows(td, count=3)
         store.write_canonical("daily", canonical_df)
-        ak_df = canonical_df.assign(source="akshare")
+        secondary_df = canonical_df.assign(source="fake_secondary")
         clock = datetime(2026, 7, 6, 15, 40, 0, tzinfo=SHANGHAI_TZ)
 
-        # Mode A: qmt_export returns empty DataFrame (e.g. QMT terminal offline)
-        qmt_empty = _FakeVerifySource("qmt_export", spot_df=None)
-        ak_a = _FakeVerifySource("akshare", spot_df=ak_df)
+        # Mode A: primary returns empty DataFrame
+        primary_empty = _FakeVerifySource("fake_primary", spot_df=None)
+        secondary_a = _FakeVerifySource("fake_secondary", spot_df=secondary_df)
         r_a = run_layer2(
             store,
             td,
-            sources={"qmt_export": qmt_empty, "akshare": ak_a},
+            sources={"fake_primary": primary_empty, "fake_secondary": secondary_a},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
         assert r_a.status == "pass"
-        assert qmt_empty.spot_calls == 1
-        assert ak_a.spot_calls == 1
+        assert primary_empty.spot_calls == 1
+        assert secondary_a.spot_calls == 1
 
-        # Mode B: qmt_export raises SOURCE_UNSUPPORTED
-        qmt_err = _FakeVerifySource(
-            "qmt_export",
+        # Mode B: primary raises SOURCE_UNSUPPORTED
+        primary_err = _FakeVerifySource(
+            "fake_primary",
             spot_error=QuantError(code=SOURCE_UNSUPPORTED, message="offline"),
         )
-        ak_b = _FakeVerifySource("akshare", spot_df=ak_df)
+        secondary_b = _FakeVerifySource("fake_secondary", spot_df=secondary_df)
         r_b = run_layer2(
             store,
             td,
-            sources={"qmt_export": qmt_err, "akshare": ak_b},
+            sources={"fake_primary": primary_err, "fake_secondary": secondary_b},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
         assert r_b.status == "pass"
-        assert qmt_err.spot_calls == 1
-        assert ak_b.spot_calls == 1
+        assert primary_err.spot_calls == 1
+        assert secondary_b.spot_calls == 1
 
-        # Mode C: qmt_export not registered at all
-        ak_c = _FakeVerifySource("akshare", spot_df=ak_df)
+        # Mode C: primary not registered at all
+        secondary_c = _FakeVerifySource("fake_secondary", spot_df=secondary_df)
         r_c = run_layer2(
             store,
             td,
-            sources={"akshare": ak_c},
+            sources={"fake_secondary": secondary_c},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
         assert r_c.status == "pass"
-        assert ak_c.spot_calls == 1
+        assert secondary_c.spot_calls == 1
 
-        # Mode D: qmt_export only has yesterday's snapshot (wrong trade_date)
-        stale_qmt_df = canonical_df.assign(
-            trade_date=date(2026, 7, 3), source="qmt_export"
-        )
-        qmt_stale = _FakeVerifySource("qmt_export", spot_df=stale_qmt_df)
-        ak_d = _FakeVerifySource("akshare", spot_df=ak_df)
+        # Mode D: primary only has yesterday's snapshot (stale/wrong trade_date)
+        stale_df = canonical_df.assign(trade_date=date(2026, 7, 3), source="fake_primary")
+        primary_stale = _FakeVerifySource("fake_primary", spot_df=stale_df)
+        secondary_d = _FakeVerifySource("fake_secondary", spot_df=secondary_df)
         r_d = run_layer2(
             store,
             td,
-            sources={"qmt_export": qmt_stale, "akshare": ak_d},
+            sources={"fake_primary": primary_stale, "fake_secondary": secondary_d},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
         assert r_d.status == "pass"
-        assert qmt_stale.spot_calls == 1
-        assert ak_d.spot_calls == 1
+        assert primary_stale.spot_calls == 1
+        assert secondary_d.spot_calls == 1
+
+        # Mode E: primary raises SOURCE_DATA_NOT_READY
+        primary_not_ready = _FakeVerifySource(
+            "fake_primary",
+            spot_error=QuantError(code=SOURCE_DATA_NOT_READY, message="not finalized"),
+        )
+        secondary_e = _FakeVerifySource("fake_secondary", spot_df=secondary_df)
+        r_e = run_layer2(
+            store,
+            td,
+            sources={
+                "fake_primary": primary_not_ready,
+                "fake_secondary": secondary_e,
+            },
+            sources_config=sources_cfg,
+            now_fn=lambda: clock,
+        )
+        assert r_e.status == "pass"
+        assert primary_not_ready.spot_calls == 1
+        assert secondary_e.spot_calls == 1
 
     def test_close_mismatch_0_02_cny_writes_diff_report_and_raises_spot_mismatch(
         self, tmp_path: Path
@@ -1043,7 +1270,7 @@ class TestLayer2SpotReconciliation:
         canonical_df.loc[2, "turnover_cny"] = 10_000_000.0
         store.write_canonical("daily", canonical_df)
 
-        spot_df = canonical_df.assign(source="qmt_export")
+        spot_df = canonical_df.assign(source="akshare")
         spot_df.loc[0, "turnover_cny"] = 5_800.0
         spot_df.loc[1, "turnover_cny"] = 100_050_000.0
         spot_df.loc[2, "turnover_cny"] = 10_050_000.0
@@ -1051,7 +1278,7 @@ class TestLayer2SpotReconciliation:
         report = run_layer2(
             store,
             td,
-            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=spot_df)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=spot_df)},
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
         )
@@ -1068,7 +1295,9 @@ class TestLayer2SpotReconciliation:
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
-        sources_cfg = load_sources_config()
+        sources_cfg = _sources_config_with_routes(
+            daily_verify=("fake_primary", "fake_secondary")
+        )
         td = date(2026, 7, 6)
         store.write_canonical("daily", _make_clean_daily_rows(td, count=3))
 
@@ -1076,9 +1305,9 @@ class TestLayer2SpotReconciliation:
             store,
             td,
             sources={
-                "qmt_export": _FakeVerifySource("qmt_export", spot_df=None),
-                "akshare": _FakeVerifySource(
-                    "akshare",
+                "fake_primary": _FakeVerifySource("fake_primary", spot_df=None),
+                "fake_secondary": _FakeVerifySource(
+                    "fake_secondary",
                     spot_error=QuantError(code=SOURCE_UNSUPPORTED, message="down"),
                 ),
             },
@@ -1094,32 +1323,36 @@ class TestLayer2SpotReconciliation:
         assert len(logs) == 1
         assert logs[0].status == "warning"
 
-    def test_qmt_data_quality_blocker_propagates_without_silent_fallback(
+    def test_data_quality_blocker_propagates_without_silent_fallback(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
-        sources_cfg = load_sources_config()
+        sources_cfg = _sources_config_with_routes(
+            daily_verify=("fake_primary", "fake_secondary")
+        )
         td = date(2026, 7, 6)
         canonical_df = _make_clean_daily_rows(td, count=3)
         store.write_canonical("daily", canonical_df)
 
-        qmt_tampered = _FakeVerifySource(
-            "qmt_export",
+        tampered = _FakeVerifySource(
+            "fake_primary",
             spot_error=QuantError(code=DATA_QUALITY_BLOCKER, message="sha256 mismatch"),
         )
-        ak_src = _FakeVerifySource("akshare", spot_df=canonical_df.assign(source="akshare"))
+        secondary_src = _FakeVerifySource(
+            "fake_secondary", spot_df=canonical_df.assign(source="fake_secondary")
+        )
 
         with pytest.raises(QuantError) as exc_info:
             run_layer2(
                 store,
                 td,
-                sources={"qmt_export": qmt_tampered, "akshare": ak_src},
+                sources={"fake_primary": tampered, "fake_secondary": secondary_src},
                 sources_config=sources_cfg,
                 now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
             )
         assert exc_info.value.code == DATA_QUALITY_BLOCKER
-        assert qmt_tampered.spot_calls == 1
-        assert ak_src.spot_calls == 0
+        assert tampered.spot_calls == 1
+        assert secondary_src.spot_calls == 0
 
     def test_layer2_missing_turnover_and_trade_date_columns_emit_warnings(
         self, tmp_path: Path
@@ -1135,7 +1368,7 @@ class TestLayer2SpotReconciliation:
         report = run_layer2(
             store,
             td,
-            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=partial_spot)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=partial_spot)},
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
         )
@@ -1144,7 +1377,7 @@ class TestLayer2SpotReconciliation:
         assert "layer2_spot_missing_turnover_col" in warn_ids
         assert "layer2_spot_missing_trade_date_col" in warn_ids
 
-    def test_layer2_low_overlap_warns_while_qmt_excluding_bse_passes(
+    def test_layer2_low_overlap_warns_while_snapshot_excluding_bse_passes(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
@@ -1157,23 +1390,23 @@ class TestLayer2SpotReconciliation:
         bse_df["instrument_id"] = ["XBSE:430047", "XBSE:830799"]
         store.write_canonical("daily", pd.concat([non_bse_df, bse_df], ignore_index=True))
 
-        # Case A: QMT snapshot includes all 10 non-BSE stocks and omits 2 BSE stocks -> PASS
-        qmt_no_bse = non_bse_df.assign(source="qmt_export")
+        # Case A: snapshot includes all 10 non-BSE stocks and omits 2 BSE stocks -> PASS
+        snapshot_no_bse = non_bse_df.assign(source="akshare")
         r_ok = run_layer2(
             store,
             td,
-            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=qmt_no_bse)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=snapshot_no_bse)},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
         assert r_ok.status == "pass"
 
         # Case B: Snapshot only covers 4 of 10 non-BSE stocks (40% < 95%) -> warning
-        qmt_partial = non_bse_df.iloc[:4].assign(source="qmt_export")
+        snapshot_partial = non_bse_df.iloc[:4].assign(source="akshare")
         r_low = run_layer2(
             store,
             td,
-            sources={"qmt_export": _FakeVerifySource("qmt_export", spot_df=qmt_partial)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=snapshot_partial)},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
@@ -1766,11 +1999,13 @@ class TestLayer3AnomalyReview:
         assert review_df["adj_ratio_status"].iloc[0] == "consistent"
         assert review_df["review_conclusion"].iloc[0] == "needs_manual_review"
 
-    def test_layer3_combines_qmt_curr_close_and_akshare_prev_close(
+    def test_layer3_combines_prev_date_and_trade_date_closes_across_two_fake_sources(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
-        sources_cfg = load_sources_config()
+        sources_cfg = _sources_config_with_routes(
+            daily_fallback=("fake_curr", "fake_prev")
+        )
         prev_td = date(2026, 7, 3)
         td = date(2026, 7, 6)
         df_prev = _make_clean_daily_rows(prev_td, count=1, base_price=10.0)
@@ -1789,22 +2024,22 @@ class TestLayer3AnomalyReview:
             ),
         )
 
-        # qmt_export has ONLY today's (td) daily bar; akshare completes prev_td (and adj_factor)
-        qmt_partial = _FakeVerifySource(
-            "qmt_export",
-            daily_by_symbol={"XSHG:600000": df_curr.assign(source="qmt_export")},
+        # fake_curr has ONLY today's (td) daily bar; fake_prev completes prev_td and adj_factor
+        curr_partial = _FakeVerifySource(
+            "fake_curr",
+            daily_by_symbol={"XSHG:600000": df_curr.assign(source="fake_curr")},
             adj_by_date=None,
         )
-        ak_prev = _FakeVerifySource(
-            "akshare",
-            daily_by_symbol={"XSHG:600000": df_prev.assign(source="akshare")},
+        prev_source = _FakeVerifySource(
+            "fake_prev",
+            daily_by_symbol={"XSHG:600000": df_prev.assign(source="fake_prev")},
             adj_by_date={
                 prev_td: pd.DataFrame(
                     {
                         "trade_date": [prev_td],
                         "instrument_id": ["XSHG:600000"],
                         "adj_factor": [10.0],
-                        "source": ["akshare"],
+                        "source": ["fake_prev"],
                     }
                 ),
                 td: pd.DataFrame(
@@ -1812,7 +2047,7 @@ class TestLayer3AnomalyReview:
                         "trade_date": [td],
                         "instrument_id": ["XSHG:600000"],
                         "adj_factor": [10.0],
-                        "source": ["akshare"],
+                        "source": ["fake_prev"],
                     }
                 ),
             },
@@ -1821,7 +2056,7 @@ class TestLayer3AnomalyReview:
         report = run_layer3(
             store,
             td,
-            sources={"qmt_export": qmt_partial, "akshare": ak_prev},
+            sources={"fake_curr": curr_partial, "fake_prev": prev_source},
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 16, 0, 0, tzinfo=SHANGHAI_TZ),
         )
@@ -1833,7 +2068,7 @@ class TestLayer3AnomalyReview:
         assert review_df["close_status"].iloc[0] == "consistent"
         assert review_df["adj_ratio_status"].iloc[0] == "consistent"
         assert review_df["review_conclusion"].iloc[0] == "verified_consistent"
-        assert review_df["verify_source"].iloc[0] == "qmt_export,akshare"
+        assert review_df["verify_source"].iloc[0] == "fake_curr,fake_prev"
 
     def test_check_date_orchestrates_all_layers_and_persists_logs(
         self, tmp_path: Path
@@ -1846,10 +2081,10 @@ class TestLayer3AnomalyReview:
         curr_df = _make_clean_daily_rows(td, count=4)
         store.write_canonical("daily", curr_df)
 
-        qmt_src = _FakeVerifySource("qmt_export", spot_df=curr_df.assign(source="qmt_export"))
+        verify_src = _FakeVerifySource("akshare", spot_df=curr_df.assign(source="akshare"))
         checker = DataQualityChecker(
             store,
-            sources={"qmt_export": qmt_src},
+            sources={"akshare": verify_src},
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 45, 0, tzinfo=SHANGHAI_TZ),
         )
@@ -1859,13 +2094,14 @@ class TestLayer3AnomalyReview:
         all_logs = store.read_quality_log_records(trade_date=td)
         assert {rec.layer for rec in all_logs} == {"layer1", "layer2", "layer3"}
 
-    def test_layer2_and_layer3_fall_back_to_akshare_when_qmt_raises_data_not_ready(
+    def test_layer2_and_layer3_fall_back_when_primary_raises_data_not_ready(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path / "store")
-        sources_cfg = load_sources_config()
-        qmt_empty_dir = tmp_path / "qmt_empty"
-        qmt_empty_dir.mkdir()
+        sources_cfg = _sources_config_with_routes(
+            daily_verify=("fake_primary", "akshare"),
+            daily_fallback=("fake_primary", "akshare"),
+        )
 
         prev_td = date(2026, 7, 3)
         td = date(2026, 7, 6)
@@ -1891,8 +2127,12 @@ class TestLayer3AnomalyReview:
             ),
         )
 
-        # Real QmtExportDataSource with no export files -> raises SOURCE_DATA_NOT_READY
-        qmt_real = QmtExportDataSource(export_dir=qmt_empty_dir, clock=lambda: clock)
+        # Primary provider raises SOURCE_DATA_NOT_READY for both snapshot and symbol fetches
+        primary_not_ready = _FakeVerifySource(
+            "fake_primary",
+            spot_error=QuantError(code=SOURCE_DATA_NOT_READY, message="not finalized"),
+            symbol_error=QuantError(code=SOURCE_DATA_NOT_READY, message="not finalized"),
+        )
         ak_src = _FakeVerifySource(
             "akshare",
             spot_df=df_curr.assign(source="akshare"),
@@ -1921,25 +2161,27 @@ class TestLayer3AnomalyReview:
             },
         )
 
-        # Layer 2 must fall back from QMT SOURCE_DATA_NOT_READY to AKShare and pass
+        # Layer 2 must fall back from SOURCE_DATA_NOT_READY to AKShare and pass
         l2_report = run_layer2(
             store,
             td,
-            sources={"qmt_export": qmt_real, "akshare": ak_src},
+            sources={"fake_primary": primary_not_ready, "akshare": ak_src},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
         assert l2_report.status == "pass"
+        assert primary_not_ready.spot_calls == 1
         assert ak_src.spot_calls == 1
 
-        # Layer 3 must fall back from QMT SOURCE_DATA_NOT_READY to AKShare and verify consistent
+        # Layer 3 must fall back from SOURCE_DATA_NOT_READY to AKShare and verify consistent
         l3_report = run_layer3(
             store,
             td,
-            sources={"qmt_export": qmt_real, "akshare": ak_src},
+            sources={"fake_primary": primary_not_ready, "akshare": ak_src},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
+        assert primary_not_ready.symbol_daily_queries == ["XSHG:600000"]
         assert l3_report.status == "warning"
         jump_check = next(c for c in l3_report.checks if c.check_id == "layer3_return_jump")
         review_df = pd.read_csv(Path(jump_check.sample_uri or ""))

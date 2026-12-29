@@ -10,7 +10,7 @@
 ### 0.1 目标
 1. 建立事务性 **SQLite（WAL）实盘状态库**（`state.py`），持久化 `package_id` 幂等防重记录、成交 `exec_id` 去重、实盘账本事件与 **Kill Switch** 状态。
 2. 实现**盘前风控门禁**（`pretrade.py`）与 **Webhook 消息通知**（`notify.py`，微信/钉钉/飞书），跑通个人实盘“盘后预览 → 盘前确认/风控 → 下发目标包 → 盘后快照对账”半自动守护闭环。
-3. 实现**连续模拟盘**（`paper.py`），复用 Phase 3 同一套 `rules`/`cost`/`ledger` + 实时行情快照（优先 Phase 1 `qmt_export` 导出的 `qmt_tick_snapshot.csv` / `qmt_preopen_<date>.csv`，QMT 未开机时回退 AKShare），每日自动输出 **回测 vs 模拟盘成交偏差日报**。
+3. 实现**连续模拟盘**（`paper.py`），复用 Phase 3 同一套 `rules`/`cost`/`ledger` + 实时行情快照（使用 **AKShare 实时价格快照**），每日自动输出 **回测 vs 模拟盘成交偏差日报**。**能力降级约束**：AKShare 不提供权威的盘前涨跌停价或停牌状态；在独立权威数据源实现前，模拟盘/盘前的涨跌停与停牌校验必须显式降级并走人工确认（`manual_confirm`），不得假装存在 QMT 行情馈送。
 4. 实现统一 **`TargetFilePackage` 原子文件交换契约**（`target_package.py`）与两个单券商薄执行适配器（共用同一协议，实盘只启用单一活跃通道）：
    - **QMT 内置策略**（`brokers/qmt_builtin/` + 零第三方依赖客户端薄脚本，不引入 `xtquant`）；
    - **PTrade**（`brokers/ptrade/` + 沙箱薄脚本）。
@@ -114,7 +114,7 @@ class TargetFilePackage(BaseModel):
 - **`package_id` 柜台备注短摘要（`remark_tag`）**：`"QW:" + sha256(package_id.encode("utf-8")).hexdigest()[:12]`（固定 15 字符纯 ASCII，兼容常见券商 16–32 字节备注长度上限）；在 SQLite `emitted_packages` 表建 `remark_tag UNIQUE` 约束防哈希碰撞，碰撞立即报错拒发。
 - **Phase 4 开工前契约冻结**：在 Phase 3 完成后、拆出 `T4.1–T4.4` 子卡前，须结合真机实测结果在 `src/qw/core/` 一次性冻结 `ack`、`heartbeat` 与 `account/orders/fills` 快照的完整 Pydantic Schema。
 
-**原子写入协议**（主系统写目标包与客户端写快照均严格遵守，与 Phase 1 `p1 §2.5` 共用同一 `.fin` JSON Schema）：
+**原子写入协议**（主系统写目标包与客户端写快照均严格遵守，共享中性核心 `qw.core.atomic_package` 定义的 `.fin` JSON Schema、`FinMarker`、sha256 校验与 `verify_fin_and_read_bytes` 语义；不再引用历史 p1 §2.5 的 QMT 行情导出实现）：
 1. 序列化 canonical JSON 写入同目录隐藏文件 `.tmp-<name>.json`；
 2. 执行 `f.flush()` + `os.fsync(f.fileno())`；
 3. 调用 `os.replace(tmp_path, final_path)` 原子改名；
@@ -142,7 +142,7 @@ class TargetFilePackage(BaseModel):
 - **端内执行步骤**：
   1. 定时写 `heartbeat.json`（含当前时间与账号状态）；
   2. 扫描目标目录新 `.fin` 文件 → 核验 `content_sha256`、`account_id`、`target_date`、`[valid_from, valid_until)` 及本地已执行集合（拒绝重复或过期 `package_id`，写 `ack_<package_id>.json` 回报结果）；
-  3. 用 `get_trade_detail_data` 读取当前真实资金、持仓、可卖量与在途单，直接读取 QMT 原生实时行情（`get_full_tick` / `get_instrumentdetail`）校验停牌、涨跌停与 `price_drift_threshold_bps`（与 Phase 1 `qmt_exporter_script.py` 可共用同一 `QUANT_QMT_EXPORT_DIR` 目录与 `.fin` 原子写出工具）；
+  3. 用 `get_trade_detail_data` 读取当前真实资金、持仓、可卖量与在途单，直接读取 QMT 原生实时行情（`get_full_tick` / `get_instrumentdetail`）校验停牌、涨跌停与 `price_drift_threshold_bps`（端内 `.fin`/目标包协议与 `qw.core.atomic_package` 一致；Phase 1 `qmt_exporter_script.py` 行情导出已移除，不再与之共享行情目录或导出工具）；
   4. **严格先卖后买**（支持简单分片），将 `package_id` 短摘要写入 `orderRemark`；跳过停牌/一字板并写入执行摘要；
   5. 定时（如每 10 秒及 15:10 盘后）原子导出 `account_snapshot.json`、`orders_snapshot.json`、`fills_snapshot.json`。
 
@@ -167,7 +167,7 @@ class TargetFilePackage(BaseModel):
   2. 对比 `account_snapshot.json` 与本地 `ledger.snapshot()` 的**现金**（容差 `<= 0.05 CNY`）及**每股持仓股数**（容差严格为 `0` 股）；
   3. 任一项不平 → 写出差异明细报告、推送高优告警、**自动触发 Kill Switch**。
 - **模拟盘与偏差日报（`paper.py`）**：
-  - 模拟盘优先消费 Phase 1 `qmt_export` 导出的盘前涨跌停与实时快照（QMT 未开机时平滑回退 AKShare 实时快照），复用 `backtest` 同一套规则/账本运行每日全流程；
+  - 模拟盘消费 **AKShare 实时价格快照**，复用 `backtest` 同一套规则/账本运行每日全流程；**降级与人工确认**：AKShare 不提供权威的盘前涨跌停价与停牌状态，在独立权威源实现前不得将模拟盘/盘前的涨跌停、停牌判断当作交易所权威状态，必须显式标记为降级并进入人工确认（`manual_confirm`），不得假装仍存在 QMT 行情馈送；
   - 收盘后用真实当日日线跑一遍 Phase 3 `backtest` 单日回放，对比模拟盘成交，输出 `drift_report_<date>.md`（逐笔列出价格偏离 bps、因盘中波动导致的未成交差、费用差），任一项超过 §0.3 预设阈值（价格 `> 30 bps`、非预期未成交 `> 5%`、费用差 `> max(5 CNY, 10 bps)`）即自动标红告警。
 
 ---

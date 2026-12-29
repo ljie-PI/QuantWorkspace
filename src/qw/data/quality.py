@@ -48,8 +48,7 @@ _FLOAT_REL_EPS = 1e-12
 _FLOAT_ABS_EPS = 1e-9
 _BALANCE_SHEET_IDENTITY_REL_TOL = 0.01
 _VALID_FINANCIAL_METRIC_KINDS: tuple[str, ...] = tuple(get_args(FinancialMetricKind))
-_DEFAULT_DAILY_VERIFY: tuple[str, ...] = ("qmt_export", "akshare")
-_DEFAULT_LAYER3_FALLBACK: tuple[str, ...] = ("qmt_export", "akshare")
+_DEFAULT_VERIFY_SOURCES: tuple[str, ...] = ("akshare",)
 _LAYER1_VIEWS: tuple[str, ...] = ("daily", "adj_factor", "dividend", "trade_cal")
 _FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
     {
@@ -1113,6 +1112,71 @@ class DataQualityChecker:
 
         return pending
 
+    def _availability_datasets(self) -> tuple[str, ...]:
+        """Datasets whose sync checkpoints surface availability warnings in Layer 1."""
+        tracked: tuple[str, ...] = ("stk_limit", "suspend")
+        if self.sources_config is None:
+            return tracked
+        return tuple(ds for ds in tracked if ds in self.sources_config.datasets)
+
+    def _layer1_check_dataset_availability(
+        self, trade_date: date, active_instrument_count: int
+    ) -> list[_PendingLayer1Check]:
+        """Surface skipped/failed checkpoint availability for configured limit/suspend tables.
+
+        Completion with zero rows is legitimate (e.g. no suspended stocks on a trade date) and
+        must not emit a warning; absent rows alone are never interpreted as suspension.
+        """
+        pending: list[_PendingLayer1Check] = []
+        date_tag = trade_date.strftime("%Y%m%d")
+        for dataset in self._availability_datasets():
+            cp = self.store.get_checkpoint(dataset, trade_date.isoformat())
+            if cp is None:
+                continue
+            check_id = f"layer1_{dataset}_availability"
+            if cp.status in ("skipped", "failed"):
+                reason = cp.note or cp.status
+                sample_df = pd.DataFrame(
+                    [
+                        {
+                            "trade_date": trade_date,
+                            "dataset": dataset,
+                            "status": cp.status,
+                            "checkpoint_key": cp.checkpoint_key,
+                            "reason": reason,
+                            "active_instrument_count": active_instrument_count,
+                        }
+                    ]
+                )
+                pending.append(
+                    _PendingLayer1Check(
+                        check_id=check_id,
+                        severity="warning",
+                        message=(
+                            f"{dataset} checkpoint for {trade_date.isoformat()} is "
+                            f"{cp.status!r}: {reason} (active daily instruments="
+                            f"{active_instrument_count}); limit/suspend data may be "
+                            "incomplete or unavailable"
+                        ),
+                        affected_count=active_instrument_count,
+                        sample_df=sample_df,
+                        sample_filename=f"layer1_{dataset}_availability_{date_tag}.csv",
+                    )
+                )
+            elif cp.status == "completed":
+                pending.append(
+                    _PendingLayer1Check(
+                        check_id=check_id,
+                        severity="pass",
+                        message=(
+                            f"{dataset} checkpoint completed for {trade_date.isoformat()} "
+                            f"(source={cp.source}, row_count={cp.row_count}, "
+                            f"active daily instruments={active_instrument_count})"
+                        ),
+                    )
+                )
+        return pending
+
     def run_layer1(
         self,
         trade_date: date,
@@ -1144,6 +1208,8 @@ class DataQualityChecker:
             )
             pending.append(self._layer1_check_pk_unique(con, trade_date))
             pending.extend(self._layer1_check_ex_dividend_consistency(con, trade_date))
+
+        pending.extend(self._layer1_check_dataset_availability(trade_date, distinct_stocks))
 
         # Write CSV artifacts strictly after closing the DuckDB connection.
         checks, report_uri = self._materialize_layer1_checks(pending, trade_date)
@@ -1640,7 +1706,7 @@ class DataQualityChecker:
             and self.sources_config.datasets["daily"].daily_verify
         ):
             return list(self.sources_config.datasets["daily"].daily_verify)
-        return list(_DEFAULT_DAILY_VERIFY)
+        return list(_DEFAULT_VERIFY_SOURCES)
 
     def _fetch_layer2_snapshot(
         self, trade_date: date
@@ -1867,7 +1933,7 @@ class DataQualityChecker:
             )
 
         # Symbol overlap check on comparable active non-BSE instruments (avoids false alarms
-        # when QMT's default ["沪深A股"] sector excludes XBSE: stocks).
+        # when a verify snapshot excludes XBSE: stocks).
         canonical_ids = {str(v) for v in canonical_df["instrument_id"].tolist() if v is not None}
         spot_ids = {str(v) for v in spot_df["instrument_id"].tolist() if v is not None}
         non_bse_rows = canonical_df.loc[
@@ -2079,7 +2145,7 @@ class DataQualityChecker:
             and self.sources_config.datasets["daily"].fallback
         ):
             return list(self.sources_config.datasets["daily"].fallback)
-        return list(_DEFAULT_LAYER3_FALLBACK)
+        return list(_DEFAULT_VERIFY_SOURCES)
 
     @staticmethod
     def _is_within_ipo_grace(
@@ -2159,8 +2225,8 @@ class DataQualityChecker:
         """Fetch fallback raw close for ``(prev_date, trade_date)`` across fallback sources.
 
         Continues through ``source_names`` until both dates are resolved so partial
-        providers (e.g. ``qmt_export`` with ``trade_date`` only) can be completed by a
-        subsequent source (e.g. ``akshare`` for ``prev_date``).
+        providers (e.g. a snapshot-only provider with ``trade_date`` only) can be completed
+        by a subsequent source for ``prev_date``.
         """
         resolved_prev: float | None = None
         resolved_curr: float | None = None

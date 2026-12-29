@@ -32,7 +32,6 @@ from qw.core.models import RunMeta
 from qw.data.cli import EXIT_OK
 from qw.data.sources._common import FINANCIAL_PIT_COLS
 from qw.data.sources.akshare import AKShareSource
-from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.sources.tushare import TushareSource
 from qw.data.store import DataStore
 from qw.data.sync import sync, update
@@ -1223,24 +1222,25 @@ def test_update_default_vip_includes_financial_and_by_symbol_skips(
     )
 
 
-def test_akshare_qmt_and_sync_route_financial_pit_raise_source_unsupported(
+def test_akshare_and_market_only_source_route_financial_pit_raise_source_unsupported(
     tmp_path: Path,
 ) -> None:
     ak = AKShareSource()
-    qmt = QmtExportDataSource(export_dir=None)
-    for adapter in (ak, qmt):
-        with pytest.raises(QuantError) as exc_resolve:
-            adapter.resolve_financial_batch_mode()
-        assert exc_resolve.value.code == SOURCE_UNSUPPORTED
-        with pytest.raises(QuantError) as exc_period:
-            adapter.fetch_financial_pit_by_period(date(2024, 3, 31))
-        assert exc_period.value.code == SOURCE_UNSUPPORTED
-        with pytest.raises(QuantError) as exc_ann:
-            adapter.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
-        assert exc_ann.value.code == SOURCE_UNSUPPORTED
-        with pytest.raises(QuantError) as exc_symbol:
-            adapter.fetch_financial_pit_by_symbol("XSHG:600000")
-        assert exc_symbol.value.code == SOURCE_UNSUPPORTED
+    with pytest.raises(QuantError) as exc_resolve:
+        ak.resolve_financial_batch_mode()
+    assert exc_resolve.value.code == SOURCE_UNSUPPORTED
+    with pytest.raises(QuantError) as exc_period:
+        ak.fetch_financial_pit_by_period(date(2024, 3, 31))
+    assert exc_period.value.code == SOURCE_UNSUPPORTED
+    with pytest.raises(QuantError) as exc_ann:
+        ak.fetch_financial_pit_by_ann_date(date(2024, 4, 30))
+    assert exc_ann.value.code == SOURCE_UNSUPPORTED
+    with pytest.raises(QuantError) as exc_symbol:
+        ak.fetch_financial_pit_by_symbol("XSHG:600000")
+    assert exc_symbol.value.code == SOURCE_UNSUPPORTED
+
+    class _MarketOnlySource:
+        name = "market_only"
 
     custom_cfg = SourcesConfig(
         datasets={
@@ -1260,6 +1260,25 @@ def test_akshare_qmt_and_sync_route_financial_pit_raise_source_unsupported(
             datasets=["financial_pit"],
         )
     assert exc_sync.value.code == SOURCE_UNSUPPORTED
+
+    market_only_cfg = SourcesConfig(
+        datasets={
+            "financial_pit": DatasetRouteConfig(
+                primary="market_only", fallback=[], forbid_cross_source_mix=True
+            )
+        }
+    )
+    market_only_store = DataStore(tmp_path / "market_only", sources_config=market_only_cfg)
+    with pytest.raises(QuantError) as exc_market_only:
+        sync(
+            market_only_store,
+            {"market_only": _MarketOnlySource()},  # type: ignore[dict-item]
+            market_only_cfg,
+            date(2024, 1, 1),
+            date(2024, 3, 31),
+            datasets=["financial_pit"],
+        )
+    assert exc_market_only.value.code == SOURCE_UNSUPPORTED
 
 
 def test_vip_pagination_overlap_dedupe_and_duplicate_page_guard() -> None:

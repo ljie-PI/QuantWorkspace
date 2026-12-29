@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import CapabilitiesManifest
 
+logger = logging.getLogger(__name__)
+
 MissingPolicy = Literal["derive_in_backtest", "infer_missing_bar"]
 FinancialBatchMode = Literal["auto", "vip", "by_symbol"]
 _RESERVED_MISSING_POLICIES: frozenset[str] = frozenset(get_args(MissingPolicy))
+_REMOVED_QMT_SOURCE = "qmt_export"
+_QMT_ENV_VAR = "QUANT_QMT_EXPORT_DIR"
 
 
 def _validate_source_name(value: str, *, field_label: str) -> str:
@@ -54,15 +59,6 @@ class TushareSourceConfig(BaseModel):
     financial_batch_mode: FinancialBatchMode = "auto"
 
 
-class QmtExportConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    export_dir_env: str = "QUANT_QMT_EXPORT_DIR"
-    volume_unit: Literal["lot", "share"] = "lot"
-    max_snapshot_age_sec: int = Field(default=120, gt=0)
-    require_fin_marker: bool = True
-
-
 class QualityThresholdsConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -78,14 +74,42 @@ class SourcesConfig(BaseModel):
 
     datasets: dict[str, DatasetRouteConfig]
     tushare: TushareSourceConfig = Field(default_factory=TushareSourceConfig)
-    qmt_export: QmtExportConfig = Field(default_factory=QmtExportConfig)
     quality: QualityThresholdsConfig = Field(default_factory=QualityThresholdsConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ignore_obsolete_qmt_export_block(cls, data: Any) -> Any:
+        if isinstance(data, Mapping) and _REMOVED_QMT_SOURCE in data:
+            logger.warning(
+                "Ignoring obsolete top-level 'qmt_export' block: QMT market-data ingestion "
+                "was removed. Delete this block from your sources.yaml; market data now uses "
+                "Tushare + AKShare. QUANT_QMT_EXPORT_DIR is only meaningful for the separate "
+                "Phase 4 live file-follower configuration."
+            )
+            return {k: v for k, v in data.items() if k != _REMOVED_QMT_SOURCE}
+        return data
+
+    @model_validator(mode="after")
+    def _reject_removed_qmt_routes(self) -> SourcesConfig:
+        for dataset_name, route in self.datasets.items():
+            route_fields: tuple[tuple[str, list[str]], ...] = (
+                ("primary", [route.primary]),
+                ("fallback", route.fallback),
+                ("daily_verify", route.daily_verify),
+            )
+            for field_name, values in route_fields:
+                if _REMOVED_QMT_SOURCE in values:
+                    raise ValueError(
+                        f"dataset {dataset_name!r} field {field_name!r} references removed "
+                        f"data source {_REMOVED_QMT_SOURCE!r}. QMT market-data ingestion was "
+                        "removed; replace it with 'tushare' or 'akshare' in sources.yaml."
+                    )
+        return self
 
 
 class RuntimePathsConfig(BaseModel):
     data_dir: Path = Path("data_store")
     runs_dir: Path = Path("runs")
-    qmt_export_dir: Path | None = None
 
 
 def load_yaml_config[TModel: BaseModel](path: Path, model_cls: type[TModel]) -> TModel:
@@ -118,10 +142,19 @@ def load_yaml_config[TModel: BaseModel](path: Path, model_cls: type[TModel]) -> 
     try:
         return model_cls.model_validate(raw_data)
     except ValidationError as exc:
+        error_items = exc.errors()
+        summaries: list[str] = []
+        for item in error_items[:3]:
+            loc = ".".join(str(part) for part in item.get("loc", ()))
+            msg = str(item.get("msg", "invalid value"))
+            summaries.append(f"{loc}: {msg}" if loc else msg)
+        detail_suffix = f" ({'; '.join(summaries)})" if summaries else ""
         raise QuantError(
             code=CFG_INVALID,
-            message=f"configuration schema validation failed: {config_path}",
-            details={"path": str(config_path), "errors": exc.errors()},
+            message=(
+                f"configuration schema validation failed: {config_path}{detail_suffix}"
+            ),
+            details={"path": str(config_path), "errors": error_items},
         ) from exc
 
 
@@ -137,21 +170,22 @@ def load_capabilities_manifest(
     return load_yaml_config(path, CapabilitiesManifest)
 
 
-def load_runtime_paths(
-    env: Mapping[str, str] | None = None,
-    *,
-    qmt_export_dir_env: str = "QUANT_QMT_EXPORT_DIR",
-) -> RuntimePathsConfig:
+def load_runtime_paths(env: Mapping[str, str] | None = None) -> RuntimePathsConfig:
     """Resolve runtime storage paths with environment variable overrides."""
     source = os.environ if env is None else env
+    if _QMT_ENV_VAR in source:
+        logger.warning(
+            "%s is present but ignored by market-data ingestion: QMT market-data ingestion "
+            "was removed (Tushare + AKShare are the built-in sources). Phase 4 live "
+            "file-follower configuration remains separate.",
+            _QMT_ENV_VAR,
+        )
     raw_data_dir = source.get("QUANT_DATA_DIR", "").strip()
     raw_runs_dir = source.get("QUANT_RUNS_DIR", "").strip()
-    raw_qmt_dir = source.get(qmt_export_dir_env, "").strip()
 
     return RuntimePathsConfig(
         data_dir=Path(raw_data_dir) if raw_data_dir else Path("data_store"),
         runs_dir=Path(raw_runs_dir) if raw_runs_dir else Path("runs"),
-        qmt_export_dir=Path(raw_qmt_dir) if raw_qmt_dir else None,
     )
 
 
@@ -159,7 +193,6 @@ __all__ = [
     "DatasetRouteConfig",
     "FinancialBatchMode",
     "MissingPolicy",
-    "QmtExportConfig",
     "QualityThresholdsConfig",
     "RuntimePathsConfig",
     "SourcesConfig",

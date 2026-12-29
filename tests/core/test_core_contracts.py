@@ -341,27 +341,94 @@ def test_load_repo_sources_yaml_and_fallback_vs_missing_policy() -> None:
     cfg = load_sources_config(Path("config/sources.yaml"))
     assert isinstance(cfg, SourcesConfig)
     assert cfg.datasets["daily"].primary == "tushare"
-    assert cfg.datasets["daily"].fallback == ["qmt_export", "akshare"]
-    assert cfg.datasets["daily"].daily_verify == ["qmt_export", "akshare"]
+    assert cfg.datasets["daily"].fallback == ["akshare"]
+    assert cfg.datasets["daily"].daily_verify == ["akshare"]
     assert cfg.datasets["adj_factor"].forbid_cross_source_mix is True
     assert cfg.datasets["adj_factor"].fallback == []
-    assert cfg.datasets["stk_limit"].fallback == ["qmt_export"]
+    assert cfg.datasets["stk_limit"].fallback == []
     assert cfg.datasets["stk_limit"].missing_policy == "derive_in_backtest"
-    assert cfg.datasets["suspend"].fallback == ["qmt_export"]
+    assert cfg.datasets["suspend"].fallback == []
     assert cfg.datasets["suspend"].missing_policy == "infer_missing_bar"
     assert cfg.tushare.max_calls_per_min == 180
-    assert cfg.qmt_export.volume_unit == "lot"
     assert cfg.quality.spot_close_abs_tol_cny == 0.01
+    assert not hasattr(cfg, "qmt_export")
 
 
 def test_load_repo_capabilities_yaml_template() -> None:
     manifest = load_capabilities_manifest(Path("config/capabilities.yaml"))
     assert manifest.updated_at is None
-    assert set(manifest.providers.keys()) == {"tushare", "qmt_export", "akshare"}
+    assert set(manifest.providers.keys()) == {"tushare", "akshare"}
     assert manifest.providers["tushare"].provider == "tushare"
     assert manifest.providers["tushare"].datasets["daily"].status == "untested"
-    assert manifest.providers["qmt_export"].datasets["market_spot"].status == "untested"
     assert manifest.providers["akshare"].datasets["industry_map"].status == "untested"
+    assert "qmt_export" not in manifest.providers
+
+
+def test_legacy_top_level_qmt_export_block_is_ignored_with_migration_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    legacy_yaml = tmp_path / "legacy_sources.yaml"
+    legacy_yaml.write_text(
+        "datasets:\n"
+        "  daily: {primary: tushare, fallback: [akshare]}\n"
+        "qmt_export:\n"
+        "  export_dir_env: QUANT_QMT_EXPORT_DIR\n"
+        "  volume_unit: lot\n"
+        "quality:\n"
+        "  spot_close_abs_tol_cny: 0.01\n",
+        encoding="utf-8",
+    )
+    with caplog.at_level("WARNING", logger="qw.core.config"):
+        cfg = load_sources_config(legacy_yaml)
+    assert cfg.datasets["daily"].primary == "tushare"
+    assert cfg.datasets["daily"].fallback == ["akshare"]
+    assert not hasattr(cfg, "qmt_export")
+    assert "qmt_export" in caplog.text
+    assert "removed" in caplog.text.lower()
+    assert "Tushare + AKShare" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "field_snippet,field_name",
+    [
+        ("daily: {primary: qmt_export, fallback: []}", "primary"),
+        ("daily: {primary: tushare, fallback: [qmt_export]}", "fallback"),
+        ("daily: {primary: tushare, daily_verify: [qmt_export]}", "daily_verify"),
+    ],
+)
+def test_legacy_qmt_export_route_fails_config_load_with_migration_error(
+    tmp_path: Path, field_snippet: str, field_name: str
+) -> None:
+    bad_yaml = tmp_path / "legacy_route.yaml"
+    bad_yaml.write_text(f"datasets:\n  {field_snippet}\n", encoding="utf-8")
+    with pytest.raises(errors.QuantError) as exc_info:
+        load_sources_config(bad_yaml)
+    assert exc_info.value.code == errors.CFG_INVALID
+    assert "daily" in exc_info.value.message or "daily" in str(exc_info.value.details)
+    assert field_name in str(exc_info.value.details)
+    assert "qmt_export" in str(exc_info.value.details)
+    assert "tushare" in str(exc_info.value.details)
+    assert "akshare" in str(exc_info.value.details)
+
+
+def test_clean_current_sources_config_has_no_qmt_ingestion_surface() -> None:
+    cfg = load_sources_config(Path("config/sources.yaml"))
+    assert set(cfg.datasets) == {
+        "trade_cal",
+        "stock_basic",
+        "namechange",
+        "daily",
+        "adj_factor",
+        "daily_basic",
+        "stk_limit",
+        "suspend",
+        "dividend",
+        "index_daily",
+        "industry_map",
+        "financial_pit",
+    }
+    for route in cfg.datasets.values():
+        assert "qmt_export" not in [route.primary, *route.fallback, *route.daily_verify]
 
 
 def test_config_rejects_missing_policy_in_fallback_and_missing_files(tmp_path: Path) -> None:
@@ -408,31 +475,163 @@ def test_config_rejects_missing_policy_in_fallback_and_missing_files(tmp_path: P
 
 
 def test_runtime_paths_support_env_overrides(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.delenv("QUANT_DATA_DIR", raising=False)
     monkeypatch.delenv("QUANT_RUNS_DIR", raising=False)
     monkeypatch.delenv("QUANT_QMT_EXPORT_DIR", raising=False)
-    defaults = load_runtime_paths()
+    with caplog.at_level("WARNING", logger="qw.core.config"):
+        defaults = load_runtime_paths()
     assert defaults.data_dir == Path("data_store")
     assert defaults.runs_dir == Path("runs")
-    assert defaults.qmt_export_dir is None
+    assert not hasattr(defaults, "qmt_export_dir")
+    assert "QUANT_QMT_EXPORT_DIR" not in caplog.text
 
     data_override = tmp_path / "custom_data"
     runs_override = tmp_path / "custom_runs"
-    qmt_override = tmp_path / "custom_qmt"
     monkeypatch.setenv("QUANT_DATA_DIR", str(data_override))
     monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_override))
-    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(qmt_override))
     overridden = load_runtime_paths()
     assert overridden.data_dir == data_override
     assert overridden.runs_dir == runs_override
-    assert overridden.qmt_export_dir == qmt_override
 
-    alt_qmt = tmp_path / "alt_qmt"
-    monkeypatch.setenv("CUSTOM_QMT_EXPORT_DIR", str(alt_qmt))
-    custom_env_paths = load_runtime_paths(qmt_export_dir_env="CUSTOM_QMT_EXPORT_DIR")
-    assert custom_env_paths.qmt_export_dir == alt_qmt
+
+def test_qmt_export_dir_env_emits_explicit_ignored_warning(
+    caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    env = {
+        "QUANT_DATA_DIR": str(tmp_path / "data"),
+        "QUANT_QMT_EXPORT_DIR": str(tmp_path / "qmt_legacy"),
+    }
+    with caplog.at_level("WARNING", logger="qw.core.config"):
+        paths = load_runtime_paths(env=env)
+    assert paths.data_dir == tmp_path / "data"
+    assert "QUANT_QMT_EXPORT_DIR" in caplog.text
+    assert "ignored" in caplog.text.lower()
+    assert "Phase 4" in caplog.text
+
+
+def test_cli_probe_accepts_legacy_config_warns_and_redacts_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    legacy_yaml = tmp_path / "legacy_sources.yaml"
+    legacy_yaml.write_text(
+        "datasets:\n"
+        "  daily: {primary: tushare, fallback: [akshare]}\n"
+        "qmt_export:\n"
+        "  export_dir_env: QUANT_QMT_EXPORT_DIR\n",
+        encoding="utf-8",
+    )
+    secret = "CLI_PROBE_LEGACY_SECRET_TOKEN_123"
+    monkeypatch.setenv("QUANT_QMT_EXPORT_DIR", str(tmp_path / "qmt_legacy"))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("TUSHARE_TOKEN", secret)
+
+    from qw.core.models import EndpointCapability
+
+    class _FakeSource:
+        name = "tushare"
+
+        def probe(self) -> dict[str, EndpointCapability]:
+            return {"daily": EndpointCapability(status="verified", note="offline ok")}
+
+        def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
+            raise errors.QuantError(errors.SOURCE_UNSUPPORTED, "unsupported")
+
+        def fetch_stock_basic(self) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_namechange(self) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_dividends(self, start: date, end: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_industry_map(self) -> pd.DataFrame:
+            return pd.DataFrame()
+
+        def fetch_market_spot_snapshot(self) -> pd.DataFrame:
+            return pd.DataFrame()
+
+    output_path = tmp_path / "capabilities.yaml"
+    with caplog.at_level("WARNING", logger="qw.core.config"):
+        rc = main(
+            [
+                "data",
+                "probe",
+                "--sources-config",
+                str(legacy_yaml),
+                "--output",
+                str(output_path),
+            ],
+            source_factory=lambda cfg, paths: {"tushare": _FakeSource()},
+        )
+    assert rc == 0
+    assert output_path.is_file()
+    assert "qmt_export" in caplog.text
+    assert "QUANT_QMT_EXPORT_DIR" in caplog.text
+    assert "ignored" in caplog.text.lower()
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+    assert secret not in output_path.read_text(encoding="utf-8")
+
+
+def test_cli_fails_fast_on_legacy_qmt_route_with_migration_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    legacy_route = tmp_path / "legacy_route.yaml"
+    legacy_route.write_text(
+        "datasets:\n"
+        "  daily: {primary: qmt_export, fallback: []}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data"))
+    rc = main(
+        [
+            "data",
+            "sync",
+            "--start",
+            "2026-07-06",
+            "--end",
+            "2026-07-06",
+            "--datasets",
+            "daily",
+            "--sources-config",
+            str(legacy_route),
+        ],
+        source_factory=lambda cfg, paths: {},
+    )
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert errors.CFG_INVALID in err
+    assert "daily" in err
+    assert "primary" in err
+    assert "tushare" in err and "akshare" in err
 
 
 def test_trading_calendar_from_parquet_and_operations() -> None:
