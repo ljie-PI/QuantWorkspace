@@ -21,6 +21,7 @@ import pandas as pd
 from qw.core.config import FinancialBatchMode, TushareSourceConfig
 from qw.core.errors import (
     CFG_INVALID,
+    DATA_QUALITY_BLOCKER,
     SOURCE_AUTH_FAILED,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
@@ -386,6 +387,10 @@ def _extract_finite_float(val: Any) -> tuple[float | None, bool]:
     if not math.isfinite(numeric):
         return None, True
     return numeric, False
+
+
+def _canonicalize_finite_float(val: float) -> float:
+    return 0.0 if val == 0.0 else float(val)
 
 
 def _quarter_period_info(report_period_end: date) -> tuple[int, int] | None:
@@ -1364,6 +1369,11 @@ class TushareSource:
     def _normalize_financial_pit_rows(
         self,
         records: list[tuple[str, dict[str, Any], str | None]],
+        *,
+        expected_instrument_id: str | None = None,
+        period_start: date | None = None,
+        period_end: date | None = None,
+        target_ann_date: date | None = None,
     ) -> pd.DataFrame:
         counts: dict[str, int] = {
             "non_standard_period": 0,
@@ -1383,8 +1393,24 @@ class TushareSource:
                 list[tuple[FinancialFieldMapping, float]],
             ]
         ] = []
+        seen_values: dict[tuple[str, str, int, date, int, str], set[float]] = {}
 
         for statement, rec, requested_rt in records:
+            ann_raw: date | None = None
+            f_ann_raw: date | None = None
+            if target_ann_date is not None:
+                ann_raw = _parse_financial_date(rec.get("ann_date"))
+                f_ann_raw = (
+                    None
+                    if statement == "fina_indicator"
+                    else _parse_financial_date(rec.get("f_ann_date"))
+                )
+                if ann_raw is None and f_ann_raw is None:
+                    counts["missing_ann_date"] += 1
+                    continue
+                if ann_raw != target_ann_date and f_ann_raw != target_ann_date:
+                    continue
+
             ts_code_raw = rec.get("ts_code")
             if _is_scalar_na(ts_code_raw) or not str(ts_code_raw).strip():
                 counts["invalid_instrument"] += 1
@@ -1393,6 +1419,11 @@ class TushareSource:
                 instrument_id = normalize_instrument_id(str(ts_code_raw))
             except ValueError:
                 counts["invalid_instrument"] += 1
+                continue
+            if (
+                expected_instrument_id is not None
+                and instrument_id != expected_instrument_id
+            ):
                 continue
             _, symbol = instrument_id.split(":", 1)
             if is_b_share_symbol(symbol):
@@ -1403,6 +1434,10 @@ class TushareSource:
             if report_period_end is None:
                 counts["non_standard_period"] += 1
                 continue
+            if period_start is not None and report_period_end < period_start:
+                continue
+            if period_end is not None and report_period_end > period_end:
+                continue
             period_info = _quarter_period_info(report_period_end)
             if period_info is None:
                 counts["non_standard_period"] += 1
@@ -1410,7 +1445,11 @@ class TushareSource:
             report_period, _quarter = period_info
 
             if statement == "fina_indicator":
-                ann_date = _parse_financial_date(rec.get("ann_date"))
+                ann_date = (
+                    ann_raw
+                    if target_ann_date is not None
+                    else _parse_financial_date(rec.get("ann_date"))
+                )
                 if ann_date is None:
                     counts["missing_ann_date"] += 1
                     continue
@@ -1432,12 +1471,28 @@ class TushareSource:
                     if bad:
                         counts["non_finite_value"] += 1
                     if numeric is not None:
-                        finite_values.append((mapping, numeric))
+                        normalized_value = _canonicalize_finite_float(
+                            numeric * mapping.multiplier
+                        )
+                        finite_values.append((mapping, normalized_value))
+                        conflict_key = (
+                            instrument_id,
+                            mapping.canonical_field,
+                            report_period,
+                            ann_date,
+                            update_flag,
+                            "1",
+                        )
+                        seen_values.setdefault(conflict_key, set()).add(
+                            normalized_value
+                        )
+                    else:
+                        normalized_value = 0.0
                     rank_parts.append(
                         (
                             mapping.source_field,
                             1 if numeric is not None else 0,
-                            numeric if numeric is not None else 0.0,
+                            normalized_value,
                         )
                     )
                 rank = (len(finite_values), tuple(sorted(rank_parts)))
@@ -1468,8 +1523,9 @@ class TushareSource:
                 update_flag = parsed_flag
             else:
                 update_flag = 0
-            ann_raw = _parse_financial_date(rec.get("ann_date"))
-            f_ann_raw = _parse_financial_date(rec.get("f_ann_date"))
+            if target_ann_date is None:
+                ann_raw = _parse_financial_date(rec.get("ann_date"))
+                f_ann_raw = _parse_financial_date(rec.get("f_ann_date"))
             if report_type == "5":
                 effective_ann_date = ann_raw if ann_raw is not None else f_ann_raw
             elif ann_raw is not None and f_ann_raw is not None:
@@ -1491,6 +1547,18 @@ class TushareSource:
                     counts["non_finite_value"] += 1
                 if numeric is None:
                     continue
+                normalized_value = _canonicalize_finite_float(
+                    numeric * mapping.multiplier
+                )
+                conflict_key = (
+                    instrument_id,
+                    mapping.canonical_field,
+                    report_period,
+                    effective_ann_date,
+                    update_flag,
+                    report_type,
+                )
+                seen_values.setdefault(conflict_key, set()).add(normalized_value)
                 flattened.append(
                     {
                         "instrument_id": instrument_id,
@@ -1502,14 +1570,66 @@ class TushareSource:
                         "statement": statement,
                         "field": mapping.canonical_field,
                         "metric_kind": mapping.metric_kind,
-                        "value": numeric * mapping.multiplier,
+                        "value": normalized_value,
                         "source": self.name,
                     }
                 )
 
-        # fina_indicator: collapse only rows sharing the full business key
-        # (instrument, report_period_end, ann_date, update_flag), choosing the row
-        # with the most finite mapped values and an API-order-independent tie-break.
+        self.last_financial_pit_dropped_counts = dict(counts)
+        if any(counts.values()):
+            logger.warning(
+                "tushare financial_pit dropped dirty rows: non_standard_period=%d, "
+                "b_share=%d, invalid_instrument=%d, missing_ann_date=%d, "
+                "ann_date_before_period_end=%d, unknown_report_type=%d, "
+                "malformed_update_flag=%d, non_finite_value=%d",
+                counts["non_standard_period"],
+                counts["b_share"],
+                counts["invalid_instrument"],
+                counts["missing_ann_date"],
+                counts["ann_date_before_period_end"],
+                counts["unknown_report_type"],
+                counts["malformed_update_flag"],
+                counts["non_finite_value"],
+            )
+
+        conflicts = [
+            (conflict_key, sorted(values))
+            for conflict_key, values in seen_values.items()
+            if len(values) > 1
+        ]
+        if conflicts:
+            first_key, conflicting_values = min(conflicts, key=lambda item: item[0])
+            (
+                conflict_instrument_id,
+                conflict_field,
+                conflict_report_period,
+                conflict_ann_date,
+                conflict_update_flag,
+                conflict_report_type,
+            ) = first_key
+            raise QuantError(
+                code=DATA_QUALITY_BLOCKER,
+                message=(
+                    "conflicting financial_pit values within the same fetch batch for "
+                    f"({conflict_instrument_id}, {conflict_field}, "
+                    f"{conflict_report_period}, {conflict_ann_date.isoformat()}, "
+                    f"update_flag={conflict_update_flag}, "
+                    f"report_type={conflict_report_type}): {conflicting_values}"
+                ),
+                details={
+                    "instrument_id": conflict_instrument_id,
+                    "field": conflict_field,
+                    "report_period": conflict_report_period,
+                    "ann_date": conflict_ann_date.isoformat(),
+                    "update_flag": conflict_update_flag,
+                    "report_type": conflict_report_type,
+                    "conflicting_values": conflicting_values,
+                },
+            )
+
+        # fina_indicator: collapse only non-conflicting rows sharing the full
+        # business key (instrument, report_period_end, ann_date, update_flag),
+        # choosing the row with the most finite mapped values.
         fina_best: dict[
             tuple[str, date, date, int],
             tuple[Any, dict[str, Any], list[tuple[FinancialFieldMapping, float]]],
@@ -1525,13 +1645,13 @@ class TushareSource:
             if existing_best is None or rank > existing_best[0]:
                 fina_best[group_key] = (rank, base, finite_values)
         for _rank, base, finite_values in fina_best.values():
-            for mapping, numeric in finite_values:
+            for mapping, normalized_value in finite_values:
                 flattened.append(
                     {
                         **base,
                         "field": mapping.canonical_field,
                         "metric_kind": mapping.metric_kind,
-                        "value": numeric * mapping.multiplier,
+                        "value": normalized_value,
                     }
                 )
 
@@ -1550,23 +1670,6 @@ class TushareSource:
                 row["report_type"], existing_row["report_type"]
             ):
                 deduped[key] = row
-
-        self.last_financial_pit_dropped_counts = dict(counts)
-        if any(counts.values()):
-            logger.warning(
-                "tushare financial_pit dropped dirty rows: non_standard_period=%d, "
-                "b_share=%d, invalid_instrument=%d, missing_ann_date=%d, "
-                "ann_date_before_period_end=%d, unknown_report_type=%d, "
-                "malformed_update_flag=%d, non_finite_value=%d",
-                counts["non_standard_period"],
-                counts["b_share"],
-                counts["invalid_instrument"],
-                counts["missing_ann_date"],
-                counts["ann_date_before_period_end"],
-                counts["unknown_report_type"],
-                counts["malformed_update_flag"],
-                counts["non_finite_value"],
-            )
 
         rows = list(deduped.values())
         if not rows:
@@ -1599,12 +1702,12 @@ class TushareSource:
         records = self._collect_financial_records(
             vip=False, filters={"ts_code": ts_code}
         )
-        df = self._normalize_financial_pit_rows(records)
-        if start is not None:
-            df = df.loc[df["report_period_end"] >= start]
-        if end is not None:
-            df = df.loc[df["report_period_end"] <= end]
-        return df.reset_index(drop=True)
+        return self._normalize_financial_pit_rows(
+            records,
+            expected_instrument_id=canonical_id,
+            period_start=start,
+            period_end=end,
+        )
 
     def _fetch_financial_pit_vip(
         self,
@@ -1612,24 +1715,20 @@ class TushareSource:
         date_field: Literal["period", "ann_date"],
         target: date,
     ) -> pd.DataFrame:
-        filtered: list[tuple[str, dict[str, Any], str | None]] = []
         if date_field == "period":
             records = self._collect_financial_records(
                 vip=True, filters={"period": fmt_date(target)}
             )
-            for statement, rec, rt in records:
-                if _parse_financial_date(rec.get("end_date")) == target:
-                    filtered.append((statement, rec, rt))
-        else:
-            records = self._collect_financial_records_by_ann_date(
-                vip=True, target=target
-            )
-            for statement, rec, rt in records:
-                ann_raw = _parse_financial_date(rec.get("ann_date"))
-                f_ann_raw = _parse_financial_date(rec.get("f_ann_date"))
-                if ann_raw == target or f_ann_raw == target:
-                    filtered.append((statement, rec, rt))
-        return self._normalize_financial_pit_rows(filtered)
+            filtered = [
+                (statement, rec, rt)
+                for statement, rec, rt in records
+                if _parse_financial_date(rec.get("end_date")) == target
+            ]
+            return self._normalize_financial_pit_rows(filtered)
+        records = self._collect_financial_records_by_ann_date(
+            vip=True, target=target
+        )
+        return self._normalize_financial_pit_rows(records, target_ann_date=target)
 
     def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
         return self._fetch_financial_pit_vip(date_field="period", target=period)
