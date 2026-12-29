@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import Counter
+from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,9 @@ from qw.core.config import (
 )
 from qw.core.errors import (
     CFG_INVALID,
+    DATA_QUALITY_BLOCKER,
     FROZEN_ERROR_CODES,
+    SOURCE_AUTH_FAILED,
     SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
@@ -1222,7 +1225,834 @@ def test_update_default_vip_includes_financial_and_by_symbol_skips(
     )
 
 
-def test_akshare_and_market_only_source_route_financial_pit_raise_source_unsupported(
+class _StructuredFinancialSource:
+    def __init__(
+        self,
+        *,
+        name: str = "tushare",
+        mode: str = "vip",
+        on_resolve: Callable[[], None] | None = None,
+    ) -> None:
+        self.name = name
+        self.mode = mode
+        self.on_resolve = on_resolve
+        self.resolve_calls = 0
+        self.period_calls: list[date] = []
+        self.ann_calls: list[date] = []
+        self.symbol_calls: list[str] = []
+
+    def resolve_financial_batch_mode(self) -> str:
+        self.resolve_calls += 1
+        if self.on_resolve is not None:
+            self.on_resolve()
+        return self.mode
+
+    def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
+        self.period_calls.append(period)
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+
+    def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
+        self.ann_calls.append(ann_date)
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+
+    def fetch_financial_pit_by_symbol(
+        self,
+        instrument_id: str,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        self.symbol_calls.append(instrument_id)
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+
+
+def _financial_only_config() -> SourcesConfig:
+    return SourcesConfig(
+        datasets={
+            "financial_pit": DatasetRouteConfig(
+                primary="tushare", fallback=[], forbid_cross_source_mix=True
+            )
+        }
+    )
+
+
+def test_financial_sync_revalidates_adapter_name_before_resume(
+    tmp_path: Path,
+) -> None:
+    cfg = _financial_only_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    checkpoint_key = "XSHG:600000:2024-01-01_2024-03-31"
+    store.record_checkpoint(
+        "financial_pit",
+        checkpoint_key,
+        status="completed",
+        source="tushare",
+        row_count=0,
+    )
+    source = _StructuredFinancialSource(name="not_tushare", mode="by_symbol")
+
+    with pytest.raises(QuantError) as exc_info:
+        sync(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            date(2024, 1, 1),
+            date(2024, 3, 31),
+            datasets=["financial_pit"],
+            instruments=["600000.SH"],
+        )
+
+    assert exc_info.value.code == SOURCE_UNSUPPORTED
+    assert source.resolve_calls == 0
+    assert source.symbol_calls == []
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not store.canonical_path("financial_pit").exists()
+
+
+def test_financial_sync_revalidates_mutated_route_before_resume(
+    tmp_path: Path,
+) -> None:
+    cfg = _financial_only_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    checkpoint_key = "XSHG:600000:2024-01-01_2024-03-31"
+    store.record_checkpoint(
+        "financial_pit",
+        checkpoint_key,
+        status="completed",
+        source="tushare",
+        row_count=0,
+    )
+    cfg.datasets["financial_pit"].fallback.append("akshare")
+    source = _StructuredFinancialSource(mode="by_symbol")
+
+    with pytest.raises(QuantError) as exc_info:
+        sync(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            date(2024, 1, 1),
+            date(2024, 3, 31),
+            datasets=["financial_pit"],
+            instruments=["600000.SH"],
+        )
+
+    assert exc_info.value.code == CFG_INVALID
+    assert source.resolve_calls == 0
+    assert source.symbol_calls == []
+    assert not list(store.raw_dir.rglob("*.parquet"))
+
+
+@pytest.mark.parametrize("mode", ["vip", "by_symbol"])
+def test_structured_financial_fake_completes_and_resumes(
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    cfg = _financial_only_config()
+    store = DataStore(tmp_path / mode, sources_config=cfg)
+    source = _StructuredFinancialSource(mode=mode)
+
+    report = sync(
+        store,
+        {"tushare": source},  # type: ignore[dict-item]
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+        instruments=["600000.SH"] if mode == "by_symbol" else None,
+    )
+
+    assert source.resolve_calls == 1
+    if mode == "vip":
+        assert len(source.period_calls) == 9
+        assert report.completed_count == 9
+        assert report.steps[0].status == "completed"
+    else:
+        assert source.symbol_calls == ["XSHG:600000"]
+        assert [step.status for step in report.steps] == ["completed"]
+    assert not store.canonical_path("financial_pit").exists()
+    assert list(store.raw_dir.rglob("*.parquet"))
+
+    resumed = sync(
+        store,
+        {"tushare": source},  # type: ignore[dict-item]
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+        instruments=["600000.SH"] if mode == "by_symbol" else None,
+    )
+    assert source.resolve_calls == 2
+    assert resumed.resumed_count == len(report.steps)
+    assert all(step.status == "resumed" for step in resumed.steps)
+
+
+@pytest.mark.parametrize("mode", ["vip", "by_symbol"])
+def test_structured_financial_fake_update_paths_resolve_mode_once(
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    cfg = _financial_only_config()
+    store = DataStore(tmp_path / mode, sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    source = _StructuredFinancialSource(mode=mode)
+
+    report = update(
+        store,
+        {"tushare": source},  # type: ignore[dict-item]
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+        instruments=["600000.SH"] if mode == "by_symbol" else None,
+    )
+
+    assert source.resolve_calls == 1
+    if mode == "vip":
+        assert source.ann_calls == [
+            date(2024, 4, 26),
+            date(2024, 4, 27),
+            date(2024, 4, 28),
+            date(2024, 4, 29),
+        ]
+        assert report.completed_count == 4
+    else:
+        assert source.symbol_calls == ["XSHG:600000"]
+        assert report.completed_count == 1
+
+
+def test_financial_update_revalidates_config_mutated_during_mode_resolution(
+    tmp_path: Path,
+) -> None:
+    cfg = _financial_only_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    source = _StructuredFinancialSource(
+        on_resolve=lambda: cfg.datasets["financial_pit"].fallback.append("akshare")
+    )
+
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            date(2024, 4, 29),
+            datasets=["financial_pit"],
+        )
+
+    assert exc_info.value.code == CFG_INVALID
+    assert source.resolve_calls == 1
+    assert source.ann_calls == []
+    assert not list((store.raw_dir / "tushare" / "financial_pit").rglob("*.parquet"))
+
+
+def test_financial_sync_wraps_config_model_dump_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _financial_only_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    source = _StructuredFinancialSource()
+
+    def _fail_dump(self: SourcesConfig) -> dict[str, Any]:
+        raise RuntimeError("dump failed")
+
+    monkeypatch.setattr(SourcesConfig, "model_dump", _fail_dump)
+    with pytest.raises(QuantError) as exc_info:
+        sync(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            date(2024, 1, 1),
+            date(2024, 3, 31),
+            datasets=["financial_pit"],
+        )
+
+    assert exc_info.value.code == CFG_INVALID
+    assert "dump failed" in exc_info.value.message
+    assert source.resolve_calls == 0
+
+
+@pytest.mark.parametrize("operation", ["default", "sync", "update"])
+def test_invalid_resolved_financial_mode_fails_without_writes(
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+    store = DataStore(tmp_path / operation, sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+    source = _StructuredFinancialSource(mode="bogus")
+
+    with pytest.raises(QuantError) as exc_info:
+        if operation == "sync":
+            sync(
+                store,
+                {"tushare": source},  # type: ignore[dict-item]
+                cfg,
+                target,
+                target,
+                datasets=["financial_pit"],
+            )
+        else:
+            update(
+                store,
+                {"tushare": source},  # type: ignore[dict-item]
+                cfg,
+                target,
+                datasets=None if operation == "default" else ["financial_pit"],
+            )
+
+    assert exc_info.value.code == CFG_INVALID
+    assert source.resolve_calls == 1
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not store.canonical_path("financial_pit").exists()
+
+
+def test_financial_sync_on_single_closed_natural_day_still_fetches(
+    tmp_path: Path,
+) -> None:
+    closed_sunday = date(2024, 3, 31)
+    assert closed_sunday.weekday() == 6
+    cfg = _financial_only_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    source = _StructuredFinancialSource()
+
+    report = sync(
+        store,
+        {"tushare": source},  # type: ignore[dict-item]
+        cfg,
+        closed_sunday,
+        closed_sunday,
+        datasets=["financial_pit"],
+    )
+
+    assert source.resolve_calls == 1
+    assert len(source.period_calls) == 9
+    assert source.period_calls[-1] == closed_sunday
+    assert report.completed_count == 9
+
+
+class _MarketCalendarSource:
+    name = "tushare"
+
+    def __init__(self, trade_date: date) -> None:
+        self.trade_date = trade_date
+        self.daily_calls = 0
+
+    def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
+        return _trade_cal_df([(self.trade_date, True)])
+
+    def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
+        self.daily_calls += 1
+        return pd.DataFrame(
+            {
+                "trade_date": [trade_date],
+                "instrument_id": ["XSHG:600000"],
+                "open": [10.0],
+                "high": [10.0],
+                "low": [10.0],
+                "close": [10.0],
+                "pre_close": [10.0],
+                "volume_shares": [100],
+                "turnover_cny": [1000.0],
+            }
+        )
+
+
+class _ProbeFailureSource(_MarketCalendarSource):
+    def __init__(self, trade_date: date, error: Exception) -> None:
+        super().__init__(trade_date)
+        self.error = error
+
+    def resolve_financial_batch_mode(self) -> str:
+        raise self.error
+
+    def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+
+    def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+
+    def fetch_financial_pit_by_symbol(
+        self,
+        instrument_id: str,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        return pd.DataFrame(columns=FINANCIAL_PIT_COLS)
+
+
+def _market_and_financial_config() -> SourcesConfig:
+    return SourcesConfig(
+        datasets={
+            "trade_cal": DatasetRouteConfig(primary="tushare"),
+            "daily": DatasetRouteConfig(primary="tushare"),
+            "financial_pit": DatasetRouteConfig(
+                primary="tushare", fallback=[], forbid_cross_source_mix=True
+            ),
+        }
+    )
+
+
+def test_default_update_calendar_write_is_the_only_identity_failure_exception(
+    tmp_path: Path,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+    default_store = DataStore(tmp_path / "default", sources_config=cfg)
+    default_source = _MarketCalendarSource(target)
+
+    with pytest.raises(QuantError) as default_exc:
+        update(
+            default_store,
+            {"tushare": default_source},  # type: ignore[dict-item]
+            cfg,
+            target,
+        )
+
+    assert default_exc.value.code == SOURCE_UNSUPPORTED
+    assert default_store.read_canonical("trade_cal")["trade_date"].tolist() == [target]
+    assert {
+        path.relative_to(default_store.raw_dir).parts[1]
+        for path in default_store.raw_dir.rglob("*.parquet")
+    } == {"trade_cal"}
+    assert {
+        path.relative_to(default_store.canonical_dir).parts[0]
+        for path in default_store.canonical_dir.rglob("*.parquet")
+    } == {"trade_cal.parquet"}
+    assert not default_store.canonical_path("daily").exists()
+    assert not default_store.canonical_path("financial_pit").exists()
+    assert default_source.daily_calls == 0
+
+    explicit_store = DataStore(tmp_path / "explicit", sources_config=cfg)
+    explicit_source = _MarketCalendarSource(target)
+    with pytest.raises(QuantError) as explicit_exc:
+        update(
+            explicit_store,
+            {"tushare": explicit_source},  # type: ignore[dict-item]
+            cfg,
+            target,
+            datasets=["trade_cal", "daily", "financial_pit"],
+        )
+
+    assert explicit_exc.value.code == SOURCE_UNSUPPORTED
+    assert not list(explicit_store.canonical_dir.rglob("*.parquet"))
+    assert not explicit_store.canonical_path("trade_cal").exists()
+    assert not explicit_store.canonical_path("daily").exists()
+    assert not explicit_store.canonical_path("financial_pit").exists()
+    assert not list(explicit_store.raw_dir.rglob("*.parquet"))
+    assert explicit_source.daily_calls == 0
+
+
+def test_default_update_metadata_refresh_does_not_widen_calendar_exception(
+    tmp_path: Path,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+    source = _MarketCalendarSource(target)
+    raw_before = set(store.raw_dir.rglob("*.parquet"))
+
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            target,
+            refresh_metadata=True,
+        )
+
+    assert exc_info.value.code == SOURCE_UNSUPPORTED
+    assert set(store.raw_dir.rglob("*.parquet")) == raw_before
+    assert source.daily_calls == 0
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        QuantError(SOURCE_RATE_LIMITED, "probe rate limited"),
+        QuantError(SOURCE_UNSUPPORTED, "structured probe unsupported"),
+        QuantError(DATA_QUALITY_BLOCKER, "probe data integrity failure"),
+        QuantError(CFG_INVALID, "probe config failure"),
+        RuntimeError("offline probe failure"),
+    ],
+)
+def test_default_update_financial_probe_errors_precede_market_writes(
+    tmp_path: Path,
+    error: Exception,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+    source = _ProbeFailureSource(target, error)
+
+    with pytest.raises(type(error)) as exc_info:
+        update(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            target,
+        )
+
+    assert exc_info.value is error
+    assert source.daily_calls == 0
+    assert not store.canonical_path("daily").exists()
+    assert not store.canonical_path("financial_pit").exists()
+
+
+@pytest.mark.parametrize("operation", ["sync", "update"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        QuantError(SOURCE_RATE_LIMITED, "explicit probe rate limited"),
+        QuantError(DATA_QUALITY_BLOCKER, "explicit probe integrity failure"),
+        QuantError(CFG_INVALID, "explicit probe config failure"),
+    ],
+)
+def test_explicit_financial_probe_errors_ignore_missing_policy(
+    tmp_path: Path,
+    operation: str,
+    error: QuantError,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+    cfg.datasets["financial_pit"].missing_policy = "derive_in_backtest"
+    store = DataStore(tmp_path / operation, sources_config=cfg)
+    source = _ProbeFailureSource(target, error)
+
+    with pytest.raises(QuantError) as exc_info:
+        if operation == "sync":
+            sync(
+                store,
+                {"tushare": source},  # type: ignore[dict-item]
+                cfg,
+                target,
+                target,
+                datasets=["financial_pit"],
+            )
+        else:
+            update(
+                store,
+                {"tushare": source},  # type: ignore[dict-item]
+                cfg,
+                target,
+                datasets=["financial_pit"],
+            )
+
+    assert exc_info.value is error
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not list(store.canonical_dir.rglob("*.parquet"))
+
+
+def test_financial_only_probe_failure_with_missing_calendar_has_zero_writes(
+    tmp_path: Path,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    error = QuantError(SOURCE_RATE_LIMITED, "probe rate limited")
+    source = _ProbeFailureSource(target, error)
+
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            target,
+            datasets=["financial_pit"],
+        )
+
+    assert exc_info.value is error
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not store.canonical_path("trade_cal").exists()
+    assert not store.canonical_path("financial_pit").exists()
+
+
+def test_closed_updates_do_not_probe_or_require_default_financial_adapter(
+    tmp_path: Path,
+) -> None:
+    target = date(2024, 4, 27)
+    cfg = _market_and_financial_config()
+
+    default_store = DataStore(tmp_path / "default", sources_config=cfg)
+    default_store.write_canonical("trade_cal", _trade_cal_df([(target, False)]))
+    default_source = _MarketCalendarSource(target)
+    default_report = update(
+        default_store,
+        {"tushare": default_source},  # type: ignore[dict-item]
+        cfg,
+        target,
+    )
+    assert default_report.steps == []
+    assert default_source.daily_calls == 0
+
+    explicit_store = DataStore(tmp_path / "explicit", sources_config=cfg)
+    explicit_store.write_canonical("trade_cal", _trade_cal_df([(target, False)]))
+    explicit_source = _StructuredFinancialSource()
+    explicit_report = update(
+        explicit_store,
+        {"tushare": explicit_source},  # type: ignore[dict-item]
+        cfg,
+        target,
+        datasets=["daily", "financial_pit"],
+    )
+    assert explicit_report.steps == []
+    assert explicit_source.resolve_calls == 0
+    assert not explicit_store.canonical_path("daily").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("primary", "akshare"),
+        ("primary", "unknown"),
+        ("primary", {"name": "tushare"}),
+        ("fallback", ["akshare"]),
+        ("forbid_cross_source_mix", False),
+        ("financial_batch_mode", "bogus"),
+    ],
+)
+def test_default_closed_update_rejects_mutated_financial_config(
+    tmp_path: Path,
+    field: str,
+    value: Any,
+) -> None:
+    target = date(2024, 4, 27)
+    cfg = _market_and_financial_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, False)]))
+    if field == "financial_batch_mode":
+        setattr(cfg.tushare, field, value)
+    else:
+        setattr(cfg.datasets["financial_pit"], field, value)
+    source = _StructuredFinancialSource()
+
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            target,
+        )
+
+    assert exc_info.value.code == CFG_INVALID
+    assert source.resolve_calls == 0
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not store.canonical_path("financial_pit").exists()
+
+
+def _market_only_config() -> SourcesConfig:
+    return SourcesConfig(
+        datasets={
+            "trade_cal": DatasetRouteConfig(primary="tushare"),
+            "daily": DatasetRouteConfig(primary="tushare"),
+        }
+    )
+
+
+def test_omitted_financial_route_default_update_runs_market_without_probe(
+    tmp_path: Path,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_only_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+    source = _ProbeFailureSource(
+        target, QuantError(SOURCE_RATE_LIMITED, "must not probe")
+    )
+
+    report = update(
+        store,
+        {"tushare": source},  # type: ignore[dict-item]
+        cfg,
+        target,
+    )
+
+    assert [step.dataset for step in report.steps] == ["daily"]
+    assert report.steps[0].status == "completed"
+    assert not store.canonical_path("financial_pit").exists()
+
+
+@pytest.mark.parametrize("operation", ["sync", "update"])
+def test_omitted_financial_route_explicit_request_fails_without_writes(
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_only_config()
+    store = DataStore(tmp_path / operation, sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+    source = _StructuredFinancialSource()
+
+    with pytest.raises(QuantError) as exc_info:
+        if operation == "sync":
+            sync(
+                store,
+                {"tushare": source},  # type: ignore[dict-item]
+                cfg,
+                target,
+                target,
+                datasets=["financial_pit"],
+            )
+        else:
+            update(
+                store,
+                {"tushare": source},  # type: ignore[dict-item]
+                cfg,
+                target,
+                datasets=["financial_pit"],
+            )
+
+    assert exc_info.value.code == CFG_INVALID
+    assert source.resolve_calls == 0
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not store.canonical_path("financial_pit").exists()
+
+
+@pytest.mark.parametrize("operation", ["default", "sync", "update"])
+def test_missing_financial_adapter_is_source_unsupported_before_writes(
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+    store = DataStore(tmp_path / operation, sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+
+    with pytest.raises(QuantError) as exc_info:
+        if operation == "sync":
+            sync(
+                store,
+                {},
+                cfg,
+                target,
+                target,
+                datasets=["financial_pit"],
+            )
+        else:
+            update(
+                store,
+                {},
+                cfg,
+                target,
+                datasets=None if operation == "default" else ["financial_pit"],
+            )
+
+    assert exc_info.value.code == SOURCE_UNSUPPORTED
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not store.canonical_path("daily").exists()
+    assert not store.canonical_path("financial_pit").exists()
+
+
+def test_explicit_mixed_closed_update_rejects_wrong_adapter_before_skip(
+    tmp_path: Path,
+) -> None:
+    target = date(2024, 4, 27)
+    cfg = _market_and_financial_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, False)]))
+    source = _StructuredFinancialSource(name="wrong")
+
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},  # type: ignore[dict-item]
+            cfg,
+            target,
+            datasets=["daily", "financial_pit"],
+        )
+
+    assert exc_info.value.code == SOURCE_UNSUPPORTED
+    assert source.resolve_calls == 0
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not store.canonical_path("financial_pit").exists()
+
+
+def test_explicit_market_only_update_never_checks_financial_adapter(
+    tmp_path: Path,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+    source = _MarketCalendarSource(target)
+
+    report = update(
+        store,
+        {"tushare": source},  # type: ignore[dict-item]
+        cfg,
+        target,
+        datasets=["daily"],
+    )
+
+    assert [step.dataset for step in report.steps] == ["daily"]
+    assert source.daily_calls == 1
+    assert not list((store.raw_dir / "tushare" / "financial_pit").rglob("*.parquet"))
+    assert not store.canonical_path("financial_pit").exists()
+
+
+@pytest.mark.parametrize(
+    "probe_error",
+    [
+        RuntimeError("permission denied: no access"),
+        QuantError(SOURCE_UNSUPPORTED, "VIP endpoint unsupported"),
+    ],
+)
+def test_auto_probe_fallback_runs_default_and_explicit_by_symbol_paths(
+    tmp_path: Path,
+    probe_error: Exception,
+) -> None:
+    target = date(2024, 4, 29)
+    cfg = _market_and_financial_config()
+
+    default_store = DataStore(tmp_path / "default", sources_config=cfg)
+    default_store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+    default_client = FakeFinancialTushareClient(
+        endpoint_errors={"income_vip": probe_error}
+    )
+    default_source = TushareSource(
+        client=default_client, financial_batch_mode="auto", retry_times=0
+    )
+    default_report = update(
+        default_store,
+        {"tushare": default_source},
+        cfg,
+        target,
+    )
+    assert [step.dataset for step in default_report.steps] == ["daily"]
+    assert len([c for c in default_client.calls if c[0] == "income_vip"]) == 1
+    assert not any(
+        name in _FINANCIAL_ENDPOINT_NAMES and name != "income_vip"
+        for name, _ in default_client.calls
+    )
+    assert not default_store.canonical_path("financial_pit").exists()
+
+    explicit_store = DataStore(tmp_path / "explicit", sources_config=cfg)
+    explicit_store.write_canonical("trade_cal", _trade_cal_df([(target, True)]))
+    explicit_client = FakeFinancialTushareClient(
+        endpoint_errors={"income_vip": probe_error}
+    )
+    explicit_source = TushareSource(
+        client=explicit_client, financial_batch_mode="auto", retry_times=0
+    )
+    explicit_report = update(
+        explicit_store,
+        {"tushare": explicit_source},
+        cfg,
+        target,
+        datasets=["financial_pit"],
+        instruments=["600000.SH"],
+    )
+    assert [step.status for step in explicit_report.steps] == ["completed"]
+    assert explicit_report.steps[0].checkpoint_key == "XSHG:600000"
+    assert len([c for c in explicit_client.calls if c[0] == "income_vip"]) == 1
+    assert any(name == "income" for name, _ in explicit_client.calls)
+    assert "XSHG:600000" in set(
+        explicit_store.read_canonical("financial_pit")["instrument_id"]
+    )
+
+
+def test_akshare_and_market_only_source_financial_pit_raise_source_unsupported(
     tmp_path: Path,
 ) -> None:
     ak = AKShareSource()
@@ -1240,40 +2070,15 @@ def test_akshare_and_market_only_source_route_financial_pit_raise_source_unsuppo
     assert exc_symbol.value.code == SOURCE_UNSUPPORTED
 
     class _MarketOnlySource:
-        name = "market_only"
+        name = "tushare"
 
-    custom_cfg = SourcesConfig(
-        datasets={
-            "financial_pit": DatasetRouteConfig(
-                primary="akshare", fallback=[], forbid_cross_source_mix=True
-            )
-        }
-    )
-    store = DataStore(tmp_path / "ak", sources_config=custom_cfg)
-    with pytest.raises(QuantError) as exc_sync:
-        sync(
-            store,
-            {"akshare": ak},
-            custom_cfg,
-            date(2024, 1, 1),
-            date(2024, 3, 31),
-            datasets=["financial_pit"],
-        )
-    assert exc_sync.value.code == SOURCE_UNSUPPORTED
-
-    market_only_cfg = SourcesConfig(
-        datasets={
-            "financial_pit": DatasetRouteConfig(
-                primary="market_only", fallback=[], forbid_cross_source_mix=True
-            )
-        }
-    )
-    market_only_store = DataStore(tmp_path / "market_only", sources_config=market_only_cfg)
+    cfg = _financial_only_config()
+    store = DataStore(tmp_path / "market_only", sources_config=cfg)
     with pytest.raises(QuantError) as exc_market_only:
         sync(
-            market_only_store,
-            {"market_only": _MarketOnlySource()},  # type: ignore[dict-item]
-            market_only_cfg,
+            store,
+            {"tushare": _MarketOnlySource()},  # type: ignore[dict-item]
+            cfg,
             date(2024, 1, 1),
             date(2024, 3, 31),
             datasets=["financial_pit"],
@@ -1829,6 +2634,225 @@ def test_update_vip_normal_tuesday_overlap_is_bounded(tmp_path: Path) -> None:
     assert all(step.status == "completed" for step in report.steps)
 
 
+@pytest.mark.parametrize(
+    ("status", "note"),
+    [
+        ("completed", None),
+        ("completed", ""),
+        ("completed", "2024-04-26 "),
+        ("completed", "2024-04-26T00:00:00"),
+        ("completed", "not-a-date"),
+        ("completed", "20240426"),
+        ("failed", "2024-04-26"),
+    ],
+)
+def test_update_vip_invalid_watermark_fails_before_announcement_io(
+    tmp_path: Path,
+    status: str,
+    note: str | None,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    store.record_checkpoint(
+        "financial_pit",
+        "vip_ann_watermark",
+        status=status,  # type: ignore[arg-type]
+        source="tushare",
+        row_count=17,
+        note=note,
+    )
+    before = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert before is not None
+    before_fields = (
+        before.status,
+        before.source,
+        before.row_count,
+        before.note,
+        before.updated_at,
+    )
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},
+            cfg,
+            date(2024, 4, 29),
+            datasets=["financial_pit"],
+        )
+
+    error = exc_info.value
+    assert error.code == CFG_INVALID
+    assert error.details["key"] == "vip_ann_watermark"
+    assert error.details["status"] == status
+    assert error.details["note"] == note
+    assert "--no-resume" in error.details["repair_guidance"]
+    assert "continuous coverage" in error.details["repair_guidance"]
+    after = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert after is not None
+    assert (
+        after.status,
+        after.source,
+        after.row_count,
+        after.note,
+        after.updated_at,
+    ) == before_fields
+    assert _ann_query_dates(client.calls) == set()
+    assert not list((store.raw_dir / "tushare" / "financial_pit").rglob("*.parquet"))
+    assert not store.canonical_path("financial_pit").exists()
+    assert store.get_checkpoint("financial_pit", "ann:2024-04-26") is None
+
+
+def test_invalid_watermark_backfill_and_trusted_retry_close_coverage_gap(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    store.record_checkpoint(
+        "financial_pit",
+        "vip_ann_watermark",
+        status="completed",
+        source="tushare",
+        row_count=0,
+        note="2024-04-23 ",
+    )
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},
+            cfg,
+            date(2024, 4, 29),
+            datasets=["financial_pit"],
+        )
+    assert exc_info.value.code == CFG_INVALID
+    assert _ann_query_dates(client.calls) == set()
+
+    repaired = sync(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 1, 1),
+        date(2024, 3, 31),
+        datasets=["financial_pit"],
+        resume=False,
+    )
+    assert repaired.completed_count == 9
+    assert all(step.status == "completed" for step in repaired.steps)
+    assert not store.read_canonical("financial_pit").empty
+
+    store.record_checkpoint(
+        "financial_pit",
+        "vip_ann_watermark",
+        status="completed",
+        source="tushare",
+        row_count=0,
+        note="2024-04-23",
+    )
+    client.calls.clear()
+    retried = update(
+        store,
+        {"tushare": source},
+        cfg,
+        date(2024, 4, 29),
+        datasets=["financial_pit"],
+    )
+
+    expected_days = {
+        f"202404{day:02d}" for day in range(24, 30)
+    }
+    assert _ann_query_dates(client.calls) == expected_days
+    assert all(step.status == "completed" for step in retried.steps)
+    watermark = store.get_checkpoint("financial_pit", "vip_ann_watermark")
+    assert watermark is not None
+    assert watermark.status == "completed"
+    assert watermark.note == "2024-04-29"
+    assert {"XSHG:600111", "XSHG:600222"} <= set(
+        store.read_canonical("financial_pit")["instrument_id"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "endpoint"),
+    [("vip", "income_vip"), ("by_symbol", "income")],
+)
+def test_financial_period_and_by_symbol_ignore_missing_policy(
+    tmp_path: Path,
+    mode: str,
+    endpoint: str,
+) -> None:
+    cfg = SourcesConfig(
+        datasets={
+            "financial_pit": DatasetRouteConfig(
+                primary="tushare",
+                fallback=[],
+                forbid_cross_source_mix=True,
+                missing_policy="derive_in_backtest",
+            )
+        }
+    )
+    store = DataStore(tmp_path / mode, sources_config=cfg)
+    client = FakeFinancialTushareClient()
+    client.endpoint_errors[endpoint] = RuntimeError("permission denied: no access")
+    source = TushareSource(client=client, financial_batch_mode=mode)  # type: ignore[arg-type]
+
+    with pytest.raises(QuantError) as exc_info:
+        sync(
+            store,
+            {"tushare": source},
+            cfg,
+            date(2024, 3, 31),
+            date(2024, 3, 31),
+            datasets=["financial_pit"],
+            instruments=["600000.SH"] if mode == "by_symbol" else None,
+        )
+
+    assert exc_info.value.code == SOURCE_AUTH_FAILED
+    checkpoint_key = (
+        "2022-03-31"
+        if mode == "vip"
+        else "XSHG:600000:2024-03-31_2024-03-31"
+    )
+    checkpoint = store.get_checkpoint("financial_pit", checkpoint_key)
+    assert checkpoint is not None
+    assert checkpoint.status == "failed"
+    assert not store.canonical_path("financial_pit").exists()
+
+
+def test_bad_watermark_does_not_roll_back_completed_market_steps(
+    tmp_path: Path,
+) -> None:
+    cfg = load_sources_config()
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    target = date(2024, 4, 29)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    store.record_checkpoint(
+        "financial_pit",
+        "vip_ann_watermark",
+        status="completed",
+        source="tushare",
+        row_count=0,
+        note="2024-04-26 ",
+    )
+    client = FakeFinancialTushareClient()
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    with pytest.raises(QuantError) as exc_info:
+        update(store, {"tushare": source}, cfg, target)
+
+    assert exc_info.value.code == CFG_INVALID
+    market_checkpoint = store.get_checkpoint("daily", target.isoformat())
+    assert market_checkpoint is not None
+    assert market_checkpoint.status == "completed"
+    assert list((store.raw_dir / "tushare" / "daily").rglob("*.parquet"))
+    assert _ann_query_dates(client.calls) == set()
+
+
 def test_update_vip_missing_policy_skipped_day_fails_closed_without_advancing_watermark(
     tmp_path: Path,
 ) -> None:
@@ -1894,6 +2918,49 @@ def test_update_vip_missing_policy_skipped_day_fails_closed_without_advancing_wa
     assert all(step.status == "completed" for step in report_retry.steps)
     watermark_retry = store.get_checkpoint("financial_pit", "vip_ann_watermark")
     assert watermark_retry is not None and watermark_retry.note == "2024-04-29"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        QuantError(SOURCE_RATE_LIMITED, "announcement rate limited"),
+        QuantError(DATA_QUALITY_BLOCKER, "announcement integrity failure"),
+    ],
+)
+def test_vip_ann_missing_policy_never_swallows_hard_source_errors(
+    tmp_path: Path,
+    error: QuantError,
+) -> None:
+    cfg = SourcesConfig(
+        datasets={
+            "financial_pit": DatasetRouteConfig(
+                primary="tushare",
+                fallback=[],
+                forbid_cross_source_mix=True,
+                missing_policy="derive_in_backtest",
+            )
+        }
+    )
+    store = DataStore(tmp_path / "store", sources_config=cfg)
+    store.write_canonical("trade_cal", _trade_cal_df(_vip_cal_rows_full_week()))
+    client = FakeFinancialTushareClient(endpoint_errors={"income_vip": error})
+    source = TushareSource(client=client, financial_batch_mode="vip")
+
+    with pytest.raises(QuantError) as exc_info:
+        update(
+            store,
+            {"tushare": source},
+            cfg,
+            date(2024, 4, 29),
+            datasets=["financial_pit"],
+        )
+
+    assert exc_info.value.code == error.code
+    checkpoint = store.get_checkpoint("financial_pit", "ann:2024-04-26")
+    assert checkpoint is not None
+    assert checkpoint.status == "failed"
+    assert store.get_checkpoint("financial_pit", "vip_ann_watermark") is None
+    assert not store.canonical_path("financial_pit").exists()
 
 
 def test_update_vip_allows_resumed_non_overlap_uncovered_day_and_advances_watermark(
@@ -2422,6 +3489,48 @@ def test_cli_sync_and_update_instruments_wiring_and_run_meta(
     assert metas2[0].params["date"] == "2024-04-27"
     assert metas2[0].params["datasets"] == ["financial_pit"]
     assert metas2[0].params["instruments"] == ["XSHG:600000"]
+
+
+def test_cli_financial_probe_failure_preserves_exit_code_and_run_meta(
+    tmp_path: Path,
+) -> None:
+    target = date(2024, 4, 29)
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    error = QuantError(SOURCE_RATE_LIMITED, "CLI probe rate limited")
+    source = _ProbeFailureSource(target, error)
+
+    def _factory(
+        cfg: SourcesConfig, paths: RuntimePathsConfig
+    ) -> dict[str, Any]:
+        return {"tushare": source}
+
+    rc = main(
+        [
+            "data",
+            "update",
+            "--date",
+            target.isoformat(),
+            "--datasets",
+            "financial_pit",
+            "--data-dir",
+            str(data_dir),
+            "--runs-dir",
+            str(runs_dir),
+            "--skip-quality",
+        ],
+        source_factory=_factory,
+    )
+
+    assert rc == 1
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].status == "failed"
+    assert metas[0].error_code == SOURCE_RATE_LIMITED
+    assert metas[0].params["datasets"] == ["financial_pit"]
+    store = DataStore(data_dir)
+    assert not list(store.raw_dir.rglob("*.parquet"))
+    assert not list(store.canonical_dir.rglob("*.parquet"))
 
 
 def test_cli_probe_writes_financial_pit_mode_note(tmp_path: Path) -> None:

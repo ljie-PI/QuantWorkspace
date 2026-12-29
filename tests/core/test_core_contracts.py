@@ -17,6 +17,7 @@ from qw.__main__ import build_parser, main
 from qw.core import errors
 from qw.core.calendar import TradingCalendar
 from qw.core.config import (
+    DatasetRouteConfig,
     FinancialBatchMode,
     SourcesConfig,
     TushareSourceConfig,
@@ -977,6 +978,61 @@ def test_financial_pit_config_and_capabilities_contracts(tmp_path: Path) -> None
     with pytest.raises(errors.QuantError) as exc_info:
         load_yaml_config(bad_mode_yaml, SourcesConfig)
     assert exc_info.value.code == errors.CFG_INVALID
+
+
+@pytest.mark.parametrize(
+    ("route_yaml", "tushare_yaml"),
+    [
+        ("primary: akshare, fallback: [], forbid_cross_source_mix: true", ""),
+        ("primary: unknown, fallback: [], forbid_cross_source_mix: true", ""),
+        ("primary: tushare, fallback: [akshare], forbid_cross_source_mix: true", ""),
+        ("primary: tushare, fallback: [], forbid_cross_source_mix: false", ""),
+        (
+            "primary: tushare, fallback: [], forbid_cross_source_mix: true",
+            "tushare:\n  financial_batch_mode: bogus\n",
+        ),
+    ],
+)
+def test_load_sources_config_rejects_invalid_financial_route_or_mode(
+    tmp_path: Path,
+    route_yaml: str,
+    tushare_yaml: str,
+) -> None:
+    path = tmp_path / "sources.yaml"
+    path.write_text(
+        "datasets:\n"
+        f"  financial_pit: {{{route_yaml}}}\n"
+        f"{tushare_yaml}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(errors.QuantError) as exc_info:
+        load_sources_config(path)
+
+    assert exc_info.value.code == errors.CFG_INVALID
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        DatasetRouteConfig(
+            primary="akshare", fallback=[], forbid_cross_source_mix=True
+        ),
+        DatasetRouteConfig(
+            primary="tushare", fallback=["akshare"], forbid_cross_source_mix=True
+        ),
+        DatasetRouteConfig(
+            primary="tushare", fallback=[], forbid_cross_source_mix=False
+        ),
+    ],
+)
+def test_financial_pit_route_requires_tushare_single_source(
+    route: DatasetRouteConfig,
+) -> None:
+    with pytest.raises(ValidationError):
+        SourcesConfig(datasets={"financial_pit": route})
+
+    assert SourcesConfig(datasets={}).datasets == {}
 
 
 def test_financial_pit_data_source_optional_protocol_and_frozen_data_source_intact() -> None:
