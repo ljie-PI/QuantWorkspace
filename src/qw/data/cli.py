@@ -301,6 +301,7 @@ def _handle_sync(
     datasets = _parse_str_list(args.datasets)
     index_ids = _parse_str_list(args.index_ids) or []
     instruments = _parse_str_list(args.instruments)
+    layer1_quality: list[dict[str, Any]] = []
     params: dict[str, Any] = {
         "start": args.start,
         "end": args.end,
@@ -311,6 +312,7 @@ def _handle_sync(
         "fill_fallback": bool(args.fill_fallback),
         "skip_quality": bool(args.skip_quality),
         "sources_config": str(Path(args.sources_config)),
+        "layer1_quality": layer1_quality,
     }
 
     def _run(add_artifact: ArtifactRegistrar) -> None:
@@ -347,6 +349,16 @@ def _handle_sync(
             )
             for td in cal.range(start_d, end_d):
                 l1 = checker.run_layer1(td, raise_on_blocker=False, persist_log=True)
+                layer1_quality.append(
+                    {
+                        "trade_date": l1.trade_date.isoformat(),
+                        "layer": l1.layer,
+                        "scope": l1.scope,
+                        "status": l1.status,
+                        "warning_count": l1.warning_count,
+                        "blocker_count": l1.blocker_count,
+                    }
+                )
                 print(f"qw data sync {td.isoformat()}:")
                 print(_format_quality_summary(l1))
                 if l1.status == "blocked":
@@ -355,6 +367,10 @@ def _handle_sync(
                         if chk.sample_uri:
                             last_report_uri = chk.sample_uri
                             add_artifact(chk.sample_uri)
+
+        qlog_path = store.canonical_path("quality_log")
+        if layer1_quality and qlog_path.is_file():
+            add_artifact(str(qlog_path))
 
         if blocked_dates:
             raise QuantError(
@@ -393,6 +409,7 @@ def _handle_update(
     datasets = _parse_str_list(args.datasets)
     index_ids = _parse_str_list(args.index_ids) or []
     instruments = _parse_str_list(args.instruments)
+    layer1_quality: dict[str, Any] = {}
     params: dict[str, Any] = {
         "date": args.date,
         "refresh_metadata": bool(args.refresh_metadata),
@@ -402,6 +419,7 @@ def _handle_update(
         "fill_fallback": bool(args.fill_fallback),
         "skip_quality": bool(args.skip_quality),
         "sources_config": str(Path(args.sources_config)),
+        "layer1_quality": layer1_quality,
     }
 
     def _run(add_artifact: ArtifactRegistrar) -> None:
@@ -433,7 +451,22 @@ def _handle_update(
                 sources_config=sources_cfg,
                 now_fn=now_fn,
             )
-            l1 = checker.run_layer1(trade_d, raise_on_blocker=True, persist_log=True)
+            qlog_path = store.canonical_path("quality_log")
+            try:
+                l1 = checker.run_layer1(trade_d, raise_on_blocker=True, persist_log=True)
+            finally:
+                if qlog_path.is_file():
+                    add_artifact(str(qlog_path))
+            layer1_quality.update(
+                {
+                    "trade_date": l1.trade_date.isoformat(),
+                    "layer": l1.layer,
+                    "scope": l1.scope,
+                    "status": l1.status,
+                    "warning_count": l1.warning_count,
+                    "blocker_count": l1.blocker_count,
+                }
+            )
             print(f"qw data update {trade_d.isoformat()}:")
             print(_format_quality_summary(l1))
 

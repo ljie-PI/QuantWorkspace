@@ -2272,7 +2272,100 @@ def test_cli_export_qlib_records_board_params_in_run_meta(
     assert metas[0].params["include_all_boards"] is False
 
 
-def test_cli_update_surfaces_skipped_limit_suspend_as_warning_without_blocking(
+def test_cli_sync_records_layer1_warning_and_clean_pass_in_run_meta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cal_dates, tables = _build_e2e_dataset()
+    now_dt = datetime(2026, 7, 15, 15, 35, tzinfo=SHANGHAI_TZ)
+
+    class _SkipLimitSuspendSource(_SyntheticPrimarySource):
+        def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
+            raise QuantError(code=SOURCE_AUTH_FAILED, message="stk_limit needs 5000 pts")
+
+        def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
+            raise QuantError(code=SOURCE_AUTH_FAILED, message="suspend needs 5000 pts")
+
+    def _run_sync(
+        primary: _SyntheticPrimarySource,
+        data_dir: Path,
+        runs_dir: Path,
+        start: date,
+        end: date,
+    ) -> tuple[int, RunMeta]:
+        ak = _SyntheticAkshareSource(tables["daily"].head(1))
+
+        def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
+            return {"tushare": primary, "akshare": ak}
+
+        monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+        monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+        rc = main(
+            [
+                "data",
+                "sync",
+                "--start",
+                start.isoformat(),
+                "--end",
+                end.isoformat(),
+            ],
+            source_factory=_factory,
+            now_fn=lambda: now_dt,
+        )
+        metas = _load_all_run_metas(runs_dir)
+        assert len(metas) == 1
+        return rc, metas[0]
+
+    warning_data_dir = tmp_path / "warning_data"
+    warning_rc, warning_meta = _run_sync(
+        _SkipLimitSuspendSource(**tables),
+        warning_data_dir,
+        tmp_path / "warning_runs",
+        cal_dates[0],
+        cal_dates[1],
+    )
+    assert warning_rc == EXIT_OK
+    assert warning_meta.status == "success"
+    assert warning_meta.error_code is None
+    assert warning_meta.params["layer1_quality"] == [
+        {
+            "trade_date": trade_date.isoformat(),
+            "layer": "layer1",
+            "scope": "market",
+            "status": "warning",
+            "warning_count": 2,
+            "blocker_count": 0,
+        }
+        for trade_date in cal_dates[:2]
+    ]
+    warning_qlog = str(DataStore(warning_data_dir).canonical_path("quality_log"))
+    assert warning_meta.artifacts.count(warning_qlog) == 1
+
+    clean_data_dir = tmp_path / "clean_data"
+    clean_rc, clean_meta = _run_sync(
+        _SyntheticPrimarySource(**tables),
+        clean_data_dir,
+        tmp_path / "clean_runs",
+        cal_dates[0],
+        cal_dates[0],
+    )
+    assert clean_rc == EXIT_OK
+    assert clean_meta.status == "success"
+    assert clean_meta.params["layer1_quality"] == [
+        {
+            "trade_date": cal_dates[0].isoformat(),
+            "layer": "layer1",
+            "scope": "market",
+            "status": "pass",
+            "warning_count": 0,
+            "blocker_count": 0,
+        }
+    ]
+    clean_qlog = str(DataStore(clean_data_dir).canonical_path("quality_log"))
+    assert clean_meta.artifacts.count(clean_qlog) == 1
+
+
+def test_cli_update_records_layer1_warning_and_clean_pass_in_run_meta(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -2317,6 +2410,16 @@ def test_cli_update_surfaces_skipped_limit_suspend_as_warning_without_blocking(
     assert len(metas) == 1
     assert metas[0].status == "success"
     assert metas[0].error_code is None
+    assert metas[0].params["layer1_quality"] == {
+        "trade_date": target_date.isoformat(),
+        "layer": "layer1",
+        "scope": "market",
+        "status": "warning",
+        "warning_count": 2,
+        "blocker_count": 0,
+    }
+    warning_qlog = str(DataStore(data_dir).canonical_path("quality_log"))
+    assert metas[0].artifacts.count(warning_qlog) == 1
 
     store = DataStore(data_dir)
     logs = store.read_quality_log_records(trade_date=target_date, layer="layer1")
@@ -2324,6 +2427,33 @@ def test_cli_update_surfaces_skipped_limit_suspend_as_warning_without_blocking(
     assert logs[0].status == "warning"
     assert logs[0].blocker_count == 0
     assert logs[0].warning_count == 2
+
+    clean_data_dir = tmp_path / "clean_data"
+    clean_runs_dir = tmp_path / "clean_runs"
+    primary = _SyntheticPrimarySource(**tables)
+    ak = _SyntheticAkshareSource(tables["daily"].head(1))
+    monkeypatch.setenv("QUANT_DATA_DIR", str(clean_data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(clean_runs_dir))
+
+    clean_rc = main(
+        ["data", "update", "--date", target_date.isoformat()],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert clean_rc == EXIT_OK
+    clean_metas = _load_all_run_metas(clean_runs_dir)
+    assert len(clean_metas) == 1
+    assert clean_metas[0].status == "success"
+    assert clean_metas[0].params["layer1_quality"] == {
+        "trade_date": target_date.isoformat(),
+        "layer": "layer1",
+        "scope": "market",
+        "status": "pass",
+        "warning_count": 0,
+        "blocker_count": 0,
+    }
+    clean_qlog = str(DataStore(clean_data_dir).canonical_path("quality_log"))
+    assert clean_metas[0].artifacts.count(clean_qlog) == 1
 
 
 def test_cli_sync_blocks_on_layer1_without_duplicate_artifacts(
@@ -2349,7 +2479,8 @@ def test_cli_sync_blocks_on_layer1_without_duplicate_artifacts(
         return {"tushare": primary, "akshare": ak}
 
     runs_dir = tmp_path / "runs"
-    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "data_store"))
+    data_dir = tmp_path / "data_store"
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
     monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
 
     rc = main(
@@ -2371,6 +2502,16 @@ def test_cli_sync_blocks_on_layer1_without_duplicate_artifacts(
     assert len(metas) == 1
     assert metas[0].status == "blocked"
     assert metas[0].error_code == DATA_QUALITY_BLOCKER
+    assert [entry["trade_date"] for entry in metas[0].params["layer1_quality"]] == [
+        trade_date.isoformat() for trade_date in cal_dates[:2]
+    ]
+    assert [entry["status"] for entry in metas[0].params["layer1_quality"]] == [
+        "blocked",
+        "blocked",
+    ]
+    assert all(entry["blocker_count"] > 0 for entry in metas[0].params["layer1_quality"])
+    qlog = str(DataStore(data_dir).canonical_path("quality_log"))
+    assert metas[0].artifacts.count(qlog) == 1
     assert len(metas[0].artifacts) == len(set(metas[0].artifacts))
 
 
@@ -2433,6 +2574,8 @@ def test_cli_update_blocks_on_layer1_and_skips_closed_day(
     assert metas[0].status == "success"
     assert metas[1].status == "blocked"
     assert metas[1].error_code == DATA_QUALITY_BLOCKER
+    blocked_qlog = str(DataStore(data_dir).canonical_path("quality_log"))
+    assert metas[1].artifacts.count(blocked_qlog) == 1
     assert metas[2].status == "failed"
     assert metas[2].error_code == CFG_INVALID
 

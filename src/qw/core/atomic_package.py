@@ -77,7 +77,7 @@ def verify_fin_and_read_bytes(
     try:
         fin_raw = json.loads(fin_path.read_text(encoding="utf-8"))
         fin = FinMarker.model_validate(fin_raw)
-    except (OSError, json.JSONDecodeError, ValidationError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError) as exc:
         raise QuantError(
             code=DATA_QUALITY_BLOCKER,
             message=f"invalid .fin marker schema: {fin_path.name}",

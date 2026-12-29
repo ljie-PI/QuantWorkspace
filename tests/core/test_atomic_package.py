@@ -118,6 +118,17 @@ def test_verify_raises_blocker_on_invalid_json_or_schema(
     assert exc_info.value.code == DATA_QUALITY_BLOCKER
 
 
+def test_verify_raises_blocker_on_invalid_utf8_marker(tmp_path: Path) -> None:
+    target = tmp_path / "daily.csv"
+    target.write_bytes(b"content")
+    Path(f"{target}.fin").write_bytes(b"\xff\xfe")
+
+    with pytest.raises(QuantError) as exc_info:
+        verify_fin_and_read_bytes(target)
+    assert exc_info.value.code == DATA_QUALITY_BLOCKER
+    assert "invalid .fin marker schema" in exc_info.value.message
+
+
 def test_verify_raises_blocker_on_file_mismatch_missing_target_and_byte_mismatch(
     tmp_path: Path,
 ) -> None:
