@@ -1508,6 +1508,63 @@ def test_cli_probe_wires_tushare_and_akshare_and_writes_run_meta(
     assert str(cap_out) in metas[0].artifacts
 
 
+def test_cli_probe_drops_legacy_qmt_export_and_preserves_custom_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    cal_dates, tables = _build_e2e_dataset()
+    target_date = cal_dates[-1]
+    cap_out = tmp_path / "capabilities.yaml"
+    secret = "legacy_qmt_secret_do_not_log"
+    cap_out.write_text(
+        "providers:\n"
+        "  qmt_export:\n"
+        "    sdk_version: legacy-qmt\n"
+        "    datasets:\n"
+        f"      daily: {{status: verified, note: {secret}}}\n"
+        "  custom_provider:\n"
+        "    sdk_version: custom-1.0\n"
+        "    datasets:\n"
+        "      custom_dataset: {status: unavailable, note: preserve custom provider}\n",
+        encoding="utf-8",
+    )
+    custom_provider = load_capabilities_manifest(cap_out).providers["custom_provider"]
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(tmp_path / "runs"))
+
+    primary = _SyntheticPrimarySource(**tables)
+    ak = _SyntheticAkshareSource(tables["daily"].loc[tables["daily"]["trade_date"] == target_date])
+
+    def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
+        return {"tushare": primary, "akshare": ak}
+
+    with caplog.at_level(logging.WARNING, logger="qw.data.sources.probe"):
+        rc = main(
+            ["data", "probe", "--output", str(cap_out)],
+            source_factory=_factory,
+        )
+    assert rc == EXIT_OK
+
+    rewritten = load_capabilities_manifest(cap_out)
+    assert set(rewritten.providers) == {"tushare", "akshare", "custom_provider"}
+    assert rewritten.providers["custom_provider"] == custom_provider
+    assert rewritten.providers["tushare"].datasets["daily"].status == "verified"
+    assert rewritten.providers["akshare"].datasets["market_spot"].status == "verified"
+    assert "qmt_export" not in cap_out.read_text(encoding="utf-8")
+    assert secret not in cap_out.read_text(encoding="utf-8")
+
+    migration_warnings = [
+        record.message
+        for record in caplog.records
+        if record.name == "qw.data.sources.probe"
+        and "qmt_export" in record.message
+        and "removed" in record.message.lower()
+    ]
+    assert len(migration_warnings) == 1
+    assert str(cap_out) not in migration_warnings[0]
+    assert secret not in migration_warnings[0]
+
+
 def test_cli_check_uses_configured_verify_source_and_falls_back(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
