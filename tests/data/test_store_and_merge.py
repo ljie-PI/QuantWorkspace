@@ -481,6 +481,9 @@ class TestQualityAndRevisionsLogs:
             "available_at",
             "availability_basis",
             "report_uri",
+            "data_generation",
+            "policy_fingerprint",
+            "evidence_seq",
         ]
 
         # latest_only returns the newest checked_at per (trade_date, layer)

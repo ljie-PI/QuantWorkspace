@@ -31,6 +31,7 @@ from qw.core.models import FinancialMetricKind, to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data._pit_helpers import coerce_optional_date, is_null, to_finite_float, validate_date
 from qw.data._qlib_quality import enforce_financial_layer1_quality_gate
+from qw.data.financial_pit_policy import validate_financial_update_flag_scalar
 from qw.data.store import DataStore
 
 logger = logging.getLogger(__name__)
@@ -609,8 +610,9 @@ def prepare_qlib_financial_export(
         _load_open_dates(store, calendar) if shift_sessions > 0 else []
     )
 
-    # Full-history PIT load strictly capped at report_period_end <= as_of_date
-    fin_df = store.read_canonical("financial_pit", end_date=as_of_date)
+    # Full-history PIT load with physical-schema-first preflight on participating files
+    # (retains NULL report_period_end / NULL ann_date rows for legacy corrupt-row diagnostics).
+    fin_df = store.read_financial_export_candidates(as_of_date)
 
     # Validate PIT-visible rows and deduplicate per (instrument_id, field, report_period, eff_date)
     deduped: dict[tuple[str, str, int, date], _DedupCandidate] = {}
@@ -634,6 +636,21 @@ def prepare_qlib_financial_export(
             # Strict PIT cutoff BEFORE validating future announcements
             if ann_date > as_of_date:
                 continue
+
+            # Pre-shift guard: announced rows with missing report_period_end must reach
+            # period diagnostics even when disclosure shift would push them past as_of_date.
+            rpe = coerce_optional_date(rec.get("report_period_end"))
+            if rpe is None:
+                raise QuantError(
+                    code=DATA_QUALITY_BLOCKER,
+                    message="financial_pit row has missing report_period_end",
+                    details={
+                        "instrument_id": repr(rec.get("instrument_id")),
+                        "field": repr(rec.get("field")),
+                        "report_period": repr(rec.get("report_period")),
+                        "ann_date": ann_date.isoformat(),
+                    },
+                )
 
             effective_date = _shift_ann_date(
                 ann_date,
@@ -764,21 +781,15 @@ def prepare_qlib_financial_export(
                     },
                 )
 
-            update_flag = _coerce_strict_int(rec.get("update_flag"))
-            if update_flag is None or update_flag < 0:
-                raise QuantError(
-                    code=DATA_QUALITY_BLOCKER,
-                    message=(
-                        f"financial_pit row for {inst_id}/{field_name} period={rp} has "
-                        f"invalid update_flag={rec.get('update_flag')!r}"
-                    ),
-                    details={
-                        "instrument_id": inst_id,
-                        "field": field_name,
-                        "report_period": rp,
-                        "update_flag": repr(rec.get("update_flag")),
-                    },
-                )
+            update_flag = validate_financial_update_flag_scalar(
+                rec.get("update_flag"),
+                error_code=DATA_QUALITY_BLOCKER,
+                context={
+                    "instrument_id": inst_id,
+                    "field": field_name,
+                    "report_period": rp,
+                },
+            )
 
             dedup_key = (inst_id, field_name, rp, effective_date)
             candidate = _DedupCandidate(

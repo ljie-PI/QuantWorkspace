@@ -2,14 +2,30 @@
 
 from __future__ import annotations
 
+import numbers
 import re
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Final, Literal
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from qw.core.errors import CFG_INVALID, QuantError
+
+INT64_MAX: Final[int] = (1 << 63) - 1
+MARKET_POLICY_FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(
+    r"\Amarket-layer1-v[1-9][0-9]*:[0-9a-f]{64}\Z"
+)
+FINANCIAL_PIT_POLICY_FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(
+    r"\Afinancial-pit-layer1-v[1-9][0-9]*\Z"
+)
 
 Exchange = Literal["XSHG", "XSHE", "XBSE"]
 Board = Literal["main", "chinext", "star", "bse"]
@@ -197,10 +213,45 @@ class _QualitySummaryBase(BaseModel):
 
 class QualityReport(_QualitySummaryBase):
     checks: list[QualityCheckItem]
+    report_uri: str | None = None
 
 
 class QualityLogRecord(_QualitySummaryBase):
     report_uri: str | None = None
+    data_generation: int | None = None
+    policy_fingerprint: str | None = None
+
+    @field_validator("data_generation", mode="before")
+    @classmethod
+    def _validate_data_generation(cls, value: Any) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+            raise ValueError(
+                f"data_generation must be a non-negative integer or None, got {value!r}"
+            )
+        iv = int(value)
+        if iv < 0 or iv > INT64_MAX:
+            raise ValueError(
+                f"data_generation must be within [0, {INT64_MAX}], got {iv}"
+            )
+        return iv
+
+    @model_validator(mode="after")
+    def _validate_policy_fingerprint(self) -> QualityLogRecord:
+        if self.policy_fingerprint is None:
+            return self
+        if self.scope == "market":
+            if MARKET_POLICY_FINGERPRINT_RE.match(self.policy_fingerprint) is None:
+                raise ValueError(
+                    f"invalid market policy_fingerprint format: {self.policy_fingerprint!r}"
+                )
+        elif self.scope == "financial_pit":
+            if FINANCIAL_PIT_POLICY_FINGERPRINT_RE.match(self.policy_fingerprint) is None:
+                raise ValueError(
+                    f"invalid financial_pit policy_fingerprint format: {self.policy_fingerprint!r}"
+                )
+        return self
 
 
 class EndpointCapability(BaseModel):

@@ -5455,3 +5455,147 @@ def test_cli_closed_end_cutoff_exit_codes_and_run_meta(
     assert not out_blocked.exists()
     assert len(_load_all_run_metas(runs_dir)) == 3
 
+
+# ---------------------------------------------------------------------------
+# Phase 1.6 / T1.6.6 (#85) — Enabled Gate Registry Preflight & Future Partition Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_export_qlib_enabled_gate_rejects_corrupt_or_missing_registry_no_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Enabled market gate validates canonical_generations before selecting evidence,
+    failing closed even under require_qa_passed=False without touching output_dir."""
+    from qw.data.quality_evidence import policy_fingerprint
+
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store, seed_qa=True)
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+    )
+    out_dir = tmp_path / "qlib_out"
+    export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[2],
+        universe_policy=policy,
+    )
+    sentinel = (out_dir / "export_manifest.json").read_bytes()
+
+    # 1. Corrupt registry -> blocks even with require_qa_passed=False & leaves output untouched
+    gen_path = store.canonical_path("canonical_generations")
+    gen_path.write_bytes(b"corrupt-registry-bytes")
+    with pytest.raises(QuantError) as exc_corrupt:
+        export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[2],
+            universe_policy=policy,
+            require_qa_passed=False,
+        )
+    assert exc_corrupt.value.code == DATA_QUALITY_BLOCKER
+    assert (out_dir / "export_manifest.json").read_bytes() == sentinel
+
+    # 2. Missing registry while non-NULL generation evidence exists on ANY date/scope -> blocks
+    store2 = DataStore(tmp_path / "data_store_missing")
+    _seed_qlib_export_store(store2, seed_qa=False)
+    checked_now = datetime(2025, 1, 15, 16, 0, tzinfo=SHANGHAI_TZ)
+    store2.append_quality_log(
+        QualityLogRecord(
+            trade_date=date(2020, 1, 2),
+            layer="layer1",
+            scope="market",
+            status="pass",
+            blocker_count=0,
+            warning_count=0,
+            checked_at=checked_now,
+            available_at=checked_now,
+            availability_basis="observed",
+            data_generation=0,
+            policy_fingerprint=policy_fingerprint("market"),
+        )
+    )
+    store2.canonical_path("canonical_generations").unlink()
+    with pytest.raises(QuantError) as exc_missing:
+        export_qlib(
+            store2,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[2],
+            universe_policy=policy,
+            require_qa_passed=False,
+        )
+    assert exc_missing.value.code == DATA_QUALITY_BLOCKER
+    assert (out_dir / "export_manifest.json").read_bytes() == sentinel
+
+
+def test_export_qlib_ignores_non_participating_future_corrupt_financial_partition(
+    tmp_path: Path,
+) -> None:
+    """Unified export_qlib succeeds when a future financial_pit partition has corrupt
+    update_flag schema but zero rows participating <= resolved_end."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store, seed_qa=True)
+    future_part = store.canonical_path("financial_pit", year=2099)
+    future_part.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.Table.from_pydict(
+            {
+                "instrument_id": ["XSHG:600000"],
+                "report_period_end": [date(2099, 3, 31)],
+                "report_period": [209901],
+                "ann_date": [date(2099, 4, 25)],
+                "update_flag": [1.0],
+                "report_type": ["1"],
+                "statement": ["income"],
+                "field": ["revenue"],
+                "metric_kind": ["flow_ytd"],
+                "value": [100.0],
+                "source": ["tushare"],
+            },
+            schema=pa.schema(
+                [
+                    ("instrument_id", pa.string()),
+                    ("report_period_end", pa.date32()),
+                    ("report_period", pa.int32()),
+                    ("ann_date", pa.date32()),
+                    ("update_flag", pa.float64()),
+                    ("report_type", pa.string()),
+                    ("statement", pa.string()),
+                    ("field", pa.string()),
+                    ("metric_kind", pa.string()),
+                    ("value", pa.float64()),
+                    ("source", pa.string()),
+                ]
+            ),
+        ),
+        future_part,
+    )
+
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+    )
+    out_dir = tmp_path / "qlib_ok"
+    res = export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[2],
+        universe_policy=policy,
+        include_financial=True,
+    )
+    assert res.feature_files_written > 0
+    assert not (out_dir / "financial").exists()
+
+

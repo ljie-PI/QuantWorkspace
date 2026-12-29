@@ -19,6 +19,7 @@ from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 from qw.core.models import to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._canonical_io import canonical_read_guard
 from qw.data._pit_helpers import (
     coerce_optional_date,
     is_null,
@@ -625,6 +626,7 @@ def _enforce_layer1_quality_gate(
       ``require_qa_passed=True``; when ``require_qa_passed=False``, missing records log a
       warning while unexpected statuses still block.
     """
+    store.validate_generation_registry()
     qlog = store.read_quality_log(layer="layer1", latest_only=True)
     status_by_date: dict[date, str] = {}
     if not qlog.empty:
@@ -722,11 +724,11 @@ def export_qlib(
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
     out_root = Path(output_dir)
     exported_at = _resolve_exported_at(now_fn)
-    cal = (
-        calendar
-        if calendar is not None
-        else TradingCalendar.from_parquet(store.canonical_path("trade_cal"))
-    )
+    if calendar is not None:
+        cal = calendar
+    else:
+        with canonical_read_guard(store.root):
+            cal = TradingCalendar.from_parquet(store.canonical_path("trade_cal"))
     resolved_start, resolved_end = _resolve_date_bounds(store, start=start, end=end)
     cal_dates = cal.range(resolved_start, resolved_end)
     if not cal_dates:

@@ -37,6 +37,7 @@ def enforce_financial_layer1_quality_gate(
     - Any unexpected/null status fails closed unconditionally.
     """
     log = logger if logger is not None else logging.getLogger(__name__)
+    store.validate_generation_registry()
     qlog = store.read_quality_log(
         layer="layer1",
         scope="financial_pit",

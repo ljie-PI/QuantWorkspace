@@ -1617,7 +1617,7 @@ def test_default_update_calendar_write_is_the_only_identity_failure_exception(
     assert {
         path.relative_to(default_store.canonical_dir).parts[0]
         for path in default_store.canonical_dir.rglob("*.parquet")
-    } == {"trade_cal.parquet"}
+    } == {"trade_cal.parquet", "canonical_generations.parquet"}
     assert not default_store.canonical_path("daily").exists()
     assert not default_store.canonical_path("financial_pit").exists()
     assert default_source.daily_calls == 0

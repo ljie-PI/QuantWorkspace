@@ -1335,3 +1335,637 @@ class TestFinancialPitLayer1Quality:
         by_scope = {r.scope: r for r in both_logs}
         assert by_scope["market"].status == "pass"
         assert by_scope["financial_pit"].status == "blocked"
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.6 / T1.6.6 (#85) — Cold Reopen, Lazy Views, Physical Preflight & Windows
+# ---------------------------------------------------------------------------
+
+
+def _write_raw_fin_parquet_custom_flag(
+    store: DataStore,
+    *,
+    partition_year: int,
+    rows: list[dict[str, Any]],
+    flag_type: pa.DataType | None,
+) -> Path:
+    """Write a raw financial_pit partition with arbitrary physical update_flag column type."""
+    part_path = store.canonical_path("financial_pit", year=partition_year)
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    fields: list[tuple[str, pa.DataType]] = [
+        ("instrument_id", pa.string()),
+        ("report_period_end", pa.date32()),
+        ("report_period", pa.int32()),
+        ("ann_date", pa.date32()),
+    ]
+    if flag_type is not None:
+        fields.append(("update_flag", flag_type))
+    fields.extend(
+        [
+            ("report_type", pa.string()),
+            ("statement", pa.string()),
+            ("field", pa.string()),
+            ("metric_kind", pa.string()),
+            ("value", pa.float64()),
+            ("source", pa.string()),
+        ]
+    )
+    schema = pa.schema(fields)
+    data = {name: [r.get(name) for r in rows] for name, _ in fields}
+    pq.write_table(pa.Table.from_pydict(data, schema=schema), part_path)
+    return part_path
+
+
+class TestPhase16FinancialPitPreflightAndColdReopen:
+    """T1.6.6 (#85): cold reopen, lazy views, physical update_flag preflight, and PIT windows."""
+
+    def test_cold_reopen_skips_lazy_views_and_query_validates_strictly(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        store.write_canonical(
+            "daily",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": date(2025, 5, 6),
+                        "instrument_id": "XSHG:600000",
+                        "open": 10.0,
+                        "high": 10.2,
+                        "low": 9.9,
+                        "close": 10.1,
+                        "pre_close": 10.0,
+                        "volume_shares": 1000,
+                        "turnover_cny": 10100.0,
+                        "source": "tushare",
+                    }
+                ]
+            ),
+        )
+        # Corrupt all 3 lazy canonical datasets on disk
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2027,
+            rows=[
+                _make_fin_row(
+                    report_period_end=date(2027, 3, 31),
+                    report_period=202701,
+                    ann_date=date(2027, 4, 25),
+                    update_flag=1.0,  # type: ignore[arg-type]
+                )
+            ],
+            flag_type=pa.float64(),
+        )
+        gen_path = store.canonical_path("canonical_generations")
+        gen_path.write_bytes(b"corrupt-registry")
+        qlog_path = store.canonical_path("quality_log")
+        qlog_path.write_bytes(b"corrupt-quality-log")
+
+        # Cold reopen MUST NOT bind or scan financial_pit / canonical_generations / quality_log
+        reopened = DataStore(tmp_path)
+        daily_df = reopened.query("SELECT COUNT(*) AS n FROM daily")
+        assert int(daily_df.iloc[0]["n"]) == 1
+
+        # Explicit full-table query / refresh on each lazy view MUST fail closed (no fake empty)
+        for bad_view in ("financial_pit", "canonical_generations", "quality_log"):
+            with pytest.raises(QuantError) as exc_q:
+                reopened.query(f"SELECT * FROM {bad_view}")
+            assert exc_q.value.code == DATA_QUALITY_BLOCKER
+
+            with pytest.raises(QuantError) as exc_r:
+                reopened.refresh_views([bad_view])
+            assert exc_r.value.code == DATA_QUALITY_BLOCKER
+
+    def test_same_open_store_historical_write_succeeds_then_first_query_blocks_on_corrupt_future(
+        self, tmp_path: Path
+    ) -> None:
+        """Architect-mandated regression: same already-open DataStore instance writes historical
+        financial_pit partition without eager full-table refresh, then first public query()
+        triggers lazy full-table binding and raises DATA_QUALITY_BLOCKER."""
+        store = DataStore(tmp_path)
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        report_period_end=date(2025, 3, 31),
+                        report_period=202501,
+                        ann_date=date(2025, 4, 25),
+                        value=100.0,
+                    )
+                ]
+            ),
+        )
+        # Ensure view was even queried once earlier on this same open instance
+        assert len(store.query("SELECT * FROM financial_pit")) == 1
+        g_before = store.current_generation("financial_pit", date(2025, 5, 1))
+        assert g_before == 1
+
+        # Introduce a corrupt future partition (DOUBLE update_flag=1.0) on disk
+        future_path = _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2027,
+            rows=[
+                _make_fin_row(
+                    report_period_end=date(2027, 3, 31),
+                    report_period=202701,
+                    ann_date=date(2027, 4, 25),
+                    update_flag=1.0,  # type: ignore[arg-type]
+                )
+            ],
+            flag_type=pa.float64(),
+        )
+
+        # Historical merge into year=2025 on the SAME open DataStore instance MUST succeed
+        # without triggering eager full-table refresh_views(["financial_pit"])
+        res = store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        report_period_end=date(2025, 3, 31),
+                        report_period=202501,
+                        ann_date=date(2025, 4, 25),
+                        value=125.0,
+                    )
+                ]
+            ),
+        )
+        assert res.updated_rows == 1
+        assert res.financial_generation_changed is True
+        assert store.current_generation("financial_pit", date(2025, 5, 1)) == g_before + 1
+
+        # Historical ranged read on the same instance succeeds & sees the replaced 2025 value
+        hist_df = store.read_canonical(
+            "financial_pit",
+            start_date=date(2025, 1, 1),
+            end_date=date(2025, 12, 31),
+        )
+        assert len(hist_df) == 1
+        assert float(hist_df.iloc[0]["value"]) == 125.0
+
+        # First public query() on financial_pit on the SAME open instance MUST trigger lazy
+        # full-table binding and fail closed with DATA_QUALITY_BLOCKER
+        with pytest.raises(QuantError) as exc_info:
+            store.query("SELECT COUNT(*) FROM financial_pit")
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details["path"] == str(future_path)
+        assert exc_info.value.details["column"] == "update_flag"
+        assert "double" in exc_info.value.details["arrow_type"].lower()
+
+    @pytest.mark.parametrize(
+        "bad_flag",
+        [True, False, 0.0, 1.0, "0", "1", None, -1, 2, 10],
+    )
+    def test_write_canonical_rejects_invalid_update_flag_before_coercion(
+        self, tmp_path: Path, bad_flag: Any
+    ) -> None:
+        store = DataStore(tmp_path)
+        row = _make_fin_row(
+            report_period_end=date(2025, 3, 31),
+            report_period=202501,
+            ann_date=date(2025, 4, 25),
+        )
+        row["update_flag"] = bad_flag
+        with pytest.raises(QuantError) as exc_info:
+            store.write_canonical("financial_pit", pd.DataFrame([row]))
+        assert exc_info.value.code == CFG_INVALID
+        assert not store.canonical_path("financial_pit", year=2025).exists()
+
+    @pytest.mark.parametrize(
+        ("flag_type", "bad_val"),
+        [
+            (pa.float64(), 1.0),
+            (pa.bool_(), True),
+            (pa.int8(), 2),
+            (pa.int8(), -1),
+            (pa.int8(), None),
+            (None, None),
+        ],
+    )
+    def test_overwrite_corrupt_existing_target_partition_aborts_without_replace(
+        self, tmp_path: Path, flag_type: pa.DataType | None, bad_val: Any
+    ) -> None:
+        store = DataStore(tmp_path)
+        row = _make_fin_row(
+            report_period_end=date(2025, 3, 31),
+            report_period=202501,
+            ann_date=date(2025, 4, 25),
+        )
+        row["update_flag"] = bad_val
+        target = _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2025,
+            rows=[row],
+            flag_type=flag_type,
+        )
+        orig_bytes = target.read_bytes()
+
+        with pytest.raises(QuantError) as exc_info:
+            store.write_canonical(
+                "financial_pit",
+                pd.DataFrame(
+                    [
+                        _make_fin_row(
+                            instrument_id="XSHE:000001",
+                            report_period_end=date(2025, 3, 31),
+                            report_period=202501,
+                            ann_date=date(2025, 4, 26),
+                            update_flag=0,
+                        )
+                    ]
+                ),
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert target.read_bytes() == orig_bytes
+        assert store.current_generation("financial_pit", date(2025, 5, 1)) == 0
+
+    def test_cross_source_mix_check_projects_only_inst_and_source_ignoring_future_bad_flag(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2027,
+            rows=[
+                _make_fin_row(
+                    instrument_id="XSHG:600000",
+                    report_period_end=date(2027, 3, 31),
+                    report_period=202701,
+                    ann_date=date(2027, 4, 25),
+                    update_flag=1.0,  # type: ignore[arg-type]
+                    source="akshare",
+                )
+            ],
+            flag_type=pa.float64(),
+        )
+
+        # Different instrument into 2025 succeeds (never touches 2027's update_flag)
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        instrument_id="XSHE:000001",
+                        report_period_end=date(2025, 3, 31),
+                        report_period=202501,
+                        ann_date=date(2025, 4, 25),
+                        source="tushare",
+                    )
+                ]
+            ),
+        )
+
+        # Same instrument XSHG:600000 with different source MUST still fail DATA_ADJ_SOURCE_MIXED
+        with pytest.raises(QuantError) as exc_mix:
+            store.write_canonical(
+                "financial_pit",
+                pd.DataFrame(
+                    [
+                        _make_fin_row(
+                            instrument_id="XSHG:600000",
+                            report_period_end=date(2025, 3, 31),
+                            report_period=202501,
+                            ann_date=date(2025, 4, 25),
+                            source="tushare",
+                        )
+                    ]
+                ),
+            )
+        assert exc_mix.value.code == DATA_ADJ_SOURCE_MIXED
+
+    def test_heterogeneous_integer_widths_uint64_overflow_and_no_float_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2024,
+            rows=[
+                _make_fin_row(
+                    report_period_end=date(2024, 3, 31),
+                    report_period=202401,
+                    ann_date=date(2024, 4, 25),
+                    update_flag=0,
+                ),
+                # Same partition future ann_date with NULL update_flag must NOT coerce 0 to 0.0!
+                _make_fin_row(
+                    instrument_id="XSHE:000001",
+                    report_period_end=date(2024, 6, 30),
+                    report_period=202402,
+                    ann_date=date(2024, 8, 25),
+                    update_flag=None,  # type: ignore[arg-type]
+                ),
+            ],
+            flag_type=pa.int8(),
+        )
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2025,
+            rows=[
+                _make_fin_row(
+                    report_period_end=date(2025, 3, 31),
+                    report_period=202501,
+                    ann_date=date(2025, 4, 25),
+                    update_flag=1,
+                )
+            ],
+            flag_type=pa.int64(),
+        )
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2026,
+            rows=[
+                _make_fin_row(
+                    report_period_end=date(2026, 3, 31),
+                    report_period=202601,
+                    ann_date=date(2026, 4, 25),
+                    update_flag=1,
+                )
+            ],
+            flag_type=pa.uint64(),
+        )
+
+        # Historical candidates <= 2024-05-01 keep exact integer 0 (no float 0.0 coercion)
+        cands = store.read_financial_export_candidates(date(2024, 5, 1))
+        assert len(cands) == 1
+        assert int(cands.iloc[0]["update_flag"]) == 0
+        assert not isinstance(cands.iloc[0]["update_flag"], float)
+
+        # Across int8 + int64 + uint64 (2025..2026): lossless unification works
+        ranged = store.read_canonical(
+            "financial_pit",
+            start_date=date(2025, 1, 1),
+            end_date=date(2026, 12, 31),
+        )
+        assert ranged["update_flag"].tolist() == [1, 1]
+
+        # Unrepresentable uint64 > INT64_MAX treated as bad value (no overflow crash)
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2026,
+            rows=[
+                _make_fin_row(
+                    report_period_end=date(2026, 3, 31),
+                    report_period=202601,
+                    ann_date=date(2026, 4, 25),
+                    update_flag=(1 << 63) + 5,
+                )
+            ],
+            flag_type=pa.uint64(),
+        )
+        with pytest.raises(QuantError) as exc_read:
+            store.read_canonical(
+                "financial_pit",
+                start_date=date(2026, 1, 1),
+                end_date=date(2026, 12, 31),
+            )
+        assert exc_read.value.code == DATA_QUALITY_BLOCKER
+
+        rep_u64 = DataQualityChecker(
+            store,
+            now_fn=lambda: datetime(2026, 5, 1, 16, 0, tzinfo=TZ_SH),
+        ).check_financial_pit(date(2026, 5, 1), persist_log=False)
+        assert rep_u64.status == "blocked"
+        assert any(
+            c.check_id == "layer1_financial_pit_update_flag" and c.severity == "blocker"
+            for c in rep_u64.checks
+        )
+
+    def test_read_canonical_date_bounds_misplaced_rows_null_rpe_and_corrupt_date_col(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        # Valid 2024 row misplaced in year=2099 + NULL rpe row in year=2099
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2099,
+            rows=[
+                _make_fin_row(
+                    instrument_id="XSHG:600000",
+                    report_period_end=date(2024, 3, 31),
+                    report_period=202401,
+                    ann_date=date(2024, 4, 25),
+                    update_flag=0,
+                ),
+                _make_fin_row(
+                    instrument_id="XSHE:000001",
+                    report_period_end=None,
+                    report_period=None,
+                    ann_date=date(2024, 4, 25),
+                    update_flag=0,
+                ),
+            ],
+            flag_type=pa.int8(),
+        )
+        # Ranged read finds misplaced 2024 row in year=2099 and excludes NULL report_period_end
+        ranged = store.read_canonical(
+            "financial_pit",
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 12, 31),
+        )
+        assert ranged["instrument_id"].tolist() == ["XSHG:600000"]
+
+        # Unbounded read retains NULL report_period_end row
+        unbounded = store.read_canonical("financial_pit")
+        assert set(unbounded["instrument_id"].tolist()) == {"XSHG:600000", "XSHE:000001"}
+
+        # Corrupt / non-date report_period_end cannot be treated as non-participating
+        bad_date_path = store.canonical_path("financial_pit", year=2028)
+        bad_date_path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table({"report_period_end": pa.array([12345], type=pa.int64())}),
+            bad_date_path,
+        )
+        with pytest.raises(QuantError) as exc_bad_date:
+            store.read_canonical(
+                "financial_pit",
+                start_date=date(2024, 1, 1),
+                end_date=date(2024, 12, 31),
+            )
+        assert exc_bad_date.value.code == DATA_QUALITY_BLOCKER
+
+    @pytest.mark.parametrize(
+        ("flag_type", "bad_val"),
+        [
+            (pa.float64(), 1.0),
+            (pa.bool_(), True),
+            (pa.string(), "1"),
+            (None, None),
+        ],
+    )
+    def test_qa_physical_schema_preflight_blocks_participating_and_ignores_non_participating(
+        self, tmp_path: Path, flag_type: pa.DataType | None, bad_val: Any
+    ) -> None:
+        store = DataStore(tmp_path)
+        as_of = date(2024, 5, 1)
+        now = datetime(2024, 5, 1, 16, 0, tzinfo=TZ_SH)
+        store.write_canonical("financial_pit", pd.DataFrame([_make_fin_row()]))
+
+        # Non-participating future file with bad physical flag type MUST NOT block historical QA
+        future_row = _make_fin_row(
+            instrument_id="XSHE:000001",
+            report_period_end=date(2026, 3, 31),
+            report_period=202601,
+            ann_date=date(2026, 4, 25),
+        )
+        future_row["update_flag"] = bad_val
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2026,
+            rows=[future_row],
+            flag_type=flag_type,
+        )
+        rep_ok = DataQualityChecker(store, now_fn=lambda: now).check_financial_pit(
+            as_of, persist_log=False
+        )
+        assert rep_ok.status == "pass"
+
+        # Misplaced double-NULL row inside future year=2028 participates -> MUST fail preflight!
+        bad_part_row = _make_fin_row(
+            instrument_id="XSHE:000002",
+            report_period_end=None,
+            report_period=None,
+            ann_date=None,
+        )
+        bad_part_row["update_flag"] = bad_val
+        bad_path = _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2028,
+            rows=[bad_part_row],
+            flag_type=flag_type,
+        )
+        with pytest.raises(QuantError) as exc_bad:
+            DataQualityChecker(store, now_fn=lambda: now).check_financial_pit(
+                as_of, persist_log=False
+            )
+        assert exc_bad.value.code == DATA_QUALITY_BLOCKER
+        assert exc_bad.value.details["path"] == str(bad_path)
+        assert exc_bad.value.details["column"] == "update_flag"
+
+    @pytest.mark.parametrize("bad_int_flag", [2, -1, None])
+    def test_qa_update_flag_value_blocker_respects_ann_date_cutoff(
+        self, tmp_path: Path, bad_int_flag: int | None
+    ) -> None:
+        store = DataStore(tmp_path)
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2024,
+            rows=[
+                _make_fin_row(ann_date=date(2024, 4, 25), update_flag=0),
+                _make_fin_row(
+                    instrument_id="XSHE:000001",
+                    report_period_end=date(2024, 3, 31),
+                    report_period=202401,
+                    ann_date=date(2024, 5, 10),
+                    update_flag=bad_int_flag,  # type: ignore[arg-type]
+                ),
+            ],
+            flag_type=pa.int8(),
+        )
+        checker = DataQualityChecker(
+            store,
+            now_fn=lambda: datetime(2024, 5, 10, 16, 0, tzinfo=TZ_SH),
+        )
+        # Before ann_date=2024-05-10 -> passes!
+        rep_before = checker.check_financial_pit(date(2024, 5, 1), persist_log=False)
+        assert rep_before.status == "pass"
+
+        # On ann_date=2024-05-10 -> layer1_financial_pit_update_flag blocker!
+        rep_on = checker.check_financial_pit(date(2024, 5, 10), persist_log=False)
+        assert rep_on.status == "blocked"
+        flag_chk = next(
+            c for c in rep_on.checks if c.check_id == "layer1_financial_pit_update_flag"
+        )
+        assert flag_chk.severity == "blocker"
+        assert flag_chk.affected_count == 1
+        assert flag_chk.sample_uri is not None
+        assert rep_on.report_uri is not None and Path(rep_on.report_uri).is_file()
+
+    def test_financial_window_has_unchecked_rows_predicates(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        rec_d = date(2024, 5, 1)
+        eff_d = date(2024, 5, 10)
+        # Empty store -> False
+        assert store.financial_window_has_unchecked_rows(rec_d, eff_d) is False
+
+        # Historical row (ann <= rec_d) + future row (ann > eff_d) + future rpe null ann -> False
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(ann_date=date(2024, 4, 25)),
+                    _make_fin_row(
+                        instrument_id="XSHE:000001",
+                        report_period_end=date(2024, 6, 30),
+                        report_period=202402,
+                        ann_date=date(2024, 8, 1),
+                    ),
+                ]
+            ),
+        )
+        _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2026,
+            rows=[
+                _make_fin_row(
+                    instrument_id="XSHE:000002",
+                    report_period_end=date(2026, 3, 31),
+                    report_period=202601,
+                    ann_date=None,
+                    update_flag=1.0,  # type: ignore[arg-type]  # future bad flag ignored!
+                )
+            ],
+            flag_type=pa.float64(),
+        )
+        # Non-standard temp file must be ignored
+        stray = store.canonical_dir / "financial_pit" / "year=2024" / ".tmp-part.parquet"
+        stray.write_bytes(b"not-a-parquet")
+        assert store.financial_window_has_unchecked_rows(rec_d, eff_d) is False
+
+        # Case 1: ann_date in (rec_d, eff_d] -> True
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        instrument_id="XSHE:000003",
+                        ann_date=date(2024, 5, 6),
+                    )
+                ]
+            ),
+        )
+        assert store.financial_window_has_unchecked_rows(rec_d, eff_d) is True
+
+        # Case 2: fresh store with null ann_date and rpe <= eff_d -> True
+        store2 = DataStore(tmp_path / "s2")
+        _write_raw_fin_parquet_custom_flag(
+            store2,
+            partition_year=2024,
+            rows=[
+                _make_fin_row(
+                    report_period_end=date(2024, 3, 31),
+                    report_period=202401,
+                    ann_date=None,
+                )
+            ],
+            flag_type=pa.int8(),
+        )
+        assert store2.financial_window_has_unchecked_rows(rec_d, eff_d) is True
+
+        # Case 3: fresh store with double NULL misplaced in year=2099 -> True
+        store3 = DataStore(tmp_path / "s3")
+        _write_raw_fin_parquet_custom_flag(
+            store3,
+            partition_year=2099,
+            rows=[
+                _make_fin_row(
+                    report_period_end=None,
+                    report_period=None,
+                    ann_date=None,
+                )
+            ],
+            flag_type=pa.int8(),
+        )
+        assert store3.financial_window_has_unchecked_rows(rec_d, eff_d) is True
+

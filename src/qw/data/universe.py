@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import Board
+from qw.data._canonical_io import canonical_read_guard
 from qw.data._pit_helpers import coerce_optional_date, is_null, is_suspend_type, validate_date
 from qw.data.store import DataStore
 
@@ -69,7 +70,8 @@ class _StCandidate(NamedTuple):
 def _resolve_calendar(store: DataStore, calendar: TradingCalendar | None) -> TradingCalendar:
     if calendar is not None:
         return calendar
-    return TradingCalendar.from_parquet(store.canonical_path("trade_cal"))
+    with canonical_read_guard(store.root):
+        return TradingCalendar.from_parquet(store.canonical_path("trade_cal"))
 
 
 def _is_st_name(name: Any) -> bool:

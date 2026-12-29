@@ -2191,4 +2191,154 @@ class TestLayer3AnomalyReview:
         assert review_df["verify_source"].iloc[0] == "akshare"
 
 
+# ---------------------------------------------------------------------------
+# Phase 1.6 / T1.6.6 (#85) — Layer 1 Generation, Policy Fingerprint & report_uri
+# ---------------------------------------------------------------------------
+
+
+class TestPhase16QualityEvidencePersistence:
+    """T1.6.6 (#85): Layer 1 persists generation/fingerprint/report_uri; Layer 2/3 NULL."""
+
+    def test_layer1_persists_generation_policy_fingerprint_and_report_uri(
+        self, tmp_path: Path
+    ) -> None:
+        from qw.core.config import QualityThresholdsConfig
+        from qw.data.quality_evidence import policy_fingerprint
+
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        clock = datetime(2026, 7, 6, 16, 0, tzinfo=SHANGHAI_TZ)
+        store.write_canonical("daily", _make_clean_daily_rows(td, count=2))
+        expected_gen = store.current_generation("market", td)
+        assert expected_gen == 1
+
+        # Default thresholds
+        rep_default = run_layer1(store, td, now_fn=lambda: clock)
+        assert rep_default.status == "pass"
+        assert rep_default.report_uri is None
+        logs = store.read_quality_log_records(trade_date=td, layer="layer1", latest_only=True)
+        assert len(logs) == 1
+        assert logs[0].data_generation == expected_gen
+        assert logs[0].policy_fingerprint == policy_fingerprint("market")
+        assert logs[0].report_uri is None
+
+        # Custom Layer 1 threshold changes persisted fingerprint
+        custom_cfg = load_sources_config().model_copy(
+            update={
+                "quality": QualityThresholdsConfig(
+                    coverage_drop_threshold=0.25,
+                    adj_ratio_rel_tol=0.005,
+                )
+            }
+        )
+        rep_custom = DataQualityChecker(
+            store,
+            sources_config=custom_cfg,
+            now_fn=lambda: clock,
+        ).run_layer1(td)
+        logs_custom = store.read_quality_log_records(
+            trade_date=td, layer="layer1", latest_only=True
+        )
+        assert logs_custom[0].data_generation == expected_gen
+        assert logs_custom[0].policy_fingerprint == policy_fingerprint("market", custom_cfg)
+        assert logs_custom[0].policy_fingerprint != policy_fingerprint("market")
+        assert rep_custom.report_uri is None
+
+        # Anomaly run populates BOTH QualityReport.report_uri AND QualityLogRecord.report_uri
+        bad_td = date(2026, 7, 7)
+        bad_rows = _make_clean_daily_rows(bad_td, count=1)
+        bad_rows.loc[0, "high"] = 1.0  # violates high >= low
+        store.write_canonical("daily", bad_rows)
+        rep_bad = run_layer1(
+            store,
+            bad_td,
+            now_fn=lambda: datetime(2026, 7, 7, 16, 0, tzinfo=SHANGHAI_TZ),
+        )
+        assert rep_bad.status == "blocked"
+        assert rep_bad.report_uri is not None and Path(rep_bad.report_uri).is_file()
+        bad_logs = store.read_quality_log_records(
+            trade_date=bad_td, layer="layer1", latest_only=True
+        )
+        assert bad_logs[0].report_uri == rep_bad.report_uri
+        assert bad_logs[0].data_generation == store.current_generation("market", bad_td)
+
+    def test_layer2_and_layer3_keep_generation_and_policy_fingerprint_null(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev_td = date(2026, 7, 3)
+        td = date(2026, 7, 6)
+        clock = datetime(2026, 7, 6, 16, 0, tzinfo=SHANGHAI_TZ)
+        df_prev = _make_clean_daily_rows(prev_td, count=2, base_price=10.0)
+        df_curr = _make_clean_daily_rows(td, count=2, base_price=10.0)
+        df_curr.loc[0, "close"] = 13.5
+        df_curr.loc[0, "high"] = 13.6
+        df_curr.loc[0, "turnover_cny"] = round(int(df_curr.loc[0, "volume_shares"]) * 13.5, 2)
+        store.write_canonical("daily", df_prev)
+        store.write_canonical("daily", df_curr)
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [prev_td, prev_td, td, td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600000", "XSHG:600001"],
+                    "adj_factor": [1.0, 1.0, 1.0, 1.0],
+                    "source": ["tushare"] * 4,
+                }
+            ),
+        )
+        spot_df = df_curr[["trade_date", "instrument_id", "close"]].copy()
+        ak_src = _FakeVerifySource(
+            "akshare",
+            spot_df=spot_df,
+            daily_by_symbol={
+                "XSHG:600000": pd.concat(
+                    [df_prev.iloc[[0]], df_curr.iloc[[0]]], ignore_index=True
+                ).assign(source="akshare")
+            },
+            adj_by_date={
+                prev_td: pd.DataFrame(
+                    {
+                        "trade_date": [prev_td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [1.0],
+                        "source": ["akshare"],
+                    }
+                ),
+                td: pd.DataFrame(
+                    {
+                        "trade_date": [td],
+                        "instrument_id": ["XSHG:600000"],
+                        "adj_factor": [1.0],
+                        "source": ["akshare"],
+                    }
+                ),
+            },
+        )
+        l2 = run_layer2(store, td, sources={"akshare": ak_src}, now_fn=lambda: clock)
+        assert l2.report_uri is None
+        l2_logs = store.read_quality_log_records(trade_date=td, layer="layer2", latest_only=True)
+        assert l2_logs[0].data_generation is None
+        assert l2_logs[0].policy_fingerprint is None
+
+        l3 = run_layer3(store, td, sources={"akshare": ak_src}, now_fn=lambda: clock)
+        assert l3.report_uri is not None and Path(l3.report_uri).is_file()
+        l3_logs = store.read_quality_log_records(trade_date=td, layer="layer3", latest_only=True)
+        assert l3_logs[0].data_generation is None
+        assert l3_logs[0].policy_fingerprint is None
+        assert l3_logs[0].report_uri == l3.report_uri
+
+    def test_layer1_fails_fast_on_corrupt_generation_registry(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        clock = datetime(2026, 7, 6, 16, 0, tzinfo=SHANGHAI_TZ)
+        store.write_canonical("daily", _make_clean_daily_rows(td, count=1))
+        store.canonical_path("canonical_generations").write_bytes(b"corrupt")
+
+        with pytest.raises(QuantError) as exc_info:
+            run_layer1(store, td, now_fn=lambda: clock, persist_log=True)
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+
+
+
 
