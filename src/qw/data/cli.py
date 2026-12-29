@@ -620,6 +620,9 @@ def _handle_export_qlib(
         "include_all_boards": bool(args.include_all_boards),
         "require_qa_passed": not bool(args.allow_unverified),
         "allow_unverified": bool(args.allow_unverified),
+        "include_financial": not bool(args.skip_financial),
+        "skip_financial": bool(args.skip_financial),
+        "ann_date_shift_sessions": args.ann_date_shift_sessions,
     }
 
     def _run(add_artifact: ArtifactRegistrar) -> None:
@@ -636,18 +639,28 @@ def _handle_export_qlib(
             universe_policy=policy,
             now_fn=now_fn,
             require_qa_passed=not bool(args.allow_unverified),
+            include_financial=not bool(args.skip_financial),
+            ann_date_shift_sessions=args.ann_date_shift_sessions,
         )
         add_artifact(str(res.manifest_path))
         add_artifact(str(res.calendar_path))
         add_artifact(str(res.all_instruments_path))
         add_artifact(str(res.tradable_instruments_path))
         add_artifact(str(res.benchmarks_instruments_path))
-        print(
+        if res.manifest.financial_exported and res.financial_dir is not None:
+            add_artifact(str(res.financial_dir))
+        summary = (
             f"qw data export-qlib: exported {res.manifest.instrument_count_all} instruments "
             f"({res.manifest.instrument_count_tradable} tradable, "
             f"{len(res.manifest.benchmarks)} benchmarks) over "
             f"{res.manifest.calendar_days} trading days to {res.output_dir}"
         )
+        if res.manifest.financial_exported:
+            summary += (
+                f"; financial exported: {res.manifest.financial_instrument_count} instruments, "
+                f"{len(res.manifest.financial_series)} series"
+            )
+        print(summary)
 
     return _execute_with_run_log(
         command="qw data export-qlib",
@@ -879,6 +892,23 @@ def register_data_subcommands(
         help=(
             "Allow exporting open sessions that lack a Layer 1 quality_log record "
             "(explicitly blocked dates are still rejected)"
+        ),
+    )
+    export_parser.add_argument(
+        "--skip-financial",
+        action="store_true",
+        help=(
+            "Skip financial_pit export (daily features only) and remove any stale "
+            "financial/ directory in the output snapshot"
+        ),
+    )
+    export_parser.add_argument(
+        "--ann-date-shift-sessions",
+        type=int,
+        default=1,
+        help=(
+            "Number of open trading sessions to conservatively shift financial ann_date "
+            "to effective_date (default: 1)"
         ),
     )
     export_parser.set_defaults(handler=lambda a: _handle_export_qlib(a, now_fn=now_fn))
