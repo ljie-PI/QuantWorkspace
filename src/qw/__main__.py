@@ -8,6 +8,7 @@ from datetime import datetime
 
 from qw import __version__
 from qw.data.cli import SourceFactory, register_data_subcommands
+from qw.viz.cli import register_viz_subcommands
 
 
 def build_parser(
@@ -27,6 +28,7 @@ def build_parser(
         source_factory=source_factory,
         now_fn=now_fn,
     )
+    register_viz_subcommands(subparsers)
     return parser
 
 
