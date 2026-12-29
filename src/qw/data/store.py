@@ -23,6 +23,7 @@ import pyarrow.parquet as pq
 from qw.core.config import SourcesConfig
 from qw.core.errors import CFG_INVALID, DATA_ADJ_SOURCE_MIXED, QuantError
 from qw.core.models import QualityLayer, QualityLogRecord, QualityScope
+from qw.data.financial_pit_policy import prefer_incoming_financial_report_type
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,6 @@ _DEFAULT_FORBID_CROSS_SOURCE_MIX_DATASETS: frozenset[str] = frozenset(
     {"adj_factor", "financial_pit"}
 )
 _VALID_QUALITY_SCOPES: frozenset[str] = frozenset(get_args(QualityScope))
-_FINANCIAL_REPORT_TYPE_PRIORITY: dict[str, int] = {"4": 3, "1": 2, "5": 1}
 
 
 @dataclass(frozen=True)
@@ -1382,16 +1382,14 @@ class DataStore:
                 prev_src_fin = _coerce_optional_str(prev.get("source"))
                 curr_src_fin = _coerce_optional_str(row.get("source"))
                 if prev_src_fin == curr_src_fin:
-                    prev_priority = _FINANCIAL_REPORT_TYPE_PRIORITY.get(
-                        str(prev.get("report_type")), 0
-                    )
-                    curr_priority = _FINANCIAL_REPORT_TYPE_PRIORITY.get(
-                        str(row.get("report_type")), 0
-                    )
-                    if curr_priority < prev_priority:
+                    if prefer_incoming_financial_report_type(
+                        prev.get("report_type"), row.get("report_type")
+                    ):
                         skipped_existing += 1
                         continue
-                    if curr_priority > prev_priority:
+                    if prefer_incoming_financial_report_type(
+                        row.get("report_type"), prev.get("report_type")
+                    ):
                         deduped_incoming[key] = row
                         continue
 
@@ -1453,13 +1451,9 @@ class DataStore:
             if spec.name == "financial_pit" and spec.has_source:
                 old_src = _coerce_optional_str(old_row.get("source"))
                 if old_src == new_src:
-                    old_priority = _FINANCIAL_REPORT_TYPE_PRIORITY.get(
-                        str(old_row.get("report_type")), 0
-                    )
-                    new_priority = _FINANCIAL_REPORT_TYPE_PRIORITY.get(
-                        str(new_row.get("report_type")), 0
-                    )
-                    if new_priority < old_priority:
+                    if prefer_incoming_financial_report_type(
+                        old_row.get("report_type"), new_row.get("report_type")
+                    ):
                         skipped_existing += 1
                         continue
 
