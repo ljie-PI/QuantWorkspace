@@ -27,12 +27,21 @@ from qw.data._pit_helpers import (
     validate_date,
 )
 from qw.data.adjust import compute_pit_adjusted_bars
+from qw.data.qlib_financial_export import (
+    FinancialSeriesMetadata,
+    PreparedFinancialExport,
+    QlibFinancialExportResult,
+    prepare_qlib_financial_export,
+    remove_financial_dir,
+    validate_ann_date_shift_sessions,
+    write_qlib_financial_export,
+)
 from qw.data.store import DataStore
 from qw.data.universe import UniversePolicy, build_universe
 
 logger = logging.getLogger(__name__)
 
-QLIB_SCHEMA_VERSION: Final[str] = "1.0"
+QLIB_SCHEMA_VERSION: Final[str] = "1.1"
 _MAX_FLOAT32_EXACT_INT: Final[int] = 1 << 24
 _ALLOWED_QA_STATUSES: Final[frozenset[str]] = frozenset({"pass", "warning"})
 
@@ -238,6 +247,10 @@ class QlibExportManifest(BaseModel):
     )
     source_data_dir: str
     universe_policy: dict[str, Any]
+    financial_exported: bool = False
+    financial_ann_date_shift_sessions: int = 1
+    financial_instrument_count: int = 0
+    financial_series: dict[str, FinancialSeriesMetadata] = Field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -252,6 +265,8 @@ class QlibExportResult:
     tradable_instruments_path: Path
     benchmarks_instruments_path: Path
     feature_files_written: int
+    financial_dir: Path | None = None
+    financial_result: QlibFinancialExportResult | None = None
 
 
 def _default_now() -> datetime:
@@ -594,6 +609,87 @@ def _prune_stale_feature_entries(
             child.unlink()
 
 
+def _enforce_financial_layer1_quality_gate(
+    store: DataStore,
+    *,
+    resolved_end: date,
+    require_qa_passed: bool,
+) -> None:
+    """Verify financial_pit scope Layer 1 status at (or latest <=) ``resolved_end``."""
+    qlog = store.read_quality_log(
+        layer="layer1",
+        scope="financial_pit",
+        latest_only=True,
+    )
+    candidates: list[tuple[date, str]] = []
+    if not qlog.empty:
+        for rec in qlog.to_dict(orient="records"):
+            td = coerce_optional_date(rec.get("trade_date"))
+            if td is None or td > resolved_end:
+                continue
+            raw_status = rec.get("status")
+            status = "" if is_null(raw_status) else str(raw_status).strip().lower()
+            candidates.append((td, status))
+
+    exact_end = [item for item in candidates if item[0] == resolved_end]
+    if exact_end:
+        selected_date, selected_status = exact_end[-1]
+    elif candidates:
+        selected_date, selected_status = max(candidates, key=lambda item: item[0])
+    else:
+        details = {
+            "scope": "financial_pit",
+            "trade_date": resolved_end.isoformat(),
+            "status": None,
+        }
+        if require_qa_passed:
+            raise QuantError(
+                code=DATA_QUALITY_BLOCKER,
+                message=(
+                    "refusing Qlib export: missing Layer 1 quality_log record for "
+                    f"scope='financial_pit' on or before {resolved_end.isoformat()}; "
+                    "run `qw data check --scope financial_pit` or pass --allow-unverified"
+                ),
+                details=details,
+            )
+        logger.warning(
+            "Exporting Qlib financial directory with require_qa_passed=False "
+            "(--allow-unverified): missing Layer 1 quality_log record for "
+            "scope='financial_pit' on or before %s",
+            resolved_end.isoformat(),
+        )
+        return
+
+    if selected_status == "blocked":
+        raise QuantError(
+            code=DATA_QUALITY_BLOCKER,
+            message=(
+                "refusing Qlib export: financial_pit Layer 1 quality status is 'blocked' "
+                f"for {selected_date.isoformat()}"
+            ),
+            details={
+                "scope": "financial_pit",
+                "trade_date": selected_date.isoformat(),
+                "status": "blocked",
+            },
+        )
+
+    if selected_status not in _ALLOWED_QA_STATUSES:
+        raise QuantError(
+            code=DATA_QUALITY_BLOCKER,
+            message=(
+                "refusing Qlib export: unexpected Layer 1 quality status for "
+                f"scope='financial_pit' on {selected_date.isoformat()}: "
+                f"{selected_status!r}"
+            ),
+            details={
+                "scope": "financial_pit",
+                "trade_date": selected_date.isoformat(),
+                "status": selected_status,
+            },
+        )
+
+
 def _enforce_layer1_quality_gate(
     store: DataStore,
     cal_dates: list[date],
@@ -694,12 +790,15 @@ def export_qlib(
     calendar: TradingCalendar | None = None,
     now_fn: Callable[[], datetime] | None = None,
     require_qa_passed: bool = True,
+    include_financial: bool = True,
+    ann_date_shift_sessions: int = 1,
 ) -> QlibExportResult:
     """Export canonical PIT-adjusted A-share data to a standalone Qlib provider directory.
 
     Strictly zero ``pyqlib`` dependency: binary feature files are written directly as
     little-endian float32 (``<f4``) with element ``0`` holding the 0-based calendar start index.
     """
+    validate_ann_date_shift_sessions(ann_date_shift_sessions)
     out_root = Path(output_dir)
     exported_at = _resolve_exported_at(now_fn)
     cal = (
@@ -738,6 +837,25 @@ def export_qlib(
         cal_dates,
         require_qa_passed=require_qa_passed,
     )
+
+    # Financial PIT preparation/validation runs BEFORE the financial QA gate: rows are
+    # loaded, validated, disclosure-shifted and filtered by full-history/calendar cutoffs
+    # in memory. Only actual exportable records trigger the financial QA gate, and invalid
+    # rows (e.g. null ann_date) fail loudly before any output_dir mutation.
+    prepared_financial: PreparedFinancialExport | None = None
+    if include_financial:
+        prepared_financial = prepare_qlib_financial_export(
+            store,
+            as_of_date=resolved_end,
+            ann_date_shift_sessions=ann_date_shift_sessions,
+            calendar=cal,
+        )
+        if prepared_financial.has_exportable_records:
+            _enforce_financial_layer1_quality_gate(
+                store,
+                resolved_end=resolved_end,
+                require_qa_passed=require_qa_passed,
+            )
 
     # Load PIT-safe data strictly <= resolved_end
     adj_bars = compute_pit_adjusted_bars(
@@ -945,6 +1063,16 @@ def export_qlib(
                 active_policy.min_listed_sessions,
             )
 
+    # Financial PIT export reuses the already prepared/validated in-memory payload after
+    # ALL daily in-memory validation and gates, before writing daily pieces.
+    financial_result: QlibFinancialExportResult | None = None
+    if prepared_financial is not None and prepared_financial.has_exportable_records:
+        financial_result = write_qlib_financial_export(
+            prepared_financial,
+            out_root,
+            exported_at=exported_at,
+        )
+
     # 1. Write all feature .day.bin files FIRST
     features_root = out_root / "features"
     all_entries: list[tuple[str, date, date]] = []
@@ -1089,6 +1217,12 @@ def export_qlib(
         expected_bins_by_dir[index_symbol_map[index_id][1]] = _EXPECTED_BENCHMARK_BIN_NAMES
     _prune_stale_feature_entries(features_root, expected_bins_by_dir)
 
+    # Actively remove any stale financial/ directory once daily writes succeeded whenever
+    # financial export was skipped because include_financial=False or preparation yielded
+    # zero exportable records (the writer owns its own cleanup when invoked).
+    if financial_result is None:
+        remove_financial_dir(out_root / "financial")
+
     # 3. Atomically finalize calendars, instruments, and export_manifest.json LAST
     calendar_path = _atomic_write_text(
         "\n".join(d.isoformat() for d in cal_dates) + "\n",
@@ -1127,6 +1261,9 @@ def export_qlib(
         out_root / "instruments" / "benchmarks.txt",
     )
 
+    financial_exported = bool(
+        financial_result is not None and financial_result.instrument_count > 0
+    )
     manifest = QlibExportManifest(
         schema_version=QLIB_SCHEMA_VERSION,
         exported_at=exported_at,
@@ -1141,6 +1278,16 @@ def export_qlib(
         benchmark_fields={k: dict(v) for k, v in QLIB_BENCHMARK_FIELD_DEFINITIONS.items()},
         source_data_dir=str(store.root),
         universe_policy=active_policy.model_dump(mode="json"),
+        financial_exported=financial_exported,
+        financial_ann_date_shift_sessions=ann_date_shift_sessions,
+        financial_instrument_count=(
+            financial_result.instrument_count if financial_result is not None else 0
+        ),
+        financial_series=(
+            dict(financial_result.series_metadata)
+            if financial_result is not None and financial_exported
+            else {}
+        ),
     )
     manifest_path = _atomic_write_text(
         manifest.model_dump_json(indent=2) + "\n",
@@ -1156,6 +1303,12 @@ def export_qlib(
         tradable_instruments_path=tradable_instruments_path,
         benchmarks_instruments_path=benchmarks_instruments_path,
         feature_files_written=feature_files_written,
+        financial_dir=(
+            financial_result.financial_dir
+            if financial_result is not None and financial_exported
+            else None
+        ),
+        financial_result=financial_result,
     )
 
 

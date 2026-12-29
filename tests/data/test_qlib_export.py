@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import struct
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,12 +25,20 @@ from qw.core.errors import (
     SOURCE_UNSUPPORTED,
     QuantError,
 )
-from qw.core.models import EndpointCapability, QualityLogRecord, QualityStatus, RunMeta
+from qw.core.models import (
+    EndpointCapability,
+    QualityLogRecord,
+    QualityScope,
+    QualityStatus,
+    RunMeta,
+)
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data.adjust import compute_holding_period_labels
 from qw.data.cli import EXIT_BLOCKED, EXIT_FAILED, EXIT_OK
 from qw.data.qlib_export import QLIB_FIELDS, export_qlib
+from qw.data.qlib_financial_export import PER_SHARE_RAW_WARNING
 from qw.data.sources import qmt_exporter_script as qmt_exporter
+from qw.data.sources._common import FINANCIAL_PIT_COLS, INDEX_DAILY_COLS
 from qw.data.sources.base import DataSource
 from qw.data.sources.qmt_export import QmtExportDataSource
 from qw.data.store import DataStore
@@ -100,13 +109,15 @@ def _seed_layer1_qa(
     *,
     status: QualityStatus = "pass",
     checked_at: datetime | None = None,
+    scope: QualityScope = "market",
 ) -> None:
-    """Append synthetic Layer 1 quality_log records for the given dates."""
+    """Append synthetic Layer 1 quality_log records for the given dates and scope."""
     base_dt = checked_at or datetime(2026, 7, 20, 16, 0, tzinfo=SHANGHAI_TZ)
     records = [
         QualityLogRecord(
             trade_date=td,
             layer="layer1",
+            scope=scope,
             status=status,
             checked_at=base_dt,
             available_at=base_dt,
@@ -607,7 +618,7 @@ def test_export_qlib_binary_format_casing_and_math_invariants(tmp_path: Path) ->
 
     # 9. export_manifest.json schema and values
     manifest_raw = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
-    assert manifest_raw["schema_version"] == "1.0"
+    assert manifest_raw["schema_version"] == "1.1"
     assert manifest_raw["start_date"] == "2026-07-06"
     assert manifest_raw["end_date"] == "2026-07-17"
     assert manifest_raw["calendar_days"] == 10
@@ -3530,6 +3541,1315 @@ def test_export_qlib_benchmark_invalid_ohlc_blocks_without_mutating_output(tmp_p
         export_qlib(store, out_dir, start=_CAL_DATES[0], end=_CAL_DATES[1], universe_policy=policy)
     assert exc_nan.value.code == DATA_QUALITY_BLOCKER
     assert (out_dir / "export_manifest.json").read_bytes() == sentinel_manifest
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.5 / T1.5.5 (Issue #66) — Unified snapshot, financial QA gate & manifest v1.1
+# ---------------------------------------------------------------------------
+
+_INTEGRATION_NOW = datetime(2026, 7, 20, 16, 0, 0, tzinfo=SHANGHAI_TZ)
+_PIT_DATA_FMT = "<IIdI"
+_PIT_RECORD_SIZE = 20
+_PIT_NA_INDEX = 0xFFFFFFFF
+
+
+def _make_fin_row(
+    *,
+    instrument_id: str = "XSHG:600000",
+    report_period: int = 202601,
+    report_period_end: date | None = None,
+    ann_date: date | None = date(2026, 4, 25),
+    update_flag: int = 0,
+    report_type: str = "1",
+    statement: str = "income",
+    field: str = "net_profit_attr",
+    metric_kind: str = "flow_ytd",
+    value: float = 100.0,
+    source: str = "tushare",
+) -> dict[str, Any]:
+    if report_period_end is None:
+        yr, q = divmod(report_period, 100)
+        report_period_end = {
+            1: date(yr, 3, 31),
+            2: date(yr, 6, 30),
+            3: date(yr, 9, 30),
+            4: date(yr, 12, 31),
+        }[q]
+    return {
+        "instrument_id": instrument_id,
+        "report_period_end": report_period_end,
+        "report_period": report_period,
+        "ann_date": ann_date,
+        "update_flag": update_flag,
+        "report_type": report_type,
+        "statement": statement,
+        "field": field,
+        "metric_kind": metric_kind,
+        "value": value,
+        "source": source,
+    }
+
+
+def _integrated_financial_rows() -> list[dict[str, Any]]:
+    return [
+        _make_fin_row(
+            report_period=202501,
+            ann_date=date(2025, 4, 25),
+            value=100.0,
+        ),
+        _make_fin_row(
+            report_period=202504,
+            ann_date=date(2026, 3, 28),
+            value=400.0,
+        ),
+        _make_fin_row(
+            report_period=202601,
+            ann_date=date(2026, 4, 25),
+            update_flag=0,
+            value=120.0,
+        ),
+        _make_fin_row(
+            report_period=202601,
+            ann_date=date(2026, 7, 8),
+            update_flag=1,
+            value=150.0,
+        ),
+        _make_fin_row(
+            report_period=202601,
+            ann_date=date(2026, 4, 25),
+            statement="fina_indicator",
+            field="roe_wa",
+            metric_kind="ratio",
+            value=0.05,
+        ),
+        _make_fin_row(
+            report_period=202601,
+            ann_date=date(2026, 4, 25),
+            statement="fina_indicator",
+            field="eps_raw",
+            metric_kind="per_share_raw",
+            value=0.85,
+        ),
+        _make_fin_row(
+            instrument_id="XSHE:000001",
+            report_period=202601,
+            ann_date=date(2026, 4, 25),
+            statement="fina_indicator",
+            field="roe_wa",
+            metric_kind="ratio",
+            value=0.08,
+        ),
+    ]
+
+
+def _seed_integrated_financial(store: DataStore) -> None:
+    store.write_canonical("financial_pit", pd.DataFrame(_integrated_financial_rows()))
+
+
+def _read_pit_series(
+    symbol_dir: Path,
+    field_q: str,
+) -> tuple[list[tuple[int, int, float, int]], int, list[int]]:
+    data_raw = (symbol_dir / f"{field_q}.data").read_bytes()
+    index_raw = (symbol_dir / f"{field_q}.index").read_bytes()
+    assert len(data_raw) > 0 and len(data_raw) % _PIT_RECORD_SIZE == 0
+    records = [
+        struct.unpack_from(_PIT_DATA_FMT, data_raw, i)
+        for i in range(0, len(data_raw), _PIT_RECORD_SIZE)
+    ]
+    normalized = [
+        (int(d), int(p), float(v), int(nxt)) for d, p, v, nxt in records
+    ]
+    keys = [(d, p) for d, p, _, _ in normalized]
+    assert keys == sorted(keys)
+    assert len(set(keys)) == len(keys)
+
+    u32_vals = list(struct.unpack(f"<{len(index_raw) // 4}I", index_raw))
+    first_year = int(u32_vals[0])
+    slots = [int(v) for v in u32_vals[1:]]
+    return normalized, first_year, slots
+
+
+def _query_pit_period(
+    symbol_dir: Path,
+    field_q: str,
+    period: int,
+    as_of: date,
+) -> float | None:
+    records, first_year, slots = _read_pit_series(symbol_dir, field_q)
+    yr, q = divmod(period, 100)
+    slot_idx = (yr - first_year) * 4 + (q - 1)
+    if slot_idx < 0 or slot_idx >= len(slots):
+        return None
+    offset = slots[slot_idx]
+    if offset == _PIT_NA_INDEX:
+        return None
+    cur_time = as_of.year * 10000 + as_of.month * 100 + as_of.day
+    result: float | None = None
+    while offset != _PIT_NA_INDEX:
+        rec_date, _, rec_val, rec_next = records[offset // _PIT_RECORD_SIZE]
+        if rec_date <= cur_time:
+            result = rec_val
+        else:
+            break
+        offset = rec_next
+    return result
+
+
+def _snapshot_tree_bytes(root: Path) -> dict[str, bytes]:
+    if not root.exists():
+        return {}
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _integration_policy() -> UniversePolicy:
+    return UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+    )
+
+
+def test_export_qlib_integrated_snapshot_manifest_v11_and_binary_readback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    store = DataStore(data_dir)
+    _seed_qlib_export_store(store)
+    store.write_canonical(
+        "stk_limit",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": td,
+                    "instrument_id": "XSHG:600000",
+                    "up_limit": 11.0 + 0.1 * idx,
+                    "down_limit": 9.0 + 0.1 * idx,
+                    "source": "tushare",
+                }
+                for idx, td in enumerate(_CAL_DATES)
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "index_daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": td,
+                    "index_id": "XSHG:000300",
+                    "open": 3500.0 + 10.0 * idx,
+                    "high": 3520.0 + 10.0 * idx,
+                    "low": 3490.0 + 10.0 * idx,
+                    "close": 3510.0 + 10.0 * idx,
+                    "source": "tushare",
+                }
+                for idx, td in enumerate(_CAL_DATES)
+            ]
+        ),
+        source="tushare",
+    )
+    _seed_integrated_financial(store)
+    _seed_layer1_qa(
+        store,
+        [_CAL_DATES[-1]],
+        status="pass",
+        scope="financial_pit",
+        checked_at=_INTEGRATION_NOW,
+    )
+    policy = _integration_policy()
+
+    out_dir = tmp_path / "qlib_out"
+    res = export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[-1],
+        universe_policy=policy,
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+
+    # Manifest v1.1
+    manifest = res.manifest
+    assert manifest.schema_version == "1.1"
+    assert manifest.financial_exported is True
+    assert manifest.financial_ann_date_shift_sessions == 1
+    assert manifest.financial_instrument_count == 2
+    assert set(manifest.financial_series) == {
+        "net_profit_attr_ytd_q",
+        "net_profit_attr_sq_q",
+        "net_profit_attr_ttm_q",
+        "roe_wa_q",
+        "eps_raw_q",
+    }
+    ttm_meta = manifest.financial_series["net_profit_attr_ttm_q"]
+    assert ttm_meta.metric_kind == "flow_ytd"
+    assert ttm_meta.derivation == "ttm"
+    assert ttm_meta.formula
+    sq_meta = manifest.financial_series["net_profit_attr_sq_q"]
+    assert sq_meta.derivation == "single_quarter"
+    eps_meta = manifest.financial_series["eps_raw_q"]
+    assert eps_meta.metric_kind == "per_share_raw"
+    assert eps_meta.warning == PER_SHARE_RAW_WARNING
+    assert "$close / $factor" in eps_meta.warning
+    assert "net_profit_attr_ytd_q" in manifest.financial_series
+    assert manifest.financial_series["net_profit_attr_ytd_q"].derivation == "ytd"
+    assert "sz000001/roe_wa_q" not in manifest.financial_series
+    assert manifest.financial_series["roe_wa_q"].metric_kind == "ratio"
+
+    manifest_raw = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_raw["schema_version"] == "1.1"
+    assert manifest_raw["financial_exported"] is True
+    assert manifest_raw["financial_ann_date_shift_sessions"] == 1
+    assert manifest_raw["financial_instrument_count"] == 2
+    assert manifest_raw["financial_series"]["net_profit_attr_ttm_q"][
+        "derivation"
+    ] == "ttm"
+    assert manifest_raw["financial_series"]["eps_raw_q"]["warning"] == PER_SHARE_RAW_WARNING
+    assert res.financial_dir == out_dir / "financial"
+    assert res.financial_result is not None
+    assert res.financial_result.instrument_count == 2
+
+    # Aligned calendars, instruments, benchmarks
+    cal_lines = (out_dir / "calendars" / "day.txt").read_text(encoding="utf-8").splitlines()
+    assert cal_lines == [d.isoformat() for d in _CAL_DATES]
+    bench_rows = read_instruments_txt(out_dir / "instruments" / "benchmarks.txt")
+    assert bench_rows == [("SH000300", _CAL_DATES[0].isoformat(), _CAL_DATES[-1].isoformat())]
+    all_syms = {sym for sym, _, _ in read_instruments_txt(out_dir / "instruments" / "all.txt")}
+    assert "SH000300" not in all_syms
+
+    # Daily + benchmark + stk_limit readback
+    sh_dir = out_dir / "features" / "sh600000"
+    _, close_arr = read_qlib_bin(sh_dir / "close.day.bin")
+    _, factor_arr = read_qlib_bin(sh_dir / "factor.day.bin")
+    _, up_arr = read_qlib_bin(sh_dir / "up_limit.day.bin")
+    assert len(close_arr) == len(_CAL_DATES)
+    assert abs(float(up_arr[0] / factor_arr[0]) - 11.0) < 1e-5
+    bench_start, bench_close = read_qlib_bin(
+        out_dir / "features" / "sh000300" / "close.day.bin"
+    )
+    _, bench_factor = read_qlib_bin(out_dir / "features" / "sh000300" / "factor.day.bin")
+    assert bench_start == 0
+    assert abs(float(bench_close[0]) - 3510.0) < 1e-4
+    assert float(bench_factor[0]) == 1.0
+
+    # Financial PIT binary readback with restatement chain
+    fin_sh = out_dir / "financial" / "sh600000"
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_ytd_q", 202601, date(2026, 7, 8)
+    ) == pytest.approx(120.0)
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_ytd_q", 202601, date(2026, 7, 9)
+    ) == pytest.approx(150.0)
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_sq_q", 202601, date(2026, 7, 8)
+    ) == pytest.approx(120.0)
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_sq_q", 202601, date(2026, 7, 9)
+    ) == pytest.approx(150.0)
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_ttm_q", 202601, date(2026, 7, 8)
+    ) == pytest.approx(420.0)
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_ttm_q", 202601, date(2026, 7, 9)
+    ) == pytest.approx(450.0)
+    assert (out_dir / "financial" / "sz000001" / "roe_wa_q.data").is_file()
+    assert (out_dir / "financial" / "sh600000" / "eps_raw_q.data").is_file()
+
+    # CLI export produces the same v1.1 aligned snapshot, run_meta params & artifacts
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+    cli_dir = tmp_path / "qlib_cli"
+    rc = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(cli_dir),
+            "--start",
+            _CAL_DATES[0].isoformat(),
+            "--end",
+            _CAL_DATES[-1].isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+        ],
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert rc == EXIT_OK
+    out_text = capsys.readouterr().out
+    assert "financial" in out_text.lower()
+    assert (cli_dir / "export_manifest.json").read_bytes() == (
+        out_dir / "export_manifest.json"
+    ).read_bytes()
+    assert (cli_dir / "financial" / "sh600000" / "net_profit_attr_ttm_q.data").is_file()
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].params["include_financial"] is True
+    assert metas[0].params["skip_financial"] is False
+    assert metas[0].params["ann_date_shift_sessions"] == 1
+    assert str(cli_dir / "financial") in metas[0].artifacts
+
+
+def test_financial_qa_gate_missing_blocks_by_default_and_allows_unverified(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    _seed_integrated_financial(store)
+    policy = _integration_policy()
+
+    out_missing = tmp_path / "out_missing"
+    with pytest.raises(QuantError) as exc_missing:
+        export_qlib(
+            store,
+            out_missing,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+    assert exc_missing.value.code == DATA_QUALITY_BLOCKER
+    assert exc_missing.value.details["scope"] == "financial_pit"
+    assert not out_missing.exists()
+
+    with caplog.at_level(logging.WARNING, logger="qw.data.qlib_export"):
+        res_unverified = export_qlib(
+            store,
+            tmp_path / "out_unverified",
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            require_qa_passed=False,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+    assert res_unverified.manifest.financial_exported is True
+    assert any("financial_pit" in rec.message for rec in caplog.records)
+
+
+def test_financial_qa_gate_blocked_unconditional_and_cli_allow_unverified_blocks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    store = DataStore(data_dir)
+    _seed_qlib_export_store(store)
+    _seed_integrated_financial(store)
+    _seed_layer1_qa(
+        store,
+        [_CAL_DATES[-1]],
+        status="blocked",
+        scope="financial_pit",
+        checked_at=_INTEGRATION_NOW,
+    )
+    policy = _integration_policy()
+
+    for require_qa in (True, False):
+        with pytest.raises(QuantError) as exc_blocked:
+            export_qlib(
+                store,
+                tmp_path / f"out_block_{require_qa}",
+                start=_CAL_DATES[0],
+                end=_CAL_DATES[-1],
+                universe_policy=policy,
+                require_qa_passed=require_qa,
+                now_fn=lambda: _INTEGRATION_NOW,
+            )
+        assert exc_blocked.value.code == DATA_QUALITY_BLOCKER
+        assert exc_blocked.value.details["scope"] == "financial_pit"
+        assert exc_blocked.value.details["status"] == "blocked"
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+    out_cli = tmp_path / "out_cli_blocked"
+    rc = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(out_cli),
+            "--start",
+            _CAL_DATES[0].isoformat(),
+            "--end",
+            _CAL_DATES[-1].isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+            "--allow-unverified",
+        ],
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert rc == EXIT_BLOCKED
+    assert DATA_QUALITY_BLOCKER in capsys.readouterr().err
+    assert not out_cli.exists()
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].status == "blocked"
+    assert metas[0].error_code == DATA_QUALITY_BLOCKER
+
+
+def test_financial_qa_gate_selects_resolved_end_else_latest_le_resolved_end(
+    tmp_path: Path,
+) -> None:
+    policy = _integration_policy()
+
+    # Case 1: blocked at latest <= resolved_end (no record exactly at resolved_end) blocks
+    store_latest = DataStore(tmp_path / "store_latest")
+    _seed_qlib_export_store(store_latest)
+    _seed_integrated_financial(store_latest)
+    _seed_layer1_qa(
+        store_latest,
+        [_CAL_DATES[5]],
+        status="blocked",
+        scope="financial_pit",
+        checked_at=_INTEGRATION_NOW,
+    )
+    for require_qa in (True, False):
+        with pytest.raises(QuantError) as exc_latest:
+            export_qlib(
+                store_latest,
+                tmp_path / f"out_latest_{require_qa}",
+                start=_CAL_DATES[0],
+                end=_CAL_DATES[-1],
+                universe_policy=policy,
+                require_qa_passed=require_qa,
+                now_fn=lambda: _INTEGRATION_NOW,
+            )
+        assert exc_latest.value.code == DATA_QUALITY_BLOCKER
+        assert exc_latest.value.details["trade_date"] == _CAL_DATES[5].isoformat()
+
+    # Case 2: resolved_end pass overrides earlier blocked; later-than-end blocked ignored
+    store_end = DataStore(tmp_path / "store_end")
+    _seed_qlib_export_store(store_end)
+    _seed_integrated_financial(store_end)
+    _seed_layer1_qa(
+        store_end,
+        [_CAL_DATES[5]],
+        status="blocked",
+        scope="financial_pit",
+        checked_at=datetime(2026, 7, 18, 16, 0, tzinfo=SHANGHAI_TZ),
+    )
+    _seed_layer1_qa(
+        store_end,
+        [_CAL_DATES[-1]],
+        status="pass",
+        scope="financial_pit",
+        checked_at=datetime(2026, 7, 19, 16, 0, tzinfo=SHANGHAI_TZ),
+    )
+    _seed_layer1_qa(
+        store_end,
+        [date(2026, 7, 20)],
+        status="blocked",
+        scope="financial_pit",
+        checked_at=datetime(2026, 7, 20, 16, 0, tzinfo=SHANGHAI_TZ),
+    )
+    res = export_qlib(
+        store_end,
+        tmp_path / "out_end_pass",
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[-1],
+        universe_policy=policy,
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert res.manifest.financial_exported is True
+
+
+def test_gate_failure_leaves_preexisting_output_dir_untouched(tmp_path: Path) -> None:
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    _seed_integrated_financial(store)
+    _seed_layer1_qa(
+        store,
+        [_CAL_DATES[-1]],
+        status="pass",
+        scope="financial_pit",
+        checked_at=datetime(2026, 7, 19, 16, 0, tzinfo=SHANGHAI_TZ),
+    )
+    policy = _integration_policy()
+    out_dir = tmp_path / "qlib_existing"
+    export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[-1],
+        universe_policy=policy,
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    snapshot = _snapshot_tree_bytes(out_dir)
+    assert snapshot
+
+    _seed_layer1_qa(
+        store,
+        [_CAL_DATES[-1]],
+        status="blocked",
+        scope="financial_pit",
+        checked_at=datetime(2026, 7, 21, 16, 0, tzinfo=SHANGHAI_TZ),
+    )
+    with pytest.raises(QuantError) as exc_blocked:
+        export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            require_qa_passed=False,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+    assert exc_blocked.value.code == DATA_QUALITY_BLOCKER
+    assert _snapshot_tree_bytes(out_dir) == snapshot
+
+
+def test_skip_financial_ignores_blocked_financial_qa_and_removes_stale_financial_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    store = DataStore(data_dir)
+    _seed_qlib_export_store(store)
+    _seed_integrated_financial(store)
+    _seed_layer1_qa(
+        store,
+        [_CAL_DATES[-1]],
+        status="blocked",
+        scope="financial_pit",
+        checked_at=_INTEGRATION_NOW,
+    )
+    policy = _integration_policy()
+
+    out_dir = tmp_path / "out_skip"
+    stale_file = out_dir / "financial" / "sh600000" / "stale_q.data"
+    stale_file.parent.mkdir(parents=True)
+    stale_file.write_bytes(b"stale-financial")
+    sibling_file = out_dir / "custom_sibling" / "keep.txt"
+    sibling_file.parent.mkdir(parents=True)
+    sibling_file.write_text("keep", encoding="utf-8")
+
+    res = export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[-1],
+        universe_policy=policy,
+        include_financial=False,
+        require_qa_passed=True,
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert res.manifest.financial_exported is False
+    assert res.manifest.financial_ann_date_shift_sessions == 1
+    assert res.manifest.financial_instrument_count == 0
+    assert res.manifest.financial_series == {}
+    assert res.financial_dir is None
+    assert res.financial_result is None
+    assert not (out_dir / "financial").exists()
+    assert sibling_file.read_text(encoding="utf-8") == "keep"
+    assert (out_dir / "features" / "sh600000" / "close.day.bin").is_file()
+    manifest_raw = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_raw["schema_version"] == "1.1"
+    assert manifest_raw["financial_exported"] is False
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+    cli_out = tmp_path / "out_cli_skip"
+    cli_stale = cli_out / "financial" / "sh600000" / "old_q.data"
+    cli_stale.parent.mkdir(parents=True)
+    cli_stale.write_bytes(b"old-financial")
+    rc = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(cli_out),
+            "--start",
+            _CAL_DATES[0].isoformat(),
+            "--end",
+            _CAL_DATES[-1].isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+            "--skip-financial",
+        ],
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert rc == EXIT_OK
+    assert not (cli_out / "financial").exists()
+    assert (cli_out / "features" / "sh600000" / "close.day.bin").is_file()
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 1
+    assert metas[0].params["include_financial"] is False
+    assert metas[0].params["skip_financial"] is True
+    assert metas[0].params["ann_date_shift_sessions"] == 1
+
+
+def test_empty_financial_pit_succeeds_without_financial_qa_and_removes_stale_dir(
+    tmp_path: Path,
+) -> None:
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    out_dir = tmp_path / "out_empty"
+    stale_file = out_dir / "financial" / "sh600000" / "leftover_q.data"
+    stale_file.parent.mkdir(parents=True)
+    stale_file.write_bytes(b"leftover")
+    sibling_file = out_dir / "notes" / "keep.txt"
+    sibling_file.parent.mkdir(parents=True)
+    sibling_file.write_text("keep", encoding="utf-8")
+
+    res = export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[-1],
+        universe_policy=_integration_policy(),
+        require_qa_passed=True,
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert res.manifest.schema_version == "1.1"
+    assert res.manifest.financial_exported is False
+    assert res.manifest.financial_instrument_count == 0
+    assert res.manifest.financial_series == {}
+    assert res.financial_dir is None
+    assert res.financial_result is None
+    assert not (out_dir / "financial").exists()
+    assert sibling_file.read_text(encoding="utf-8") == "keep"
+
+
+def test_ann_date_shift_validation_rejects_bad_values_before_any_reads(
+    tmp_path: Path,
+) -> None:
+    store = DataStore(tmp_path / "empty_store")
+    for idx, bad_shift in enumerate((-1, -10, True, False, 1.5, "1")):
+        out_dir = tmp_path / f"bad_out_{idx}"
+        with pytest.raises(QuantError) as exc_info:
+            export_qlib(
+                store,
+                out_dir,
+                ann_date_shift_sessions=bad_shift,  # type: ignore[arg-type]
+            )
+        assert exc_info.value.code == CFG_INVALID
+        assert not out_dir.exists()
+
+
+def test_cli_ann_date_shift_negative_cfg_invalid_and_zero_keeps_ann_date(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    store = DataStore(data_dir)
+    _seed_qlib_export_store(store)
+    _seed_integrated_financial(store)
+    _seed_layer1_qa(
+        store,
+        [_CAL_DATES[-1]],
+        status="pass",
+        scope="financial_pit",
+        checked_at=_INTEGRATION_NOW,
+    )
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+
+    out_bad = tmp_path / "out_bad_shift"
+    rc_bad = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(out_bad),
+            "--start",
+            _CAL_DATES[0].isoformat(),
+            "--end",
+            _CAL_DATES[-1].isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+            "--ann-date-shift-sessions",
+            "-1",
+        ],
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert rc_bad == EXIT_FAILED
+    assert CFG_INVALID in capsys.readouterr().err
+    assert not out_bad.exists()
+    metas_bad = _load_all_run_metas(runs_dir)
+    assert len(metas_bad) == 1
+    assert metas_bad[0].status == "failed"
+    assert metas_bad[0].error_code == CFG_INVALID
+
+    out_zero = tmp_path / "out_zero_shift"
+    rc_zero = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(out_zero),
+            "--start",
+            _CAL_DATES[0].isoformat(),
+            "--end",
+            _CAL_DATES[-1].isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "1000000",
+            "--no-full-adv-window",
+            "--ann-date-shift-sessions",
+            "0",
+        ],
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    assert rc_zero == EXIT_OK
+    manifest_raw = json.loads((out_zero / "export_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_raw["financial_ann_date_shift_sessions"] == 0
+    fin_sh = out_zero / "financial" / "sh600000"
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_ytd_q", 202601, date(2026, 7, 8)
+    ) == pytest.approx(150.0)
+    metas = _load_all_run_metas(runs_dir)
+    assert len(metas) == 2
+    assert metas[1].params["ann_date_shift_sessions"] == 0
+    assert metas[1].params["include_financial"] is True
+    assert metas[1].params["skip_financial"] is False
+
+
+class _SyntheticE2EPrimarySource(_SyntheticPrimarySource):
+    """Offline Tushare-compatible source with index_daily & FinancialPitDataSource."""
+
+    def __init__(
+        self,
+        *,
+        index_daily: pd.DataFrame,
+        financial_rows: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._index_daily = index_daily
+        self._financial_rows = financial_rows
+
+    def probe(self) -> dict[str, EndpointCapability]:
+        caps = super().probe()
+        caps["financial_pit"] = EndpointCapability(
+            status="verified",
+            verified_at=datetime(2026, 7, 15, 15, 30, tzinfo=SHANGHAI_TZ),
+            note="offline vip ok",
+        )
+        return caps
+
+    def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
+        if self._index_daily.empty:
+            return pd.DataFrame(columns=INDEX_DAILY_COLS)
+        out = self._index_daily.loc[
+            (self._index_daily["index_id"] == index_id)
+            & (self._index_daily["trade_date"] >= start)
+            & (self._index_daily["trade_date"] <= end)
+        ]
+        return out.reset_index(drop=True)
+
+    def resolve_financial_batch_mode(self) -> Any:
+        return "vip"
+
+    def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
+        rows = [
+            dict(rec)
+            for rec in self._financial_rows
+            if rec["report_period_end"] == period
+        ]
+        return pd.DataFrame(rows, columns=FINANCIAL_PIT_COLS)
+
+    def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
+        rows = [
+            dict(rec)
+            for rec in self._financial_rows
+            if rec["ann_date"] == ann_date
+        ]
+        return pd.DataFrame(rows, columns=FINANCIAL_PIT_COLS)
+
+    def fetch_financial_pit_by_symbol(
+        self,
+        instrument_id: str,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> pd.DataFrame:
+        rows = [
+            dict(rec)
+            for rec in self._financial_rows
+            if rec["instrument_id"] == instrument_id
+        ]
+        if start is not None:
+            rows = [r for r in rows if r["report_period_end"] >= start]
+        if end is not None:
+            rows = [r for r in rows if r["report_period_end"] <= end]
+        return pd.DataFrame(rows, columns=FINANCIAL_PIT_COLS)
+
+
+def test_issue66_offline_e2e_sync_quality_export_v11_and_pit_zero_lookahead(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cal_dates, tables = _build_e2e_dataset()
+    data_dir = tmp_path / "data_store"
+    runs_dir = tmp_path / "runs"
+    now_dt = datetime(2026, 7, 15, 16, 0, tzinfo=SHANGHAI_TZ)
+    resolved_end = cal_dates[-1]
+
+    index_rows = [
+        {
+            "trade_date": td,
+            "index_id": "XSHG:000300",
+            "open": 3500.0 + 10.0 * idx,
+            "high": 3520.0 + 10.0 * idx,
+            "low": 3490.0 + 10.0 * idx,
+            "close": 3510.0 + 10.0 * idx,
+            "source": "tushare",
+        }
+        for idx, td in enumerate(cal_dates)
+    ]
+    financial_rows = _integrated_financial_rows()
+    primary = _SyntheticE2EPrimarySource(
+        index_daily=pd.DataFrame(index_rows),
+        financial_rows=financial_rows,
+        **tables,
+    )
+
+    def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
+        return {"tushare": primary}
+
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
+
+    sync_datasets = [
+        "trade_cal",
+        "stock_basic",
+        "namechange",
+        "dividend",
+        "index_daily",
+        "daily",
+        "adj_factor",
+        "daily_basic",
+        "stk_limit",
+        "suspend",
+        "industry_map",
+        "financial_pit",
+    ]
+    rc_sync = main(
+        [
+            "data",
+            "sync",
+            "--start",
+            cal_dates[0].isoformat(),
+            "--end",
+            resolved_end.isoformat(),
+            "--datasets",
+            *sync_datasets,
+            "--index-ids",
+            "XSHG:000300",
+        ],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert rc_sync == EXIT_OK
+
+    store = DataStore(data_dir)
+    financial_canonical = store.read_canonical("financial_pit")
+    assert len(financial_canonical) == len(financial_rows)
+    assert set(financial_canonical["update_flag"].tolist()) == {0, 1}
+    market_logs = store.read_quality_log(layer="layer1", scope="market", latest_only=True)
+    assert set(market_logs["trade_date"].tolist()) == set(cal_dates)
+
+    rc_fin_check = main(
+        [
+            "data",
+            "check",
+            "--date",
+            resolved_end.isoformat(),
+            "--scope",
+            "financial_pit",
+            "--layer",
+            "1",
+        ],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert rc_fin_check == EXIT_OK
+    fin_logs = store.read_quality_log_records(
+        trade_date=resolved_end,
+        layer="layer1",
+        scope="financial_pit",
+        latest_only=True,
+    )
+    assert len(fin_logs) == 1
+    assert fin_logs[0].status in ("pass", "warning")
+
+    qlib_dir = tmp_path / "qlib_e2e"
+    rc_export = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(qlib_dir),
+            "--start",
+            cal_dates[0].isoformat(),
+            "--end",
+            resolved_end.isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "5000000",
+            "--no-full-adv-window",
+        ],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert rc_export == EXIT_OK
+
+    manifest_raw = json.loads((qlib_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_raw["schema_version"] == "1.1"
+    assert manifest_raw["financial_exported"] is True
+    assert manifest_raw["financial_instrument_count"] == 2
+    assert manifest_raw["financial_series"]["net_profit_attr_ttm_q"][
+        "metric_kind"
+    ] == "flow_ytd"
+    assert manifest_raw["financial_series"]["net_profit_attr_ttm_q"][
+        "derivation"
+    ] == "ttm"
+    assert "$close / $factor" in manifest_raw["financial_series"]["eps_raw_q"]["warning"]
+
+    # Pure NumPy daily + benchmark readback
+    _, close_arr = read_qlib_bin(qlib_dir / "features" / "sh600000" / "close.day.bin")
+    _, factor_arr = read_qlib_bin(qlib_dir / "features" / "sh600000" / "factor.day.bin")
+    assert len(close_arr) == len(cal_dates)
+    assert all(float(c / factor_arr[i]) > 0.0 for i, c in enumerate(close_arr))
+    bench_rows = read_instruments_txt(qlib_dir / "instruments" / "benchmarks.txt")
+    assert bench_rows == [("SH000300", cal_dates[0].isoformat(), resolved_end.isoformat())]
+    _, bench_close = read_qlib_bin(qlib_dir / "features" / "sh000300" / "close.day.bin")
+    assert abs(float(bench_close[0]) - 3510.0) < 1e-4
+
+    # Pure PIT binary readback with restatement
+    fin_sh = qlib_dir / "financial" / "sh600000"
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_ytd_q", 202601, date(2026, 7, 8)
+    ) == pytest.approx(120.0)
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_ytd_q", 202601, date(2026, 7, 9)
+    ) == pytest.approx(150.0)
+    assert _query_pit_period(
+        fin_sh, "net_profit_attr_ttm_q", 202601, date(2026, 7, 9)
+    ) == pytest.approx(450.0)
+
+    # Mutate market & financial rows strictly AFTER resolved_end, then re-export
+    future_day = date(2026, 7, 16)
+    store.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": future_day,
+                    "instrument_id": "XSHG:600000",
+                    "open": 999.0,
+                    "high": 1000.0,
+                    "low": 998.0,
+                    "close": 999.5,
+                    "pre_close": 999.0,
+                    "volume_shares": 99_000_000,
+                    "turnover_cny": 99_000_000 * 999.5,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "adj_factor",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": future_day,
+                    "instrument_id": "XSHG:600000",
+                    "adj_factor": 99.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+    store.write_canonical(
+        "daily_basic",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": future_day,
+                    "instrument_id": "XSHG:600000",
+                    "turnover_rate": 0.99,
+                    "circ_mv_cny": 1.0,
+                    "total_mv_cny": 1.0,
+                    "pe_ttm": 99.0,
+                    "pb": 99.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+        source="tushare",
+    )
+    future_fin_rows = [
+        _make_fin_row(
+            report_period=202601,
+            ann_date=future_day,
+            update_flag=1,
+            value=999.0,
+        ),
+        _make_fin_row(
+            report_period=202602,
+            ann_date=future_day,
+            value=888.0,
+        ),
+    ]
+    store.write_canonical(
+        "financial_pit",
+        pd.DataFrame(future_fin_rows),
+        source="tushare",
+    )
+
+    qlib_future_dir = tmp_path / "qlib_e2e_future"
+    rc_future = main(
+        [
+            "data",
+            "export-qlib",
+            "--output",
+            str(qlib_future_dir),
+            "--start",
+            cal_dates[0].isoformat(),
+            "--end",
+            resolved_end.isoformat(),
+            "--min-listed-sessions",
+            "0",
+            "--adv-window",
+            "1",
+            "--min-adv-cny",
+            "5000000",
+            "--no-full-adv-window",
+        ],
+        source_factory=_factory,
+        now_fn=lambda: now_dt,
+    )
+    assert rc_future == EXIT_OK
+    assert _snapshot_tree_bytes(qlib_dir) == _snapshot_tree_bytes(qlib_future_dir)
+
+
+def test_financial_qa_gate_skipped_when_all_rows_ann_after_resolved_end(
+    tmp_path: Path,
+) -> None:
+    policy = _integration_policy()
+    for idx, qa_mode in enumerate(("blocked", "missing")):
+        store = DataStore(tmp_path / f"store_future_ann_{idx}")
+        _seed_qlib_export_store(store)
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        report_period=202601,
+                        ann_date=date(2026, 7, 20),
+                        value=123.0,
+                    )
+                ]
+            ),
+        )
+        if qa_mode == "blocked":
+            _seed_layer1_qa(
+                store,
+                [_CAL_DATES[-1]],
+                status="blocked",
+                scope="financial_pit",
+                checked_at=_INTEGRATION_NOW,
+            )
+        out_dir = tmp_path / f"out_future_ann_{idx}"
+        stale = out_dir / "financial" / "sh600000" / "old_q.data"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale")
+
+        res = export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            require_qa_passed=True,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+        assert res.manifest.financial_exported is False
+        assert res.manifest.financial_instrument_count == 0
+        assert res.manifest.financial_series == {}
+        assert res.financial_dir is None
+        assert res.financial_result is None
+        assert not (out_dir / "financial").exists()
+
+
+def test_financial_qa_gate_skipped_when_rows_filtered_by_shift_or_calendar_end(
+    tmp_path: Path,
+) -> None:
+    policy = _integration_policy()
+    for idx, qa_mode in enumerate(("blocked", "missing")):
+        store = DataStore(tmp_path / f"store_shift_filtrated_{idx}")
+        _seed_qlib_export_store(store)
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        report_period=202601,
+                        ann_date=_CAL_DATES[-1],
+                        value=123.0,
+                    )
+                ]
+            ),
+        )
+        if qa_mode == "blocked":
+            _seed_layer1_qa(
+                store,
+                [_CAL_DATES[-1]],
+                status="blocked",
+                scope="financial_pit",
+                checked_at=_INTEGRATION_NOW,
+            )
+        out_dir = tmp_path / f"out_shift_filtrated_{idx}"
+        stale = out_dir / "financial" / "sh600000" / "old_q.data"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"stale")
+
+        res = export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            require_qa_passed=True,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+        assert res.manifest.financial_exported is False
+        assert res.manifest.financial_instrument_count == 0
+        assert res.manifest.financial_series == {}
+        assert res.financial_dir is None
+        assert res.financial_result is None
+        assert not (out_dir / "financial").exists()
+
+
+def test_financial_qa_gate_unexpected_status_fails_closed_even_allow_unverified(
+    tmp_path: Path,
+) -> None:
+    store = DataStore(tmp_path / "store_unexpected_status")
+    _seed_qlib_export_store(store)
+    _seed_integrated_financial(store)
+    store.append_quality_log(
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": _CAL_DATES[-1],
+                    "layer": "layer1",
+                    "scope": "financial_pit",
+                    "status": "mystery",
+                    "blocker_count": 0,
+                    "warning_count": 0,
+                    "checked_at": _INTEGRATION_NOW,
+                    "available_at": _INTEGRATION_NOW,
+                    "availability_basis": "observed",
+                    "report_uri": None,
+                }
+            ]
+        )
+    )
+    policy = _integration_policy()
+    for require_qa in (True, False):
+        out_dir = tmp_path / f"out_unexpected_status_{require_qa}"
+        with pytest.raises(QuantError) as exc_info:
+            export_qlib(
+                store,
+                out_dir,
+                start=_CAL_DATES[0],
+                end=_CAL_DATES[-1],
+                universe_policy=policy,
+                require_qa_passed=require_qa,
+                now_fn=lambda: _INTEGRATION_NOW,
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details["scope"] == "financial_pit"
+        assert exc_info.value.details["status"] == "mystery"
+        assert not out_dir.exists()
+
+
+def test_non_empty_financial_pit_with_null_ann_date_blocks_without_mutating_output(
+    tmp_path: Path,
+) -> None:
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store)
+    policy = _integration_policy()
+    out_dir = tmp_path / "qlib_existing"
+    export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[-1],
+        universe_policy=policy,
+        now_fn=lambda: _INTEGRATION_NOW,
+    )
+    snapshot = _snapshot_tree_bytes(out_dir)
+    assert snapshot
+
+    store.write_canonical(
+        "financial_pit",
+        pd.DataFrame(
+            [
+                _make_fin_row(
+                    report_period=202601,
+                    ann_date=None,
+                    value=100.0,
+                )
+            ]
+        ),
+    )
+    with pytest.raises(QuantError) as exc_info:
+        export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[-1],
+            universe_policy=policy,
+            require_qa_passed=False,
+            now_fn=lambda: _INTEGRATION_NOW,
+        )
+    assert exc_info.value.code == DATA_QUALITY_BLOCKER
+    assert "ann_date" in exc_info.value.message
+    assert _snapshot_tree_bytes(out_dir) == snapshot
 
 
 
