@@ -101,10 +101,16 @@ class TestLockSemanticsAndOrdering:
     ) -> None:
         outer_calls: list[str] = []
         inner_calls: list[str] = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _outer_hook(_p: Path, name: Literal["workflow", "publish"]) -> None:
+            outer_calls.append(name)
+            release.set()
 
         with lock_test_options(
             timeout_seconds=2.0,
-            on_contention=lambda _p, n: outer_calls.append(n),
+            on_contention=_outer_hook,
         ):
             with pytest.raises(RuntimeError, match="boom"):
                 with lock_test_options(
@@ -113,29 +119,22 @@ class TestLockSemanticsAndOrdering:
                 ):
                     raise RuntimeError("boom")
 
-            # After inner failure, outer hook and timeout must be restored
-            entered = threading.Event()
-            release = threading.Event()
-
+            # After inner failure, outer hook and timeout must be restored.
             def _holder() -> None:
                 with store_workflow(tmp_path):
                     entered.set()
-                    release.wait(timeout=5.0)
+                    assert release.wait(timeout=5.0)
 
             t = threading.Thread(target=_holder)
             t.start()
             assert entered.wait(timeout=5.0)
             try:
-                def _release_soon() -> None:
-                    time.sleep(0.05)
-                    release.set()
-
-                threading.Thread(target=_release_soon).start()
                 with store_workflow(tmp_path):
                     pass
             finally:
                 release.set()
                 t.join(timeout=5.0)
+                assert not t.is_alive()
 
         assert inner_calls == []
         assert outer_calls == ["workflow"]
@@ -152,7 +151,6 @@ class TestThreadAndProcessContention:
     def test_publish_and_read_guard_serialize_and_fire_hook_once(self, tmp_path: Path) -> None:
         (tmp_path / "canonical").mkdir(parents=True, exist_ok=True)
         holder_entered = threading.Event()
-        contended_seen = threading.Event()
         allow_release = threading.Event()
         hook_calls: list[tuple[Path, str]] = []
         timeline: list[str] = []
@@ -166,19 +164,11 @@ class TestThreadAndProcessContention:
 
         def _hook(canon_root: Path, lock_name: Literal["workflow", "publish"]) -> None:
             hook_calls.append((canon_root, lock_name))
-            contended_seen.set()
+            allow_release.set()
 
         t = threading.Thread(target=_holder)
         t.start()
         assert holder_entered.wait(timeout=5.0)
-
-        def _unblock_after_hook() -> None:
-            assert contended_seen.wait(timeout=5.0)
-            time.sleep(0.02)
-            allow_release.set()
-
-        unblocker = threading.Thread(target=_unblock_after_hook)
-        unblocker.start()
         try:
             with lock_test_options(timeout_seconds=5.0, on_contention=_hook):
                 with canonical_read_guard(tmp_path):
@@ -188,8 +178,8 @@ class TestThreadAndProcessContention:
                         pass
         finally:
             allow_release.set()
-            unblocker.join(timeout=5.0)
             t.join(timeout=5.0)
+            assert not t.is_alive()
 
         assert hook_calls == [(tmp_path.resolve(), "publish")]
         assert timeline == ["holder_acquired", "holder_releasing", "reader_acquired"]
@@ -307,3 +297,370 @@ class TestThreadAndProcessContention:
         assert result["ok"] is False
         assert result["error_code"] == CFG_INVALID
         assert result["hook_calls"] == [(str(tmp_path.resolve()), "workflow")]
+
+
+class TestDirectDataStoreAndQASerialization:
+    """End-to-end deterministic serialization of direct DataStore writers and persistent QA."""
+
+    def test_two_direct_datastore_writers_serialize_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from datetime import date
+
+        import pandas as pd
+
+        import qw.data.store as store_mod
+        from qw.data.store import DataStore
+
+        store1 = DataStore(tmp_path)
+        store2 = DataStore(tmp_path)
+        d1 = date(2026, 7, 6)
+        target_daily = store1.canonical_path("daily", year=2026)
+
+        writer1_paused = threading.Event()
+        allow_writer1_finish = threading.Event()
+        writer1_done = threading.Event()
+        hook_calls: list[tuple[Path, str]] = []
+        writer1_was_active_on_contention: list[bool] = []
+        errors: list[BaseException] = []
+
+        real_publish = store_mod.publish_parquet_temp
+        paused_once = False
+        pause_guard = threading.Lock()
+
+        def _pause_first_writer_publish(
+            tmp_path_arg: Path, target: Path, *, publish_root: Path | None = None
+        ) -> Path:
+            nonlocal paused_once
+            should_pause = False
+            with pause_guard:
+                if target == target_daily and not paused_once:
+                    paused_once = True
+                    should_pause = True
+            if should_pause:
+                writer1_paused.set()
+                assert allow_writer1_finish.wait(timeout=10.0)
+            return real_publish(tmp_path_arg, target, publish_root=publish_root)
+
+        monkeypatch.setattr(store_mod, "publish_parquet_temp", _pause_first_writer_publish)
+
+        def _daily_row(inst: str, close: float) -> dict[str, object]:
+            return {
+                "trade_date": d1,
+                "instrument_id": inst,
+                "open": close,
+                "high": close,
+                "low": close,
+                "close": close,
+                "pre_close": close,
+                "volume_shares": 1000,
+                "turnover_cny": close * 1000.0,
+                "source": "tushare",
+            }
+
+        def _writer1() -> None:
+            try:
+                store1.write_canonical("daily", pd.DataFrame([_daily_row("XSHG:600000", 10.0)]))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                writer1_done.set()
+
+        def _writer2() -> None:
+            try:
+                store2.write_canonical("daily", pd.DataFrame([_daily_row("XSHE:000001", 20.0)]))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _on_contention(root: Path, lock_name: Literal["workflow", "publish"]) -> None:
+            hook_calls.append((root, lock_name))
+            writer1_was_active_on_contention.append(not writer1_done.is_set())
+            allow_writer1_finish.set()
+
+        t1 = threading.Thread(target=_writer1)
+        t2 = threading.Thread(target=_writer2)
+        t1.start()
+        assert writer1_paused.wait(timeout=10.0), "writer1 did not reach publish barrier"
+        try:
+            with lock_test_options(timeout_seconds=10.0, on_contention=_on_contention):
+                t2.start()
+                t2.join(timeout=10.0)
+        finally:
+            allow_writer1_finish.set()
+            t1.join(timeout=10.0)
+            if t2.is_alive():
+                t2.join(timeout=10.0)
+
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert errors == []
+        assert hook_calls == [(tmp_path.resolve(), "workflow")]
+        assert writer1_was_active_on_contention == [True]
+
+        merged = store1.read_canonical("daily", start_date=d1, end_date=d1)
+        assert set(merged["instrument_id"].tolist()) == {"XSHG:600000", "XSHE:000001"}
+        assert store1.current_generation("market", d1) == 2
+
+    def test_direct_datastore_writer_and_persistent_market_qa_serialize(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from datetime import date, datetime
+
+        import pandas as pd
+
+        import qw.data.store as store_mod
+        from qw.core.run_log import SHANGHAI_TZ
+        from qw.data.quality import DataQualityChecker
+        from qw.data.store import DataStore
+
+        store1 = DataStore(tmp_path)
+        store2 = DataStore(tmp_path)
+        d1 = date(2026, 7, 6)
+        store1.write_canonical(
+            "trade_cal",
+            pd.DataFrame([{"exchange": "XSHG", "trade_date": d1, "is_open": True}]),
+        )
+        store1.write_canonical(
+            "daily",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": d1,
+                        "instrument_id": "XSHG:600000",
+                        "open": 10.0,
+                        "high": 10.2,
+                        "low": 9.9,
+                        "close": 10.0,
+                        "pre_close": 10.0,
+                        "volume_shares": 1000,
+                        "turnover_cny": 10000.0,
+                        "source": "tushare",
+                    }
+                ]
+            ),
+        )
+        store1.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": d1,
+                        "instrument_id": "XSHG:600000",
+                        "adj_factor": 1.0,
+                        "source": "tushare",
+                    }
+                ]
+            ),
+        )
+        gen_before = store1.current_generation("market", d1)
+        target_daily = store1.canonical_path("daily", year=2026)
+
+        writer_paused = threading.Event()
+        allow_writer_finish = threading.Event()
+        writer_done = threading.Event()
+        hook_calls: list[tuple[Path, str]] = []
+        writer_active_at_contention: list[bool] = []
+        qa_reports: list[object] = []
+        errors: list[BaseException] = []
+
+        real_publish = store_mod.publish_parquet_temp
+        paused_once = False
+        pause_guard = threading.Lock()
+
+        def _pause_writer_publish(
+            tmp_path_arg: Path, target: Path, *, publish_root: Path | None = None
+        ) -> Path:
+            nonlocal paused_once
+            should_pause = False
+            with pause_guard:
+                if target == target_daily and not paused_once:
+                    paused_once = True
+                    should_pause = True
+            if should_pause:
+                writer_paused.set()
+                assert allow_writer_finish.wait(timeout=10.0)
+            return real_publish(tmp_path_arg, target, publish_root=publish_root)
+
+        monkeypatch.setattr(store_mod, "publish_parquet_temp", _pause_writer_publish)
+
+        def _writer() -> None:
+            try:
+                store1.write_canonical(
+                    "daily",
+                    pd.DataFrame(
+                        [
+                            {
+                                "trade_date": d1,
+                                "instrument_id": "XSHG:600000",
+                                "open": 10.0,
+                                "high": 10.5,
+                                "low": 9.9,
+                                "close": 10.5,
+                                "pre_close": 10.0,
+                                "volume_shares": 1200,
+                                "turnover_cny": 12600.0,
+                                "source": "tushare",
+                            }
+                        ]
+                    ),
+                )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                writer_done.set()
+
+        def _qa_worker() -> None:
+            try:
+                checker = DataQualityChecker(
+                    store2,
+                    now_fn=lambda: datetime(2026, 7, 6, 16, 0, tzinfo=SHANGHAI_TZ),
+                )
+                qa_reports.append(checker.run_layer1(d1, persist_log=True))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _on_contention(root: Path, lock_name: Literal["workflow", "publish"]) -> None:
+            hook_calls.append((root, lock_name))
+            writer_active_at_contention.append(not writer_done.is_set())
+            allow_writer_finish.set()
+
+        t_writer = threading.Thread(target=_writer)
+        t_qa = threading.Thread(target=_qa_worker)
+        t_writer.start()
+        assert writer_paused.wait(timeout=10.0), "writer did not reach publish barrier"
+        try:
+            with lock_test_options(timeout_seconds=10.0, on_contention=_on_contention):
+                t_qa.start()
+                t_qa.join(timeout=10.0)
+        finally:
+            allow_writer_finish.set()
+            t_writer.join(timeout=10.0)
+            if t_qa.is_alive():
+                t_qa.join(timeout=10.0)
+
+        assert not t_writer.is_alive()
+        assert not t_qa.is_alive()
+        assert errors == []
+        assert hook_calls == [(tmp_path.resolve(), "workflow")]
+        assert writer_active_at_contention == [True]
+        assert len(qa_reports) == 1
+
+        records = store2.read_quality_log_records(
+            trade_date=d1, layer="layer1", scope="market", latest_only=True
+        )
+        assert len(records) == 1
+        assert records[0].status == "pass"
+        assert records[0].data_generation == gen_before + 1
+
+    def test_direct_datastore_writer_and_persistent_financial_qa_serialize(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from datetime import date, datetime
+
+        import pandas as pd
+
+        import qw.data.store as store_mod
+        from qw.core.run_log import SHANGHAI_TZ
+        from qw.data.quality import DataQualityChecker
+        from qw.data.store import DataStore
+
+        store1 = DataStore(tmp_path)
+        store2 = DataStore(tmp_path)
+        as_of = date(2025, 5, 1)
+        base_row = {
+            "instrument_id": "XSHG:600000",
+            "report_period_end": date(2025, 3, 31),
+            "report_period": 202501,
+            "ann_date": date(2025, 4, 25),
+            "update_flag": 0,
+            "report_type": "1",
+            "statement": "income",
+            "field": "revenue",
+            "metric_kind": "flow_ytd",
+            "value": 100.0,
+            "source": "tushare",
+        }
+        store1.write_canonical("financial_pit", pd.DataFrame([base_row]))
+        assert store1.current_generation("financial_pit", as_of) == 1
+        target_fin = store1.canonical_path("financial_pit", year=2025)
+
+        writer_paused = threading.Event()
+        allow_writer_finish = threading.Event()
+        writer_done = threading.Event()
+        hook_calls: list[tuple[Path, str]] = []
+        writer_active_at_contention: list[bool] = []
+        errors: list[BaseException] = []
+
+        real_publish = store_mod.publish_parquet_temp
+        paused_once = False
+        pause_guard = threading.Lock()
+
+        def _pause_fin_publish(
+            tmp_path_arg: Path, target: Path, *, publish_root: Path | None = None
+        ) -> Path:
+            nonlocal paused_once
+            should_pause = False
+            with pause_guard:
+                if target == target_fin and not paused_once:
+                    paused_once = True
+                    should_pause = True
+            if should_pause:
+                writer_paused.set()
+                assert allow_writer_finish.wait(timeout=10.0)
+            return real_publish(tmp_path_arg, target, publish_root=publish_root)
+
+        monkeypatch.setattr(store_mod, "publish_parquet_temp", _pause_fin_publish)
+
+        def _writer() -> None:
+            try:
+                store1.write_canonical(
+                    "financial_pit",
+                    pd.DataFrame([{**base_row, "value": 120.0}]),
+                )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+            finally:
+                writer_done.set()
+
+        def _qa_worker() -> None:
+            try:
+                checker = DataQualityChecker(
+                    store2,
+                    now_fn=lambda: datetime(2025, 5, 1, 16, 0, tzinfo=SHANGHAI_TZ),
+                )
+                checker.check_financial_pit(as_of, persist_log=True)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def _on_contention(root: Path, lock_name: Literal["workflow", "publish"]) -> None:
+            hook_calls.append((root, lock_name))
+            writer_active_at_contention.append(not writer_done.is_set())
+            allow_writer_finish.set()
+
+        t_writer = threading.Thread(target=_writer)
+        t_qa = threading.Thread(target=_qa_worker)
+        t_writer.start()
+        assert writer_paused.wait(timeout=10.0), "writer did not reach publish barrier"
+        try:
+            with lock_test_options(timeout_seconds=10.0, on_contention=_on_contention):
+                t_qa.start()
+                t_qa.join(timeout=10.0)
+        finally:
+            allow_writer_finish.set()
+            t_writer.join(timeout=10.0)
+            if t_qa.is_alive():
+                t_qa.join(timeout=10.0)
+
+        assert not t_writer.is_alive()
+        assert not t_qa.is_alive()
+        assert errors == []
+        assert hook_calls == [(tmp_path.resolve(), "workflow")]
+        assert writer_active_at_contention == [True]
+
+        records = store2.read_quality_log_records(
+            trade_date=as_of, layer="layer1", scope="financial_pit", latest_only=True
+        )
+        assert len(records) == 1
+        assert records[0].status == "pass"
+        assert records[0].data_generation == 2
+

@@ -5599,3 +5599,53 @@ def test_export_qlib_ignores_non_participating_future_corrupt_financial_partitio
     assert not (out_dir / "financial").exists()
 
 
+def test_export_qlib_corrupt_evidence_seq_blocks_even_allow_unverified(
+    tmp_path: Path,
+) -> None:
+    """Corrupt quality_log.evidence_seq blocks unified export_qlib even with
+    require_qa_passed=False and leaves existing output untouched."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    store = DataStore(tmp_path / "data_store")
+    _seed_qlib_export_store(store, seed_qa=True)
+    policy = UniversePolicy(
+        min_listed_sessions=0,
+        adv_window=1,
+        min_adv_cny=1_000_000.0,
+        require_full_adv_window=False,
+    )
+    out_dir = tmp_path / "qlib_out"
+    export_qlib(
+        store,
+        out_dir,
+        start=_CAL_DATES[0],
+        end=_CAL_DATES[2],
+        universe_policy=policy,
+    )
+    sentinel = (out_dir / "export_manifest.json").read_bytes()
+
+    qlog_path = store.canonical_path("quality_log")
+    tbl = pq.read_table(qlog_path)
+    # Replace evidence_seq with a duplicate sequence across rows
+    corrupt_tbl = tbl.set_column(
+        tbl.schema.get_field_index("evidence_seq"),
+        "evidence_seq",
+        pa.array([1] * tbl.num_rows, type=pa.int64()),
+    )
+    pq.write_table(corrupt_tbl, qlog_path)
+
+    with pytest.raises(QuantError) as exc_info:
+        export_qlib(
+            store,
+            out_dir,
+            start=_CAL_DATES[0],
+            end=_CAL_DATES[2],
+            universe_policy=policy,
+            require_qa_passed=False,
+        )
+    assert exc_info.value.code == DATA_QUALITY_BLOCKER
+    assert (out_dir / "export_manifest.json").read_bytes() == sentinel
+
+
+

@@ -137,7 +137,6 @@ if sys.platform == "win32":
     _WAIT_OBJECT_0: Final[int] = 0x00000000
     _WAIT_ABANDONED: Final[int] = 0x00000080
     _WAIT_TIMEOUT: Final[int] = 0x00000102
-    _WAIT_FAILED: Final[int] = 0xFFFFFFFF
     _WIN_WAIT_SLICE_MS: Final[int] = 200
 
     _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)

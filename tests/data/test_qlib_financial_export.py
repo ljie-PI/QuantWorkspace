@@ -2073,3 +2073,69 @@ class TestPhase16FinancialExportPreflightAndGate:
         )
         assert not store_fresh.canonical_path("canonical_generations").exists()
 
+    @pytest.mark.parametrize("bad_rp", [None, 202405])
+    def test_preshift_missing_or_invalid_report_period_blocks_even_under_shift1(
+        self, tmp_path: Path, bad_rp: int | None
+    ) -> None:
+        import pyarrow as pa
+
+        from qw.data.qlib_financial_export import prepare_qlib_financial_export
+
+        friday = date(2024, 5, 10)
+        monday = date(2024, 5, 13)
+        store = DataStore(tmp_path)
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [
+                    {"exchange": "XSHG", "trade_date": friday, "is_open": True},
+                    {"exchange": "XSHG", "trade_date": monday, "is_open": True},
+                ]
+            ),
+        )
+        _write_raw_fin_partition_typed(
+            store,
+            partition_year=2024,
+            rows=[
+                {
+                    **_make_fin_row(
+                        report_period_end=date(2024, 3, 31),
+                        ann_date=friday,
+                    ),
+                    "report_period": bad_rp,
+                }
+            ],
+            flag_type=pa.int8(),
+        )
+        with pytest.raises(QuantError) as exc_info:
+            prepare_qlib_financial_export(
+                store, as_of_date=friday, ann_date_shift_sessions=1
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+
+    def test_corrupt_evidence_seq_blocks_financial_export_even_allow_unverified(
+        self, tmp_path: Path
+    ) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        store = _make_standalone_qa_store(tmp_path, "store_bad_seq")
+        _seed_financial_qa(store, [_QA_AS_OF], status="pass")
+        out_dir = tmp_path / "out_keep"
+        export_qlib_financial(store, out_dir, as_of_date=_QA_AS_OF)
+        snapshot = _snapshot_tree_bytes(out_dir)
+
+        qlog_path = store.canonical_path("quality_log")
+        tbl = pq.read_table(qlog_path)
+        # Duplicate the row with identical evidence_seq=1 to corrupt sequence uniqueness
+        dup = pa.concat_tables([tbl, tbl])
+        pq.write_table(dup, qlog_path)
+
+        with pytest.raises(QuantError) as exc_info:
+            export_qlib_financial(
+                store, out_dir, as_of_date=_QA_AS_OF, require_qa_passed=False
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert _snapshot_tree_bytes(out_dir) == snapshot
+
+

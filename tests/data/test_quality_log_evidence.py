@@ -591,3 +591,81 @@ class TestAdjustPitLabelsWithLegacyQualityLog:
         assert labels["status"].iloc[0] == "ok"
         assert labels["gross_return"].iloc[0] == pytest.approx(0.10)
         assert labels["availability_basis"].iloc[0] == "observed"
+
+
+class TestRound1ReviewQualityLogRegressions:
+    def test_evidence_seq_exhaustion_does_not_create_missing_registry_or_mutate_log(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        gen_path = store.canonical_path("canonical_generations")
+        assert not gen_path.exists()
+
+        # Seed a legacy quality_log (NULL data_generation) whose evidence_seq is at INT64_MAX
+        qlog_path = _write_raw_quality_log(
+            store,
+            _make_full_row_table(
+                evidence_seq_array=pa.array([INT64_MAX], type=pa.int64()),
+                data_generation_array=pa.array([None], type=pa.int64()),
+                policy_fingerprint_array=pa.array([None], type=pa.string()),
+                rows=1,
+            ),
+        )
+        orig_qlog_bytes = qlog_path.read_bytes()
+
+        with pytest.raises(QuantError) as exc_info:
+            store.append_quality_log(
+                QualityLogRecord(
+                    trade_date=date(2026, 7, 7),
+                    layer="layer1",
+                    scope="market",
+                    status="pass",
+                    blocker_count=0,
+                    warning_count=0,
+                    checked_at=datetime(2026, 7, 7, 15, 30, tzinfo=UTC),
+                    available_at=datetime(2026, 7, 7, 15, 30, tzinfo=UTC),
+                    availability_basis="observed",
+                    data_generation=0,
+                    policy_fingerprint=policy_fingerprint("market"),
+                )
+            )
+
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert not gen_path.exists()
+        assert qlog_path.read_bytes() == orig_qlog_bytes
+
+    def test_append_quality_log_external_df_missing_new_columns(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        ts = datetime(2026, 7, 6, 15, 30, tzinfo=UTC)
+        external_df = pd.DataFrame(
+            [
+                {
+                    "trade_date": date(2026, 7, 6),
+                    "layer": "layer1",
+                    "status": "pass",
+                    "blocker_count": 0,
+                    "warning_count": 0,
+                    "checked_at": ts,
+                    "available_at": ts,
+                    "availability_basis": "observed",
+                    "report_uri": None,
+                }
+            ]
+        )
+        store.append_quality_log(external_df)
+
+        df = store.read_canonical("quality_log")
+        assert list(df.columns) == list(QUALITY_LOG_COLUMNS)
+        assert len(df) == 1
+        assert df.iloc[0]["scope"] == "market"
+        assert pd.isna(df.iloc[0]["data_generation"])
+        assert df.iloc[0]["policy_fingerprint"] is None
+        assert int(df.iloc[0]["evidence_seq"]) == 1
+
+        records = store.read_quality_log_records(latest_only=True)
+        assert len(records) == 1
+        assert records[0].scope == "market"
+        assert records[0].data_generation is None
+        assert records[0].policy_fingerprint is None
+        assert not hasattr(records[0], "evidence_seq")
+

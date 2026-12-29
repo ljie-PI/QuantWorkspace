@@ -1436,12 +1436,21 @@ class TestPhase16FinancialPitPreflightAndColdReopen:
                 reopened.refresh_views([bad_view])
             assert exc_r.value.code == DATA_QUALITY_BLOCKER
 
+    @pytest.mark.parametrize(
+        "cold_reopen",
+        [False, True],
+        ids=["already_open", "cold_reopen"],
+    )
     def test_same_open_store_historical_write_succeeds_then_first_query_blocks_on_corrupt_future(
-        self, tmp_path: Path
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        cold_reopen: bool,
     ) -> None:
-        """Architect-mandated regression: same already-open DataStore instance writes historical
-        financial_pit partition without eager full-table refresh, then first public query()
-        triggers lazy full-table binding and raises DATA_QUALITY_BLOCKER."""
+        """Paired already-open vs cold-reopen regression: historical financial_pit merge
+        replaces disk partition without eager full-table refresh despite corrupt future
+        update_flag partition; cross-year mixed-source write is still rejected pre-write;
+        first explicit full-table query() triggers lazy binding and raises DATA_QUALITY_BLOCKER."""
         store = DataStore(tmp_path)
         store.write_canonical(
             "financial_pit",
@@ -1452,33 +1461,53 @@ class TestPhase16FinancialPitPreflightAndColdReopen:
                         report_period=202501,
                         ann_date=date(2025, 4, 25),
                         value=100.0,
+                        source="tushare",
                     )
                 ]
             ),
         )
-        # Ensure view was even queried once earlier on this same open instance
+        # Ensure view was queried once earlier on the original open instance
         assert len(store.query("SELECT * FROM financial_pit")) == 1
         g_before = store.current_generation("financial_pit", date(2025, 5, 1))
         assert g_before == 1
 
-        # Introduce a corrupt future partition (DOUBLE update_flag=1.0) on disk
+        # Introduce a corrupt future partition (DOUBLE update_flag=1.0) on disk with a second
+        # instrument from a different source so cross-year mix protection is also verified.
         future_path = _write_raw_fin_parquet_custom_flag(
             store,
             partition_year=2027,
             rows=[
                 _make_fin_row(
+                    instrument_id="XSHE:000002",
                     report_period_end=date(2027, 3, 31),
                     report_period=202701,
                     ann_date=date(2027, 4, 25),
                     update_flag=1.0,  # type: ignore[arg-type]
+                    source="akshare",
                 )
             ],
             flag_type=pa.float64(),
         )
 
-        # Historical merge into year=2025 on the SAME open DataStore instance MUST succeed
-        # without triggering eager full-table refresh_views(["financial_pit"])
-        res = store.write_canonical(
+        active_store = DataStore(tmp_path) if cold_reopen else store
+        refreshed_datasets: list[str] = []
+        real_refresh = active_store.refresh_views
+
+        def _spy_refresh(datasets: Any = None) -> None:
+            if datasets is None:
+                refreshed_datasets.append("__ALL__")
+            else:
+                refreshed_datasets.extend(list(datasets))
+            real_refresh(datasets)
+
+        monkeypatch.setattr(active_store, "refresh_views", _spy_refresh)
+
+        path_2025 = active_store.canonical_path("financial_pit", year=2025)
+        orig_2025_bytes = path_2025.read_bytes()
+
+        # Historical merge into year=2025 MUST succeed on both already-open and cold-reopen
+        # instances, physically replace year=2025, and NOT trigger eager full-table refresh.
+        res = active_store.write_canonical(
             "financial_pit",
             pd.DataFrame(
                 [
@@ -1487,16 +1516,20 @@ class TestPhase16FinancialPitPreflightAndColdReopen:
                         report_period=202501,
                         ann_date=date(2025, 4, 25),
                         value=125.0,
+                        source="tushare",
                     )
                 ]
             ),
         )
         assert res.updated_rows == 1
         assert res.financial_generation_changed is True
-        assert store.current_generation("financial_pit", date(2025, 5, 1)) == g_before + 1
+        assert path_2025.read_bytes() != orig_2025_bytes
+        assert "financial_pit" not in refreshed_datasets
+        assert "__ALL__" not in refreshed_datasets
+        assert active_store.current_generation("financial_pit", date(2025, 5, 1)) == g_before + 1
 
-        # Historical ranged read on the same instance succeeds & sees the replaced 2025 value
-        hist_df = store.read_canonical(
+        # Historical ranged read sees the replaced 2025 value
+        hist_df = active_store.read_canonical(
             "financial_pit",
             start_date=date(2025, 1, 1),
             end_date=date(2025, 12, 31),
@@ -1504,10 +1537,32 @@ class TestPhase16FinancialPitPreflightAndColdReopen:
         assert len(hist_df) == 1
         assert float(hist_df.iloc[0]["value"]) == 125.0
 
-        # First public query() on financial_pit on the SAME open instance MUST trigger lazy
-        # full-table binding and fail closed with DATA_QUALITY_BLOCKER
+        # Introducing a different source for XSHE:000002 in year=2025 MUST still be rejected
+        # pre-write without reading year=2027's corrupt update_flag
+        bytes_after_merge = path_2025.read_bytes()
+        with pytest.raises(QuantError) as exc_mix:
+            active_store.write_canonical(
+                "financial_pit",
+                pd.DataFrame(
+                    [
+                        _make_fin_row(
+                            instrument_id="XSHE:000002",
+                            report_period_end=date(2025, 3, 31),
+                            report_period=202501,
+                            ann_date=date(2025, 4, 25),
+                            source="tushare",
+                        )
+                    ]
+                ),
+            )
+        assert exc_mix.value.code == DATA_ADJ_SOURCE_MIXED
+        assert path_2025.read_bytes() == bytes_after_merge
+        assert active_store.current_generation("financial_pit", date(2025, 5, 1)) == g_before + 1
+
+        # First public query() on financial_pit MUST trigger lazy full-table binding
+        # and fail closed with DATA_QUALITY_BLOCKER
         with pytest.raises(QuantError) as exc_info:
-            store.query("SELECT COUNT(*) FROM financial_pit")
+            active_store.query("SELECT * FROM financial_pit")
         assert exc_info.value.code == DATA_QUALITY_BLOCKER
         assert exc_info.value.details["path"] == str(future_path)
         assert exc_info.value.details["column"] == "update_flag"
@@ -1580,8 +1635,121 @@ class TestPhase16FinancialPitPreflightAndColdReopen:
         assert target.read_bytes() == orig_bytes
         assert store.current_generation("financial_pit", date(2025, 5, 1)) == 0
 
-    def test_cross_source_mix_check_projects_only_inst_and_source_ignoring_future_bad_flag(
+    @pytest.mark.parametrize(
+        ("flag_type", "bad_val"),
+        [
+            (pa.float64(), 1.0),
+            (pa.int8(), 2),
+        ],
+    )
+    def test_multi_year_write_aborts_before_any_partition_replace_or_bump_on_corrupt_later_target(
+        self, tmp_path: Path, flag_type: pa.DataType, bad_val: Any
+    ) -> None:
+        store = DataStore(tmp_path)
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        report_period_end=date(2024, 3, 31),
+                        report_period=202401,
+                        ann_date=date(2024, 4, 25),
+                        value=100.0,
+                    )
+                ]
+            ),
+        )
+        bad_2025_row = _make_fin_row(
+            report_period_end=date(2025, 3, 31),
+            report_period=202501,
+            ann_date=date(2025, 4, 25),
+            value=200.0,
+        )
+        bad_2025_row["update_flag"] = bad_val
+        path_2025 = _write_raw_fin_parquet_custom_flag(
+            store,
+            partition_year=2025,
+            rows=[bad_2025_row],
+            flag_type=flag_type,
+        )
+        path_2024 = store.canonical_path("financial_pit", year=2024)
+        gen_path = store.canonical_path("canonical_generations")
+        orig_2024_bytes = path_2024.read_bytes()
+        orig_2025_bytes = path_2025.read_bytes()
+        orig_gen_bytes = gen_path.read_bytes()
+        g_before = store.current_generation("financial_pit", date(2025, 5, 1))
+        assert g_before == 1
+
+        with pytest.raises(QuantError) as exc_info:
+            store.write_canonical(
+                "financial_pit",
+                pd.DataFrame(
+                    [
+                        _make_fin_row(
+                            report_period_end=date(2024, 3, 31),
+                            report_period=202401,
+                            ann_date=date(2024, 4, 25),
+                            value=999.0,
+                        ),
+                        _make_fin_row(
+                            instrument_id="XSHE:000001",
+                            report_period_end=date(2025, 3, 31),
+                            report_period=202501,
+                            ann_date=date(2025, 4, 26),
+                            value=300.0,
+                        ),
+                    ]
+                ),
+            )
+
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details["path"] == str(path_2025)
+        assert path_2024.read_bytes() == orig_2024_bytes
+        assert path_2025.read_bytes() == orig_2025_bytes
+        assert gen_path.read_bytes() == orig_gen_bytes
+        assert store.current_generation("financial_pit", date(2025, 5, 1)) == g_before
+
+    def test_unify_financial_pit_error_reports_real_offending_file_path(
         self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        bad_path = store.canonical_path("financial_pit", year=2025)
+        bad_path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "instrument_id": pa.array(["XSHG:600000"], type=pa.string()),
+                    "report_period_end": pa.array([date(2025, 3, 31)], type=pa.date32()),
+                    "report_period": pa.array(["2025Q1"], type=pa.string()),
+                    "ann_date": pa.array([date(2025, 4, 25)], type=pa.date32()),
+                    "update_flag": pa.array([0], type=pa.int8()),
+                    "report_type": pa.array(["1"], type=pa.string()),
+                    "statement": pa.array(["income"], type=pa.string()),
+                    "field": pa.array(["revenue"], type=pa.string()),
+                    "metric_kind": pa.array(["flow_ytd"], type=pa.string()),
+                    "value": pa.array([100.0], type=pa.float64()),
+                    "source": pa.array(["tushare"], type=pa.string()),
+                }
+            ),
+            bad_path,
+        )
+        with pytest.raises(QuantError) as exc_info:
+            store.read_canonical(
+                "financial_pit",
+                start_date=date(2025, 1, 1),
+                end_date=date(2025, 12, 31),
+            )
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details["path"] == str(bad_path)
+        assert exc_info.value.details["column"] == "report_period"
+
+    @pytest.mark.parametrize(
+        "cold_reopen",
+        [False, True],
+        ids=["already_open", "cold_reopen"],
+    )
+    def test_cross_source_mix_check_projects_only_inst_and_source_ignoring_future_bad_flag(
+        self, tmp_path: Path, cold_reopen: bool
     ) -> None:
         store = DataStore(tmp_path)
         _write_raw_fin_parquet_custom_flag(
@@ -1600,8 +1768,10 @@ class TestPhase16FinancialPitPreflightAndColdReopen:
             flag_type=pa.float64(),
         )
 
+        active_store = DataStore(tmp_path) if cold_reopen else store
+
         # Different instrument into 2025 succeeds (never touches 2027's update_flag)
-        store.write_canonical(
+        active_store.write_canonical(
             "financial_pit",
             pd.DataFrame(
                 [
@@ -1618,7 +1788,7 @@ class TestPhase16FinancialPitPreflightAndColdReopen:
 
         # Same instrument XSHG:600000 with different source MUST still fail DATA_ADJ_SOURCE_MIXED
         with pytest.raises(QuantError) as exc_mix:
-            store.write_canonical(
+            active_store.write_canonical(
                 "financial_pit",
                 pd.DataFrame(
                     [

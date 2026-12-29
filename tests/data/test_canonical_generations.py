@@ -313,6 +313,48 @@ class TestGenerationRegistryValidationAndDurability:
                     "generation": pa.array([1], type=pa.int64()),
                 }
             ),
+            # 9. static metadata dataset in last_dataset (never bumps generations)
+            pa.table(
+                {
+                    "scope": pa.array(["market"], type=pa.string()),
+                    "key": pa.array(["2026-07-06"], type=pa.string()),
+                    "generation": pa.array([1], type=pa.int64()),
+                    "updated_at": pa.array(
+                        [datetime(2026, 7, 6, 15, 0, tzinfo=UTC)],
+                        type=pa.timestamp("us", tz="UTC"),
+                    ),
+                    "last_dataset": pa.array(["stock_basic"], type=pa.string()),
+                    "last_reason": pa.array(["canonical_content_change"], type=pa.string()),
+                }
+            ),
+            # 10. scope/last_dataset mismatch: market with financial_pit
+            pa.table(
+                {
+                    "scope": pa.array(["market"], type=pa.string()),
+                    "key": pa.array(["2026-07-06"], type=pa.string()),
+                    "generation": pa.array([1], type=pa.int64()),
+                    "updated_at": pa.array(
+                        [datetime(2026, 7, 6, 15, 0, tzinfo=UTC)],
+                        type=pa.timestamp("us", tz="UTC"),
+                    ),
+                    "last_dataset": pa.array(["financial_pit"], type=pa.string()),
+                    "last_reason": pa.array(["canonical_content_change"], type=pa.string()),
+                }
+            ),
+            # 11. scope/last_dataset mismatch: financial_pit with daily
+            pa.table(
+                {
+                    "scope": pa.array(["financial_pit"], type=pa.string()),
+                    "key": pa.array(["__scope__"], type=pa.string()),
+                    "generation": pa.array([1], type=pa.int64()),
+                    "updated_at": pa.array(
+                        [datetime(2026, 7, 6, 15, 0, tzinfo=UTC)],
+                        type=pa.timestamp("us", tz="UTC"),
+                    ),
+                    "last_dataset": pa.array(["daily"], type=pa.string()),
+                    "last_reason": pa.array(["canonical_content_change"], type=pa.string()),
+                }
+            ),
         ],
     )
     def test_corrupt_registry_table_blocks_validation_query_and_writes(
@@ -818,7 +860,8 @@ class TestWriteAheadFaultInjection:
         # Target Parquet MUST be untouched and no leftover temp files
         assert target.read_bytes() == orig_bytes
         assert store.current_generation("market", d1) == 1
-        assert list(target.parent.glob(".tmp-*")) == []
+        assert list(target.parent.glob("*.tmp")) == []
+        assert list(store.canonical_dir.glob("*.tmp")) == []
 
     def test_registry_view_refresh_failure_keeps_bumped_registry_and_aborts_data_replace(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -844,7 +887,8 @@ class TestWriteAheadFaultInjection:
         # Target data NOT replaced, authoritative Parquet registry STAYS bumped (never rolled back!)
         assert target.read_bytes() == orig_bytes
         assert store.current_generation("market", d1) == 2
-        assert list(target.parent.glob(".tmp-*")) == []
+        assert list(target.parent.glob("*.tmp")) == []
+        assert list(store.canonical_dir.glob("*.tmp")) == []
 
     def test_multi_partition_replace_failure_on_second_partition(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -936,3 +980,74 @@ class TestWriteAheadFaultInjection:
 
         # financial_pit generation was pre-bumped before partition 1 and never rolled back
         assert store.current_generation("financial_pit", date(2026, 7, 6)) == 2
+
+    def test_colocated_backup_and_restore_under_store_workflow(self, tmp_path: Path) -> None:
+        import shutil
+
+        from qw.data._canonical_io import store_workflow
+
+        live_root = tmp_path / "live"
+        backup_canonical = tmp_path / "backup_canonical"
+        d1 = date(2026, 7, 6)
+        ts = datetime(2026, 7, 6, 15, 30, tzinfo=UTC)
+
+        store = DataStore(live_root)
+        store.write_canonical("daily", pd.DataFrame([_daily_row(d1, close=10.0)]))
+        store.append_quality_log(
+            QualityLogRecord(
+                trade_date=d1,
+                layer="layer1",
+                scope="market",
+                status="pass",
+                blocker_count=0,
+                warning_count=0,
+                checked_at=ts,
+                available_at=ts,
+                availability_basis="observed",
+                data_generation=store.current_generation("market", d1),
+                policy_fingerprint=policy_fingerprint("market"),
+            )
+        )
+
+        # Co-located snapshot of canonical/ + canonical_generations.parquet + quality_log.parquet
+        with store_workflow(live_root):
+            shutil.copytree(store.canonical_dir, backup_canonical)
+
+        # Mutate live store after backup (generation -> 2, close -> 99.0, extra evidence row)
+        store.write_canonical("daily", pd.DataFrame([_daily_row(d1, close=99.0)]))
+        store.append_quality_log(
+            QualityLogRecord(
+                trade_date=d1,
+                layer="layer1",
+                scope="market",
+                status="blocked",
+                blocker_count=1,
+                warning_count=0,
+                checked_at=datetime(2026, 7, 6, 16, 0, tzinfo=UTC),
+                available_at=datetime(2026, 7, 6, 16, 0, tzinfo=UTC),
+                availability_basis="observed",
+                data_generation=store.current_generation("market", d1),
+                policy_fingerprint=policy_fingerprint("market"),
+            )
+        )
+        assert store.current_generation("market", d1) == 2
+
+        # Restore backup atomically under store_workflow and rebuild qw.duckdb from scratch
+        with store_workflow(live_root):
+            shutil.rmtree(store.canonical_dir)
+            shutil.copytree(backup_canonical, store.canonical_dir)
+            if store.duckdb_path.exists():
+                store.duckdb_path.unlink()
+
+        restored = DataStore(live_root)
+        restored.validate_generation_registry()
+        assert restored.current_generation("market", d1) == 1
+        daily_df = restored.read_canonical("daily", start_date=d1, end_date=d1)
+        assert float(daily_df.iloc[0]["close"]) == 10.0
+        recs = restored.read_quality_log_records(
+            trade_date=d1, layer="layer1", scope="market", latest_only=True
+        )
+        assert len(recs) == 1
+        assert recs[0].status == "pass"
+        assert recs[0].data_generation == 1
+

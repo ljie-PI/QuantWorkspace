@@ -637,19 +637,25 @@ def prepare_qlib_financial_export(
             if ann_date > as_of_date:
                 continue
 
-            # Pre-shift guard: announced rows with missing report_period_end must reach
-            # period diagnostics even when disclosure shift would push them past as_of_date.
+            # Pre-shift guard: announced rows with report_period_end <= as_of_date (or NULL)
+            # must reject missing/invalid report_period_end or report_period BEFORE disclosure
+            # shift pushes them past as_of_date.
             rpe = coerce_optional_date(rec.get("report_period_end"))
-            if rpe is None:
-                raise QuantError(
-                    code=DATA_QUALITY_BLOCKER,
-                    message="financial_pit row has missing report_period_end",
-                    details={
-                        "instrument_id": repr(rec.get("instrument_id")),
-                        "field": repr(rec.get("field")),
-                        "report_period": repr(rec.get("report_period")),
-                        "ann_date": ann_date.isoformat(),
-                    },
+            rp: int | None = None
+            if rpe is None or rpe <= as_of_date:
+                raw_inst_label = (
+                    ""
+                    if is_null(rec.get("instrument_id"))
+                    else str(rec.get("instrument_id")).strip()
+                )
+                raw_field_label = (
+                    "" if is_null(rec.get("field")) else str(rec.get("field")).strip()
+                )
+                rp = _validate_report_period(
+                    _coerce_strict_int(rec.get("report_period")),
+                    rpe,
+                    instrument_id=raw_inst_label,
+                    field=raw_field_label,
                 )
 
             effective_date = _shift_ann_date(
@@ -693,13 +699,13 @@ def prepare_qlib_financial_export(
                     details={"instrument_id": inst_id, "field": field_name},
                 )
 
-            rpe = coerce_optional_date(rec.get("report_period_end"))
-            rp = _validate_report_period(
-                _coerce_strict_int(rec.get("report_period")),
-                rpe,
-                instrument_id=inst_id,
-                field=field_name,
-            )
+            if rp is None:
+                rp = _validate_report_period(
+                    _coerce_strict_int(rec.get("report_period")),
+                    rpe,
+                    instrument_id=inst_id,
+                    field=field_name,
+                )
             assert rpe is not None
             if ann_date < rpe:
                 raise QuantError(

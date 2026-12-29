@@ -700,8 +700,17 @@ def _read_parquet_strict(path: Path, *, dataset: str) -> pa.Table:
         ) from exc
 
 
-def _valid_generation_source_datasets() -> frozenset[str]:
-    return frozenset(CANONICAL_SPECS) - _NON_WRITABLE_CANONICAL_DATASETS
+def _valid_generation_source_datasets(scope: str) -> frozenset[str]:
+    if scope == "financial_pit":
+        return frozenset({"financial_pit"})
+    if scope == "market":
+        return (
+            frozenset(CANONICAL_SPECS)
+            - _NON_WRITABLE_CANONICAL_DATASETS
+            - _NO_GENERATION_DATASETS
+            - {"financial_pit"}
+        )
+    return frozenset()
 
 
 def _validate_and_load_generation_registry_table(
@@ -790,7 +799,6 @@ def _validate_and_load_generation_registry_table(
     updated_ats = table.column("updated_at").to_pylist()
     last_datasets = table.column("last_dataset").to_pylist()
     last_reasons = table.column("last_reason").to_pylist()
-    valid_datasets = _valid_generation_source_datasets()
 
     rows_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for idx in range(table.num_rows):
@@ -849,13 +857,18 @@ def _validate_and_load_generation_registry_table(
                 },
             )
 
+        valid_datasets = _valid_generation_source_datasets(sc)
         if ds not in valid_datasets:
             raise QuantError(
                 code=DATA_QUALITY_BLOCKER,
-                message=f"canonical_generations invalid last_dataset {ds!r} at row {idx}",
+                message=(
+                    f"canonical_generations invalid last_dataset {ds!r} "
+                    f"for scope {sc!r} at row {idx}"
+                ),
                 details={
                     "dataset": "canonical_generations",
                     "row_index": idx,
+                    "scope": sc,
                     "last_dataset": ds,
                 },
             )
@@ -1062,7 +1075,7 @@ def _validate_financial_pit_file_full(path: Path) -> pa.Schema:
 
 
 def _unify_financial_pit_arrow_tables(
-    tables: list[pa.Table],
+    tables: list[tuple[Path, pa.Table]],
     *,
     spec: DatasetSpec,
 ) -> tuple[pa.Table, bool]:
@@ -1073,7 +1086,7 @@ def _unify_financial_pit_arrow_tables(
     SQL checks and Python inspection observe the exact out-of-range value without overflow.
     """
     overflow_uint64 = False
-    for tbl in tables:
+    for _path, tbl in tables:
         flag_col = tbl.column("update_flag")
         if pa.types.is_uint64(flag_col.type):
             for v in flag_col.to_pylist():
@@ -1084,7 +1097,7 @@ def _unify_financial_pit_arrow_tables(
             break
 
     aligned: list[pa.Table] = []
-    for tbl in tables:
+    for path, tbl in tables:
         n = tbl.num_rows
         cols_dict: dict[str, pa.Array] = {}
         for fld in spec.schema:
@@ -1109,16 +1122,18 @@ def _unify_financial_pit_arrow_tables(
                     continue
                 raise QuantError(
                     code=DATA_QUALITY_BLOCKER,
-                    message=f"canonical financial_pit Parquet missing column {name!r}",
-                    details={"dataset": "financial_pit", "column": name},
+                    message=f"canonical financial_pit Parquet {path} missing column {name!r}",
+                    details={
+                        "dataset": "financial_pit",
+                        "path": str(path),
+                        "column": name,
+                    },
                 )
 
             col = tbl.column(name)
             col_type = col.type
             if name in ("report_period_end", "ann_date"):
-                dates = _extract_arrow_dates_strict(
-                    tbl, name, path=Path("<financial_pit>")
-                )
+                dates = _extract_arrow_dates_strict(tbl, name, path=path)
                 cols_dict[name] = pa.array(dates, type=pa.date32())
             elif name == "report_period":
                 if pa.types.is_null(col_type):
@@ -1132,11 +1147,12 @@ def _unify_financial_pit_arrow_tables(
                     raise QuantError(
                         code=DATA_QUALITY_BLOCKER,
                         message=(
-                            f"canonical financial_pit column 'report_period' has "
-                            f"non-integer physical type {col_type}"
+                            f"canonical financial_pit Parquet {path} column 'report_period' "
+                            f"has non-integer physical type {col_type}"
                         ),
                         details={
                             "dataset": "financial_pit",
+                            "path": str(path),
                             "column": "report_period",
                             "arrow_type": str(col_type),
                         },
@@ -1150,11 +1166,12 @@ def _unify_financial_pit_arrow_tables(
                     raise QuantError(
                         code=DATA_QUALITY_BLOCKER,
                         message=(
-                            f"canonical financial_pit column 'value' has non-numeric "
-                            f"physical type {col_type}"
+                            f"canonical financial_pit Parquet {path} column 'value' has "
+                            f"non-numeric physical type {col_type}"
                         ),
                         details={
                             "dataset": "financial_pit",
+                            "path": str(path),
                             "column": "value",
                             "arrow_type": str(col_type),
                         },
@@ -2093,7 +2110,7 @@ class DataStore:
                 _validate_financial_pit_file_full(target)
                 raw_existing = _read_parquet_strict(target, dataset="financial_pit")
                 unified_existing, overflow_u64 = _unify_financial_pit_arrow_tables(
-                    [raw_existing], spec=spec
+                    [(target, raw_existing)], spec=spec
                 )
                 existing_df = _financial_arrow_to_df(
                     unified_existing, overflow_uint64=overflow_u64
@@ -2751,6 +2768,17 @@ class DataStore:
         else:
             partition_batches.append((self.canonical_path(spec.name), incoming))
 
+        # Pre-validate ALL overwritten existing target partitions BEFORE any
+        # generation pre-bump or partition replace occurs (multi-year atomicity).
+        if spec.name == "financial_pit":
+            for target, _part_df in partition_batches:
+                if target.is_file():
+                    _validate_financial_pit_file_full(target)
+                    _unify_financial_pit_arrow_tables(
+                        [(target, _read_parquet_strict(target, dataset="financial_pit"))],
+                        spec=spec,
+                    )
+
         now = datetime.now(UTC)
         total_inserted = 0
         total_updated = 0
@@ -2904,7 +2932,7 @@ class DataStore:
         if not files:
             return None, False
 
-        participating: list[pa.Table] = []
+        participating: list[tuple[Path, pa.Table]] = []
         for path in files:
             try:
                 schema = pq.read_schema(path)
@@ -2976,7 +3004,7 @@ class DataStore:
                 if len(matching_indices) == full_table.num_rows
                 else full_table.take(pa.array(matching_indices, type=pa.int64()))
             )
-            participating.append(sliced)
+            participating.append((path, sliced))
 
         if not participating:
             return None, False
@@ -3237,23 +3265,13 @@ class DataStore:
         cleaned_incoming = incoming_df.drop(columns=["evidence_seq"], errors="ignore")
         prepared, _ = self._prepare_canonical_df(spec, cleaned_incoming)
 
-        # Before writing the first quality evidence row with non-NULL data_generation
-        # (including 0), validate the registry and atomically initialize an empty
-        # canonical_generations.parquet if absent (no second sentinel file).
+        # Run all read-only validations (existing registry + evidence_seq exhaustion)
+        # BEFORE creating canonical_generations.parquet or mutating DuckDB views.
         has_non_null_gen = any(
             not _is_null(v) for v in prepared["data_generation"].tolist()
         )
         if has_non_null_gen:
             self._validate_generation_registry_unlocked()
-            gen_path = self.canonical_path("canonical_generations")
-            if not gen_path.is_file():
-                gen_spec = self.get_spec("canonical_generations")
-                _atomic_write_parquet(
-                    _df_to_arrow_table(_empty_df_for_spec(gen_spec), gen_spec.schema),
-                    gen_path,
-                    publish_root=self.root,
-                )
-                self.refresh_views(["canonical_generations"])
 
         new_count = len(prepared)
         if max_existing_seq > INT64_MAX - new_count:
@@ -3269,6 +3287,20 @@ class DataStore:
                     "incoming_rows": new_count,
                 },
             )
+
+        # Before writing the first quality evidence row with non-NULL data_generation
+        # (including 0), atomically initialize an empty canonical_generations.parquet
+        # if absent (no second sentinel file).
+        if has_non_null_gen:
+            gen_path = self.canonical_path("canonical_generations")
+            if not gen_path.is_file():
+                gen_spec = self.get_spec("canonical_generations")
+                _atomic_write_parquet(
+                    _df_to_arrow_table(_empty_df_for_spec(gen_spec), gen_spec.schema),
+                    gen_path,
+                    publish_root=self.root,
+                )
+                self.refresh_views(["canonical_generations"])
 
         prepared = prepared.copy()
         prepared["evidence_seq"] = pd.array(
