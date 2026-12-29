@@ -42,6 +42,10 @@ optimize = [
     "cvxpy",
     "osqp",
 ]
+viz = [
+    "marimo",
+    "plotly",
+]
 
 [project.scripts]
 qw = "qw.__main__:main"
@@ -76,6 +80,10 @@ warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
 module = ["tushare.*", "akshare.*", "duckdb.*", "pyarrow.*", "scipy.*", "statsmodels.*", "cvxpy.*", "psutil.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["marimo", "marimo.*", "plotly", "plotly.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
