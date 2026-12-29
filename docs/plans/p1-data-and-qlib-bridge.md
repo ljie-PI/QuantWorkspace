@@ -24,6 +24,9 @@
 - 本阶段不接入分钟线/逐笔行情（先以日频完整闭环为准）；基础财报接口预留 schema，二期再按需批量同步。
 
 ### 0.3 出口门禁（全部满足才进入 Phase 2）
+
+> Phase 1.6 补正：以下保留历史验收背景，进入 Phase 2 以 [Phase 1.6 Exit Gates](p1.6-data-hardening-readiness-and-viz.md#exit-gates) 为准。
+
 1. `uv run pytest tests/data` 在无网络、无 token 下 100% 通过（使用录制 Fixture 与合成数据）；
 2. 质检拦截测试通过：单位错乱（手/股、千元/元）、OHLC 倒挂、当日股票覆盖骤降、主备收盘价超 1 分钱、复权因子跨源混拼均能稳定拦截报错；
 3. PIT 测试通过：已退市股票在退市前仍入选历史股票池；历史上曾 ST 后摘帽的股票只在 ST 区间内被剔除；篡改 `T` 日之后的复权因子或价格不改变 `T` 日的 PIT 后复权序列；
@@ -336,7 +339,7 @@ quality:
 > 边界约束（历史）：严格遵循 ADR-0005，**不安装、不导入 `xtquant` / miniQMT**，仅使用 QMT 客户端内置 Python 标准库与原生 `ContextInfo` 策略 API；导出数据仅限本人本机自用。
 
 #### 共用 `.fin` 原子标志文件契约（Phase 4 `TargetFilePackage`/快照统一共用；已迁入 `qw.core.atomic_package`）
-> 历史说明：本节原指 Phase 1 `qmt_export` 与 Phase 4 共用；现 `qmt_export` 已移除，契约以 `src/qw/core/atomic_package.py` 为准（`producer="qmt_exporter"` 仅为历史遗留包兼容保留）。
+> 历史说明：Phase 1 `qmt_export` 已移除；下方 `producer="qmt_exporter"` 示例仅为**读端验证旧包**保留，新写入仅允许 `qmt_follower` / `quant_live`，见 [ADR-0003 Amendment](../adr/0003-multi-source-data-and-adjustment-policy.md#amendment-2026-12-29-qmt-market-data-ingestion-removed) 与 [Phase 1.6](p1.6-data-hardening-readiness-and-viz.md) #10。
 
 先写 `.tmp-<name>` → `f.flush(); os.fsync(f.fileno())` → `os.replace()` 改名为目标文件 → 同法原子写出同名 `<target_filename>.fin`（UTF-8 JSON）：
 ```json
@@ -351,7 +354,7 @@ quality:
   "terminal_version": "unknown"
 }
 ```
-（CSV 文件填实际数据行数 `rows`，JSON 目标包/快照文件 `rows` 填 `null`；`producer` 取 `"qmt_exporter"` / `"qmt_follower"` / `"quant_live"`。）
+（CSV 文件填实际数据行数 `rows`，JSON 目标包/快照文件 `rows` 填 `null`；此示例为历史读端兼容，不是写入模板。）
 
 #### 客户端薄导出脚本运行契约（历史：`src/qw/data/sources/qmt_exporter_script.py`，已删除/取消）
 > **已删除/取消**：以下为历史脚本设计记录，不再存在该文件，请勿在交接中要求创建或运行。
@@ -389,6 +392,8 @@ quality:
 ## 3. 三层质检、PIT 股票池、复权与 Qlib 导出规范
 
 ### 3.1 三层质检（`data/quality.py`）
+
+> Phase 1.6 补正：下表保留历史层级说明；`sync` / `update` 自动 Layer 1 的候选日、同代次同政策复用与恢复以 [Phase 1.6 §2.3](p1.6-data-hardening-readiness-and-viz.md#23-layer-123落盘与自动联动q1q4q5q6q7) 为准。
 
 | 层级 | 执行时机 | 检查项 | 失败处理 |
 |---|---|---|---|

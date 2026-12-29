@@ -17,15 +17,18 @@ QuantWorkspace 是一个**个人 A 股日频实盘（现金账户、纯多头、
 
 ## 2. 领域词汇表（Glossary）
 
+数据就绪、质量证据与规范写入代次见 [GLOSSARY.md](GLOSSARY.md)；下列日频及财报时钟定义不变。
+
 - **`instrument_id`**：稳定证券标识，格式 `{EXCHANGE}:{CODE}`（如 `XSHG:600000`、`XSHE:000001`、`XBSE:430047`）。供应商代码仅在 `data/sources/` 边界转换。
 - **`session_id` / `trade_date`**：交易所本地交易日（A 股为 `Asia/Shanghai`，`YYYYMMDD` / `YYYY-MM-DD`）。所有窗口按交易日历计算，禁止用自然日推算。
 - **未复权原价（Raw Price）**：交易所真实成交价，**回测撮合、账本估值、整手计算、费用与分红入账一律使用未复权原价**。
-- **PIT 后复权全收益价（Total Return Price）**：本地由 `raw_price × adj_factor` 按决策时点可见因子算得，**仅用于特征/因子计算、标签计算与 Qlib 导出**；禁止存储供应商前复权（`qfq`）作为主表。
+- **PIT 后复权全收益价（Total Return Price）**：本地由 `raw_price × adj_factor` 按决策时点可见因子算得，仅用于特征/因子计算、标签计算、Qlib 导出和**只读可视化展示**；撮合、账本估值、整手、费用、分红仍用未复权原价。禁止存储供应商前复权（`qfq`）作为主表。
 - **日频 PIT（Daily PIT）**：单时间轴（`trade_date`）的历史时点视角，指在某一交易日 `T` 仅依据 `<= T` 可见信息确定的后复权行情、日频估值指标与历史可交易股票池。_避免_：与财报修订史混称“PIT”。
 - **财报 PIT（Financial PIT）**：双时间轴（**`report_period`** × **`effective_date`**）的财务报表版本演进视角，完整保留同一报告期的原始披露与历次更正/重述，用于无前视泄漏的基本面特征计算。
 - **`report_period`（报告期）**：财务报表所覆盖的会计季度标识，规范格式为 `YYYY0Q`（如 `202401`–`202404`，对应标准季末 `03-31`、`06-30`、`09-30`、`12-31`）。
 - **`ann_date`（公告披露日）**：某版本财报实际对外公告的自然日（原始披露取首次公告日，更正/重述取更正公告日），区别于报表期末日。
-- **`effective_date`（有效可见日）**：将 **`ann_date`** 按保守防泄漏规则沿交易日历偏移后，研究与回测决策允许首次读取该版本财报的交易日，也是写入 Qlib PIT 二进制索引的可见日期。
+- **`effective_date`（有效可见日）**：写入 Qlib PIT 二进制索引、供研究与回测决策首次读取该财报版本的日期。默认 `shift=+1` 取公告后的下一开市日（早于日历首个开市日的原 `ann_date` 仅作旧行为兼容，不代表已验证为交易日）；独立导出显式 `shift=0` 则原样返回 `ann_date`，它是自然日，不必是交易日。
+- **闭市自然日例外**：显式仅更新 `financial_pit` 可在闭市自然日采集并按该自然日质检；不构造开市 session，也不改披露生效日的交易日规则。统一快照仍以最后开市日作为财报截止日，独立财报导出可显式选自然日，见 [ADR-0006 Amendment](docs/adr/0006-financial-pit-and-qlib-binary-bridge.md#amendment-2026-12-29-generation-bound-data-readiness)。
 - **`metric_kind`（指标口径）**：财报指标的会计与复权语义分类，取值为 `flow_ytd`（年初至今累计流量，如利润表/现金流量表项）、`stock_point`（期末时点存量，如资产负债表项）、`ratio`（无量纲小数比率，如 ROE/毛利率）或 `per_share_raw`（未复权每股指标，禁止直接除以复权价）。
 - **`signals.parquet`**：研究层与下游组合/回测/实盘之间的唯一信号契约表，必含 `decision_date`、`instrument_id`、`score`、`model_version`、`signal_id`。
 - **`AccountSnapshot`**：账户在某一时点的真实资金、冻结资金、持仓股数、`sellable_shares`（T+1 可卖量）、`today_bought`、应收分红与净值（NAV）。

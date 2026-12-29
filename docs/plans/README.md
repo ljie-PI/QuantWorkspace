@@ -7,10 +7,15 @@
 
 ## 1. 阶段地图与交付顺序
 
+Phase 1 的增量规范：[Phase 1.5：Qlib 日频缺口与财报 PIT 桥接](p1.5-qlib-daily-gaps-and-financial-pit.md) → [Phase 1.6：数据加固、就绪与只读可视化](p1.6-data-hardening-readiness-and-viz.md)（[任务树 #79](https://github.com/ljie-PI/QuantWorkspace/issues/79)）。Phase 1.5 实现是 Phase 1.6 的基线；Phase 1 在线收口及进入 Phase 2 以 [Phase 1.6 Exit Gates](p1.6-data-hardening-readiness-and-viz.md#exit-gates) 为准。
+
+Phase 1.6 文档 PR 合入 `main` 后才实施；#79 记录 PR URL 与 merge/spec commit SHA，届时恢复 #80–#88 的 `ready-for-agent`，按原生 `blocked_by` 派发。波次只提供并行建议。
+
 | 阶段文档 | 覆盖包 | 核心交付目标 | 进入条件 | 出口门禁（Gate） |
 |---|---|---|---|---|
 | [Phase 1：多源数据底座与 Qlib 导出](p1-data-and-qlib-bridge.md) | `core/`、`data/` | 工程骨架、Tushare(2,000 积分) + AKShare 适配器、权限探针、Parquet/DuckDB、三层质检、历史 PIT 股票池、本地复权与 `export-qlib` | 无（首个阶段） | 离线 Fixture 单元测试与质检拦截全绿；真实 2,000 积分探针跑通；小样本导出 Qlib 目录验证可读 |
-| [Phase 2：研究防坑桥接与组合构建](p2-research-validation-and-portfolio.md) | `research/`、`portfolio/` | `signals.parquet` 契约、Purged+Embargo 切分校验、HAC 统计与 5 元最低佣金敏感性、原生 Qlib 模板、个人资金可交易 Top-K（+ 可选 CVXPY）、`position_diff` | Phase 1 通过 | 多日标签泄漏必拦截；HAC 与手算基准吻合；20 万资金整手可买性与停牌锁仓测试全过 |
+| [Phase 1.6：数据加固、就绪与只读可视化](p1.6-data-hardening-readiness-and-viz.md) | `core/`、`data/`、可选 `viz/` | 按代次验证 Layer 1、加固与本机只读浏览 | Phase 1.5 实现基线 | [Phase 1.6 Exit Gates](p1.6-data-hardening-readiness-and-viz.md#exit-gates) |
+| [Phase 2：研究防坑桥接与组合构建](p2-research-validation-and-portfolio.md) | `research/`、`portfolio/` | `signals.parquet` 契约、Purged+Embargo 切分校验、HAC 统计与 5 元最低佣金敏感性、原生 Qlib 模板、个人资金可交易 Top-K（+ 可选 CVXPY）、`position_diff` | [Phase 1.6 Exit Gates](p1.6-data-hardening-readiness-and-viz.md#exit-gates) 全部通过 | 多日标签泄漏必拦截；HAC 与手算基准吻合；20 万资金整手可买性与停牌锁仓测试全过 |
 | [Phase 3：A 股规则、账本与原生回测](p3-native-backtest-and-ledger.md) | `backtest/` | 版本化 A 股规则库（含 2026-07-06 ST 5%→10%、科创板 200+1）、5 元最低佣金成本模型、未复权事件账本、无前视日 bar 撮合器、原生日频回测引擎、Qlib 双轨差异归因 | Phase 1–2 通过 | 5 场景黄金手工算例精确到 `0.01 CNY`；未来数据扰动零漂移；无摩擦模式与 Qlib 收益对齐 |
 | [Phase 4：模拟盘与单券商实盘执行](p4-paper-and-live-execution.md) | `live/` | SQLite(WAL) 防重与 Kill Switch、盘前风控、模拟盘与回测偏差日报、统一 `TargetFilePackage`（QMT 内置 / PTrade 薄脚本）、盘后快照对账与 Webhook 告警 | Phase 3 通过；明确目标实盘券商通道 | 脱敏录像演练（超时查单、重复/过期包拒单、重复成交去重、账实不平 Kill Switch）全绿；模拟盘连续运行偏差可控；小资金实盘账实一致 |
 
@@ -46,6 +51,7 @@ Phase 1 (数据 + Qlib 导出) → Phase 2 (信号防坑 + 组合构建) → Pha
 | 核心（`dependencies`） | `pydantic>=2`、`pyyaml`、`numpy`、`pandas`、`pyarrow`、`duckdb`、`scipy`、`psutil` | Phase 1 |
 | `dev` | `pytest`、`pytest-cov`、`ruff`、`mypy` | Phase 1 |
 | `sources` | `tushare`、`akshare`（仅数据采集与在线集成测试使用，离线测试不导入外网） | Phase 1 |
+| `viz` | `marimo`、`plotly`（可选本机只读可视化，核心 CLI/CI 不安装） | Phase 1.6 |
 | `research` | `statsmodels`、`scikit-learn`、`lightgbm`（统计检验与可选离线建模） | Phase 2 |
 | `optimize` | `cvxpy`、`clarabel`、`osqp`（可选轻量优化器） | Phase 2（按需） |
 
@@ -103,7 +109,8 @@ check_untyped_defs = false
 │   ├── research/
 │   ├── portfolio/
 │   ├── backtest/
-│   └── live/
+│   ├── live/
+│   └── viz/                     # 可选本地只读展示，不是核心业务包
 ├── tests/
 │   ├── fixtures/                # 离线小型合成与脱敏录制数据（可零网络复跑）
 │   ├── core/
@@ -163,6 +170,8 @@ uv run qw live paper-run --date 2026-12-29
 - [ ] 对应 CLI 命令在离线样本上可端到端跑通并写出 `run_meta.json`；
 - [ ] 若实现中调整了接口或规则，同步更新 `CONTEXT.md` 或对应阶段文档。
 
+Phase 1.6 的 library 基础卡 T1.6.1/T1.6.6 不要求独立 CLI 或 `run_meta.json`；只读 viz 两卡 T1.6.8/T1.6.9 禁止写 `run_meta.json`，以零写入与不打开 `qw.duckdb` 验收。见 [Phase 1.6 Task Cards](p1.6-data-hardening-readiness-and-viz.md#task-cards--execution-dag)。
+
 ---
 
 ## 4. Agent Handoff 执行规范
@@ -170,8 +179,8 @@ uv run qw live paper-run --date 2026-12-29
 ### 4.1 实施 Agent 启动阅读顺序
 
 领取任务卡（或对应 GitHub Issue）的编码 Agent 必须按以下顺序加载上下文，**不要重新设计架构**：
-1. `AGENTS.md` 与 `CONTEXT.md`（领域词汇、模块边界、核心不变量）；
-2. `docs/adr/0001`–`0005`（已拍板的关键架构决策，冲突时必须显式上报而非静默覆盖）；
+1. `AGENTS.md`、`CONTEXT.md` 与 [GLOSSARY.md](../../GLOSSARY.md)（领域词汇、module 职责与 interface、核心不变量）；
+2. `docs/adr/0001`–`0006`（含 Amendment；冲突时必须显式上报而非静默覆盖）；
 3. 本文件 `docs/plans/README.md`（工程基线、CLI 约定、统一错误码与 DoD）；
 4. 对应阶段实施方案（`docs/plans/p1`–`p4`）与 GitHub Issue 全文及评论。
 
