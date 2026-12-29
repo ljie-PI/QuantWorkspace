@@ -27,9 +27,9 @@ TZ_SH = timezone(timedelta(hours=8))
 def _make_fin_row(
     *,
     instrument_id: str = "XSHG:600000",
-    report_period_end: date = date(2024, 3, 31),
-    report_period: int = 202401,
-    ann_date: date = date(2024, 4, 25),
+    report_period_end: date | None = date(2024, 3, 31),
+    report_period: int | None = 202401,
+    ann_date: date | None = date(2024, 4, 25),
     update_flag: int = 0,
     report_type: str | None = "1",
     statement: str = "income",
@@ -54,6 +54,16 @@ def _make_fin_row(
     if include_report_type:
         row["report_type"] = report_type
     return row
+
+
+def _write_raw_financial_rows(
+    store: DataStore, rows: list[dict[str, Any]], *, partition_year: int
+) -> Path:
+    part_path = store.canonical_path("financial_pit", year=partition_year)
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.Table.from_pylist(rows, schema=CANONICAL_SPECS["financial_pit"].schema)
+    pq.write_table(table, part_path)
+    return part_path
 
 
 class TestFinancialPitCanonicalStore:
@@ -678,6 +688,178 @@ class TestFinancialPitLayer1Quality:
         assert len(fin_logs) == 1
         assert fin_logs[0].status == "pass"
         assert fin_logs[0].scope == "financial_pit"
+
+    def test_null_ann_date_enters_qa_only_when_report_period_reaches_cutoff(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        historical_cutoff = date(2024, 5, 1)
+        current_cutoff = date(2024, 6, 30)
+        future_row = _make_fin_row(
+            instrument_id="XSHE:000001",
+            report_period_end=current_cutoff,
+            report_period=202402,
+            ann_date=None,
+        )
+        _write_raw_financial_rows(
+            store,
+            [_make_fin_row(), future_row],
+            partition_year=2024,
+        )
+        checker = DataQualityChecker(
+            store,
+            now_fn=lambda: datetime(2024, 6, 30, 16, 0, 0, tzinfo=TZ_SH),
+        )
+
+        historical = checker.check_financial_pit(historical_cutoff, persist_log=False)
+        assert historical.status == "pass"
+        historical_date_check = next(
+            check
+            for check in historical.checks
+            if check.check_id == "layer1_financial_pit_ann_date_order"
+        )
+        assert historical_date_check.severity == "pass"
+        assert historical_date_check.affected_count == 0
+        assert historical_date_check.sample_uri is None
+
+        current = checker.check_financial_pit(current_cutoff, persist_log=False)
+        assert current.status == "blocked"
+        assert current.blocker_count == 1
+        current_date_check = next(
+            check
+            for check in current.checks
+            if check.check_id == "layer1_financial_pit_ann_date_order"
+        )
+        assert current_date_check.severity == "blocker"
+        assert current_date_check.affected_count == 1
+        assert current_date_check.sample_uri is not None
+        sample = pd.read_csv(current_date_check.sample_uri)
+        assert sample["instrument_id"].tolist() == ["XSHE:000001"]
+        assert sample["reason"].tolist() == ["null_ann_date"]
+
+        with pytest.raises(QuantError) as exc_info:
+            checker.check_financial_pit(current_cutoff, raise_on_blocker=True)
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details["scope"] == "financial_pit"
+        assert exc_info.value.details["blocker_count"] == 1
+        assert exc_info.value.details["failed_checks"] == [
+            "layer1_financial_pit_ann_date_order"
+        ]
+
+    def test_double_null_dates_in_misplaced_future_partition_block_historical_qa(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        as_of = date(2024, 5, 1)
+        part_path = _write_raw_financial_rows(
+            store,
+            [
+                _make_fin_row(
+                    report_period_end=None,
+                    report_period=None,
+                    ann_date=None,
+                )
+            ],
+            partition_year=2099,
+        )
+        assert part_path.parent.name == "year=2099"
+
+        report = DataQualityChecker(
+            store,
+            now_fn=lambda: datetime(2024, 5, 1, 16, 0, 0, tzinfo=TZ_SH),
+        ).check_financial_pit(as_of, persist_log=False)
+
+        assert report.status == "blocked"
+        assert report.blocker_count == 1
+        date_check = next(
+            check
+            for check in report.checks
+            if check.check_id == "layer1_financial_pit_ann_date_order"
+        )
+        assert date_check.affected_count == 1
+        assert date_check.sample_uri is not None
+        sample = pd.read_csv(date_check.sample_uri)
+        assert sample["instrument_id"].tolist() == ["XSHG:600000"]
+        assert sample["reason"].tolist() == ["null_ann_date"]
+
+    def test_announced_row_before_future_report_period_end_is_bad_order(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        as_of = date(2024, 5, 1)
+        store.write_canonical(
+            "financial_pit",
+            pd.DataFrame(
+                [
+                    _make_fin_row(
+                        report_period_end=date(2024, 6, 30),
+                        report_period=202402,
+                        ann_date=date(2024, 4, 25),
+                    )
+                ]
+            ),
+        )
+
+        checker = DataQualityChecker(
+            store,
+            now_fn=lambda: datetime(2024, 5, 1, 16, 0, 0, tzinfo=TZ_SH),
+        )
+        report = checker.check_financial_pit(as_of, persist_log=False)
+
+        assert report.status == "blocked"
+        assert report.blocker_count == 1
+        date_check = next(
+            check
+            for check in report.checks
+            if check.check_id == "layer1_financial_pit_ann_date_order"
+        )
+        assert date_check.severity == "blocker"
+        assert date_check.affected_count == 1
+        assert date_check.sample_uri is not None
+        sample = pd.read_csv(date_check.sample_uri)
+        assert sample["reason"].tolist() == ["ann_date_before_report_period_end"]
+
+        with pytest.raises(QuantError) as exc_info:
+            checker.check_financial_pit(as_of, raise_on_blocker=True)
+        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.details["failed_checks"] == [
+            "layer1_financial_pit_ann_date_order"
+        ]
+
+    def test_null_report_period_end_with_announced_row_uses_report_period_diagnostic(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        as_of = date(2024, 5, 1)
+        _write_raw_financial_rows(
+            store,
+            [_make_fin_row(report_period_end=None, report_period=None)],
+            partition_year=2024,
+        )
+
+        report = DataQualityChecker(
+            store,
+            now_fn=lambda: datetime(2024, 5, 1, 16, 0, 0, tzinfo=TZ_SH),
+        ).check_financial_pit(as_of, persist_log=False)
+
+        assert report.status == "blocked"
+        assert report.blocker_count == 1
+        period_check = next(
+            check
+            for check in report.checks
+            if check.check_id == "layer1_financial_pit_report_period"
+        )
+        assert period_check.severity == "blocker"
+        assert period_check.affected_count == 1
+        assert period_check.sample_uri is not None
+        sample = pd.read_csv(period_check.sample_uri)
+        assert sample["reason"].tolist() == ["invalid_or_mismatched_report_period"]
+        date_check = next(
+            check
+            for check in report.checks
+            if check.check_id == "layer1_financial_pit_ann_date_order"
+        )
+        assert date_check.severity == "pass"
 
     def test_orphan_restatement_warning(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)

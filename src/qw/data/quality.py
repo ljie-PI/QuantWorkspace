@@ -1262,15 +1262,17 @@ class DataQualityChecker:
                     ELSE 'ann_date_before_report_period_end'
                 END AS reason
             FROM financial_pit
-            WHERE ann_date IS NULL
+            WHERE (
+                   ann_date IS NULL
+                   AND (report_period_end IS NULL OR report_period_end <= ?)
+               )
                OR (
                    ann_date <= ?
-                   AND report_period_end IS NOT NULL
                    AND ann_date < report_period_end
                )
             ORDER BY instrument_id, report_period, field, ann_date, update_flag
             """,
-            [as_of_date],
+            [as_of_date, as_of_date],
         ).fetchdf()
 
         if bad_df.empty:
