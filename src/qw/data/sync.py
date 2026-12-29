@@ -190,22 +190,21 @@ class DataSyncer:
             )
         return route
 
-    def _validated_financial_route(self) -> DatasetRouteConfig | None:
+    def _validated_sources_config(self) -> SourcesConfig:
         try:
-            validated = SourcesConfig.model_validate(self.sources_config.model_dump())
-        except (TypeError, ValueError) as exc:
+            config_data = self.sources_config.model_dump()
+            return SourcesConfig.model_validate(config_data)
+        except Exception as exc:
             raise QuantError(
                 code=CFG_INVALID,
-                message=(
-                    "invalid financial_pit route or financial_batch_mode in mutable "
-                    f"sources configuration: {exc}"
-                ),
-                details={"dataset": _FINANCIAL_DATASET, "error": str(exc)},
+                message=f"invalid mutable sources configuration: {exc}",
+                details={"error": str(exc)},
             ) from exc
-        return validated.datasets.get(_FINANCIAL_DATASET)
 
-    def _require_financial_adapter(self) -> DataSource:
-        route = self._validated_financial_route()
+    def _require_financial_route_and_adapter(
+        self,
+    ) -> tuple[DatasetRouteConfig, DataSource]:
+        route = self._validated_sources_config().datasets.get(_FINANCIAL_DATASET)
         if route is None:
             raise QuantError(
                 code=CFG_INVALID,
@@ -233,7 +232,7 @@ class DataSyncer:
                     "actual_name": adapter_name,
                 },
             )
-        return adapter
+        return route, adapter
 
     def _resolve_target_datasets(
         self,
@@ -308,10 +307,8 @@ class DataSyncer:
                 seen.add(canonical)
         return normalized
 
-    def _resolve_financial_mode(
-        self,
-    ) -> tuple[DataSource, Literal["vip", "by_symbol"]]:
-        adapter = self._require_financial_adapter()
+    def _resolve_financial_mode(self) -> Literal["vip", "by_symbol"]:
+        _route, adapter = self._require_financial_route_and_adapter()
         financial_adapter = cast(FinancialPitDataSource, adapter)
         mode = financial_adapter.resolve_financial_batch_mode()
         if mode not in ("vip", "by_symbol"):
@@ -323,22 +320,17 @@ class DataSyncer:
                 ),
                 details={"dataset": _FINANCIAL_DATASET, "mode": str(mode)},
             )
-        return adapter, mode
+        return mode
 
-    def _resolve_default_financial_update(
-        self, target_datasets: list[str]
-    ) -> tuple[DataSource, Literal["vip", "by_symbol"]]:
-        resolution = self._resolve_financial_mode()
-        _adapter, mode = resolution
-        if mode == "vip":
-            target_datasets.append(_FINANCIAL_DATASET)
-        else:
+    def _resolve_default_financial_update(self) -> Literal["vip", "by_symbol"]:
+        mode = self._resolve_financial_mode()
+        if mode != "vip":
             logger.warning(
                 "Skipping financial_pit in default update(): resolved financial batch "
                 "mode is 'by_symbol'; pass datasets=['financial_pit'] explicitly "
                 "to refresh by symbol"
             )
-        return resolution
+        return mode
 
     def _financial_symbol_list(
         self, normalized_instruments: list[str] | None
@@ -390,8 +382,11 @@ class DataSyncer:
         fill_missing_from_fallback: bool,
         allow_missing_policy: bool = True,
     ) -> SyncStepResult:
+        validated_financial_route: DatasetRouteConfig | None = None
         if dataset == _FINANCIAL_DATASET:
-            self._require_financial_adapter()
+            validated_financial_route, _adapter = (
+                self._require_financial_route_and_adapter()
+            )
         if resume and self.store.is_checkpoint_completed(dataset, checkpoint_key):
             return SyncStepResult(
                 dataset=dataset,
@@ -400,7 +395,11 @@ class DataSyncer:
                 note="already completed in sync_checkpoints",
             )
 
-        route = self._get_route(dataset)
+        route = (
+            validated_financial_route
+            if validated_financial_route is not None
+            else self._get_route(dataset)
+        )
         candidates: list[tuple[str, bool]] = [
             (route.primary, False),
             *[(fb_name, True) for fb_name in route.fallback],
@@ -736,7 +735,6 @@ class DataSyncer:
         self,
         report: SyncReport,
         *,
-        adapter: DataSource,
         mode: Literal["vip", "by_symbol"],
         start: date,
         end: date,
@@ -744,7 +742,7 @@ class DataSyncer:
         resume: bool,
         fill_missing_from_fallback: bool,
     ) -> None:
-        self._require_financial_adapter()
+        self._require_financial_route_and_adapter()
         if mode == "vip":
             for period in _quarter_end_dates(start, end):
                 period_key = period.isoformat()
@@ -940,20 +938,19 @@ class DataSyncer:
         self,
         report: SyncReport,
         *,
-        adapter: DataSource,
         mode: Literal["vip", "by_symbol"],
         trade_date: date,
         cal_map: Mapping[date, bool] | None,
         normalized_instruments: list[str] | None,
         fill_missing_from_fallback: bool,
     ) -> None:
-        adapter = self._require_financial_adapter()
+        route, _adapter = self._require_financial_route_and_adapter()
         if mode == "vip":
             self._run_financial_update_vip(
                 report,
                 trade_date=trade_date,
                 cal_map=cal_map,
-                adapter_name=adapter.name,
+                adapter_name=route.primary,
                 fill_missing_from_fallback=fill_missing_from_fallback,
             )
             return
@@ -987,7 +984,7 @@ class DataSyncer:
         fill_missing_from_fallback: bool = False,
     ) -> SyncReport:
         """Backfill historical datasets across ``[start, end]`` with resumable checkpoints."""
-        self._validated_financial_route()
+        self._validated_sources_config()
         if start > end:
             raise QuantError(
                 code=CFG_INVALID,
@@ -1001,9 +998,9 @@ class DataSyncer:
             default_order=_DEFAULT_SYNC_DATASETS,
             index_ids=index_ids,
         )
-        financial_resolution: tuple[DataSource, Literal["vip", "by_symbol"]] | None = None
+        financial_mode: Literal["vip", "by_symbol"] | None = None
         if _FINANCIAL_DATASET in target_datasets:
-            financial_resolution = self._resolve_financial_mode()
+            financial_mode = self._resolve_financial_mode()
         report = SyncReport(start=start, end=end)
         range_key = f"{start.isoformat()}_{end.isoformat()}"
 
@@ -1079,12 +1076,10 @@ class DataSyncer:
 
         # 5. Financial PIT (explicitly requested only; never part of default sync).
         if _FINANCIAL_DATASET in target_datasets:
-            assert financial_resolution is not None
-            adapter, mode = financial_resolution
+            assert financial_mode is not None
             self._run_financial_sync(
                 report,
-                adapter=adapter,
-                mode=mode,
+                mode=financial_mode,
                 start=start,
                 end=end,
                 normalized_instruments=normalized_instruments,
@@ -1093,6 +1088,26 @@ class DataSyncer:
             )
 
         return report
+
+    def _resolve_update_financial_mode(
+        self,
+        *,
+        datasets: Sequence[str] | None,
+        target_datasets: list[str],
+        current_mode: Literal["vip", "by_symbol"] | None,
+    ) -> Literal["vip", "by_symbol"] | None:
+        if current_mode is not None:
+            return current_mode
+        if datasets is None:
+            if self.sources_config.datasets.get(_FINANCIAL_DATASET) is None:
+                return None
+            mode = self._resolve_default_financial_update()
+            if mode == "vip":
+                target_datasets.append(_FINANCIAL_DATASET)
+            return mode
+        if _FINANCIAL_DATASET in target_datasets:
+            return self._resolve_financial_mode()
+        return None
 
     def update(
         self,
@@ -1105,7 +1120,7 @@ class DataSyncer:
         refresh_metadata: bool = False,
     ) -> SyncReport:
         """Incrementally update canonical tables for a single ``trade_date``."""
-        self._validated_financial_route()
+        self._validated_sources_config()
         normalized_instruments = self._normalize_instruments(instruments)
         default_update: list[str] = list(_BY_DATE_DATASETS) + ["dividend", "index_daily"]
         if refresh_metadata:
@@ -1121,20 +1136,18 @@ class DataSyncer:
         financial_only = (
             datasets is not None and set(datasets) == {_FINANCIAL_DATASET}
         )
-        if datasets is not None and _FINANCIAL_DATASET in target_datasets:
-            self._require_financial_adapter()
-        financial_resolution: tuple[DataSource, Literal["vip", "by_symbol"]] | None = None
+        financial_mode: Literal["vip", "by_symbol"] | None = None
+        if financial_only:
+            financial_mode = self._resolve_financial_mode()
+        elif datasets is not None and _FINANCIAL_DATASET in target_datasets:
+            self._require_financial_route_and_adapter()
         cal_map = self._read_trade_cal_status()
         if cal_map is not None and trade_date in cal_map and cal_map[trade_date]:
-            if (
-                datasets is None
-                and self.sources_config.datasets.get(_FINANCIAL_DATASET) is not None
-            ):
-                financial_resolution = self._resolve_default_financial_update(
-                    target_datasets
-                )
-            elif _FINANCIAL_DATASET in target_datasets:
-                financial_resolution = self._resolve_financial_mode()
+            financial_mode = self._resolve_update_financial_mode(
+                datasets=datasets,
+                target_datasets=target_datasets,
+                current_mode=financial_mode,
+            )
 
         trade_cal_refreshed = False
         if "trade_cal" in target_datasets:
@@ -1210,16 +1223,11 @@ class DataSyncer:
                 trade_date.isoformat(),
             )
 
-        if financial_resolution is None:
-            if (
-                datasets is None
-                and self.sources_config.datasets.get(_FINANCIAL_DATASET) is not None
-            ):
-                financial_resolution = self._resolve_default_financial_update(
-                    target_datasets
-                )
-            elif _FINANCIAL_DATASET in target_datasets:
-                financial_resolution = self._resolve_financial_mode()
+        financial_mode = self._resolve_update_financial_mode(
+            datasets=datasets,
+            target_datasets=target_datasets,
+            current_mode=financial_mode,
+        )
 
         self._sync_non_daily_datasets(
             report,
@@ -1245,12 +1253,10 @@ class DataSyncer:
                 )
 
         if _FINANCIAL_DATASET in target_datasets:
-            assert financial_resolution is not None
-            adapter, mode = financial_resolution
+            assert financial_mode is not None
             self._run_financial_update(
                 report,
-                adapter=adapter,
-                mode=mode,
+                mode=financial_mode,
                 trade_date=trade_date,
                 cal_map=cal_map,
                 normalized_instruments=normalized_instruments,

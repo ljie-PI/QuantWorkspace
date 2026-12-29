@@ -981,6 +981,38 @@ def test_financial_pit_config_and_capabilities_contracts(tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(
+    ("route_yaml", "tushare_yaml"),
+    [
+        ("primary: akshare, fallback: [], forbid_cross_source_mix: true", ""),
+        ("primary: unknown, fallback: [], forbid_cross_source_mix: true", ""),
+        ("primary: tushare, fallback: [akshare], forbid_cross_source_mix: true", ""),
+        ("primary: tushare, fallback: [], forbid_cross_source_mix: false", ""),
+        (
+            "primary: tushare, fallback: [], forbid_cross_source_mix: true",
+            "tushare:\n  financial_batch_mode: bogus\n",
+        ),
+    ],
+)
+def test_load_sources_config_rejects_invalid_financial_route_or_mode(
+    tmp_path: Path,
+    route_yaml: str,
+    tushare_yaml: str,
+) -> None:
+    path = tmp_path / "sources.yaml"
+    path.write_text(
+        "datasets:\n"
+        f"  financial_pit: {{{route_yaml}}}\n"
+        f"{tushare_yaml}",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(errors.QuantError) as exc_info:
+        load_sources_config(path)
+
+    assert exc_info.value.code == errors.CFG_INVALID
+
+
+@pytest.mark.parametrize(
     "route",
     [
         DatasetRouteConfig(
