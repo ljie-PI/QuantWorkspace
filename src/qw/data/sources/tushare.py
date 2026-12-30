@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import math
 import os
 import re
+import ssl
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
+from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from typing import Any, Literal
 
@@ -265,14 +270,92 @@ def _is_st_name(name: str) -> bool:
     return ("ST" in upper) or ("退" in upper)
 
 
-def _is_auth_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
+def _is_auth_message(msg: str) -> bool:
     return any(kw in msg for kw in _AUTH_KEYWORDS) or bool(_AUTH_STATUS_RE.search(msg))
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
+def _is_rate_limit_message(msg: str) -> bool:
     return any(kw in msg for kw in _RATE_LIMIT_KEYWORDS) or bool(_RATE_LIMIT_STATUS_RE.search(msg))
+
+
+class _TushareApiError(RuntimeError):
+    def __init__(self, code: int, message: object) -> None:
+        # Classify the provider's text without putting it into exceptions or logs.
+        msg = message.lower() if isinstance(message, str) else ""
+        self.rate_limited = _is_rate_limit_message(msg)
+        self.auth_failed = (
+            code in (2002, 40203, 40204)
+            or (code == 40101 and "token" in msg)
+            or _is_auth_message(msg)
+        )
+        super().__init__(f"Tushare API code {code}")
+
+
+def _is_auth_error(exc: Exception) -> bool:
+    if isinstance(exc, _TushareApiError):
+        return exc.auth_failed
+    return _is_auth_message(str(exc).lower())
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    if isinstance(exc, _TushareApiError):
+        return exc.rate_limited
+    return _is_rate_limit_message(str(exc).lower())
+
+
+class _TushareHttpsClient:
+    """Official JSON API (doc 130); the locked SDK has no supported HTTPS setting."""
+
+    def __init__(self, token: str) -> None:
+        self._token = token
+        self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self._tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._tls.load_default_certs()
+
+    def __getattr__(self, endpoint: str) -> Callable[..., pd.DataFrame]:
+        return partial(self.query, endpoint)
+
+    def query(self, endpoint: str, *, fields: str = "", **kwargs: Any) -> pd.DataFrame:
+        body = json.dumps(
+            {"api_name": endpoint, "token": self._token, "params": kwargs, "fields": fields}
+        ).encode("utf-8")
+        try:
+            # Direct HTTPS only: http.client neither follows redirects nor selects env proxies.
+            with closing(HTTPSConnection("api.tushare.pro", timeout=30, context=self._tls)) as conn:
+                conn.request("POST", "/", body=body, headers={"Content-Type": "application/json"})
+                with conn.getresponse() as response:
+                    status = response.status
+                    if 300 <= status < 400:
+                        raise RuntimeError(f"Tushare HTTPS redirect refused (HTTP {status})")
+                    if status != 200:
+                        raise RuntimeError(f"Tushare HTTP {status}")
+                    payload = json.loads(response.read())
+        except ssl.SSLCertVerificationError:
+            raise RuntimeError("Tushare HTTPS certificate verification failed") from None
+        except ssl.SSLError:
+            raise RuntimeError("Tushare HTTPS TLS connection failed") from None
+        except (OSError, HTTPException) as exc:
+            kind = type(exc).__name__
+            raise ConnectionError(f"Tushare HTTPS transport failed ({kind})") from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise RuntimeError("Tushare returned invalid JSON") from None
+
+        if not isinstance(payload, dict) or type(code := payload.get("code")) is not int:
+            raise RuntimeError("Tushare returned an invalid API envelope")
+        if code != 0:
+            raise _TushareApiError(code, payload.get("msg"))
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise RuntimeError("Tushare returned invalid tabular data")
+        columns, rows = data.get("fields"), data.get("items")
+        if (
+            not isinstance(columns, list)
+            or not all(isinstance(column, str) for column in columns)
+            or not isinstance(rows, list)
+            or not all(isinstance(row, list) and len(row) == len(columns) for row in rows)
+        ):
+            raise RuntimeError("Tushare returned invalid fields or items")
+        return pd.DataFrame(rows, columns=columns)
 
 
 def _is_scalar_na(val: Any) -> bool:
@@ -538,7 +621,7 @@ class TushareSource:
         if self._sdk_version is None and ver is not None:
             self._sdk_version = str(ver)
         try:
-            self._client = ts.pro_api(self._resolved_token)
+            self._client = _TushareHttpsClient(self._resolved_token)
         except Exception as exc:
             redacted = redact_token(str(exc), self._resolved_token)
             raise QuantError(

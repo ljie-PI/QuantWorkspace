@@ -13,6 +13,7 @@ from qw import _tushare_token
 from qw.__main__ import main
 from qw._tushare_token import TushareTokenError, resolve_tushare_token
 from qw.core.errors import SOURCE_AUTH_FAILED, QuantError
+from qw.data.sources import tushare
 from qw.data.sources.tushare import TushareSource
 
 
@@ -78,7 +79,7 @@ def test_direct_cli_uses_cwd_dotenv_and_redacts_provider_failure(
     )
     calls = []
 
-    def pro_api(token: str) -> SimpleNamespace:
+    def https_client(token: str) -> SimpleNamespace:
         calls.append(token)
         if auth_rejected:
             raise RuntimeError(f"server rejected {token}")
@@ -88,7 +89,8 @@ def test_direct_cli_uses_cwd_dotenv_and_redacts_provider_failure(
             )
         )
 
-    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=pro_api))
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace())
+    monkeypatch.setattr(tushare, "_TushareHttpsClient", https_client)
     rc = main(
         [
             "data",

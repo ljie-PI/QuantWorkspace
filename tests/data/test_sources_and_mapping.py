@@ -1006,14 +1006,14 @@ def test_tushare_injected_client_does_not_read_env_token_and_get_client_redacts_
         no_tok_src.fetch_daily_by_date(date(2026, 7, 6))
     assert exc_info.value.code == errors.SOURCE_AUTH_FAILED
 
-    # HV-3: ts.pro_api(token) raising with token in message MUST redact token
+    # HV-3: initializing the transport must redact any failure containing the token.
     secret = "INIT_FAILURE_SECRET_TOKEN_12345"
     fake_ts = types.SimpleNamespace(__version__="1.4.0")
 
-    def boom_pro_api(tok: str) -> Any:
-        raise RuntimeError(f"pro_api failed for token={tok}")
+    def boom_client(tok: str) -> Any:
+        raise RuntimeError(f"client initialization failed for token={tok}")
 
-    fake_ts.pro_api = boom_pro_api
+    monkeypatch.setattr(tushare_mod, "_TushareHttpsClient", boom_client)
     real_import = importlib.import_module
     monkeypatch.setattr(
         importlib,
