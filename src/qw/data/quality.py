@@ -40,6 +40,11 @@ from qw.core.models import (
 )
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data._canonical_io import store_workflow
+from qw.data._stock_identity import (
+    modern_scope,
+    require_identity_coverage,
+    require_market_dependencies,
+)
 from qw.data.financial_pit_policy import INVALID_FINANCIAL_UPDATE_FLAG_SQL
 from qw.data.quality_evidence import policy_fingerprint as compute_policy_fingerprint
 from qw.data.sources.base import DataSource
@@ -1197,11 +1202,15 @@ class DataQualityChecker:
         compute_availability(trade_date, self._now_fn())
 
         with store_workflow(self.store.root):
+            require_identity_coverage(self.store.root, trade_date)
+            require_market_dependencies(self.store, trade_date, trade_date)
             data_gen: int | None = None
             policy_fp: str | None = None
             if persist_log:
                 data_gen = self.store.current_generation("market", trade_date)
-                policy_fp = compute_policy_fingerprint("market", self.sources_config)
+                policy_fp = compute_policy_fingerprint(
+                    "market", self.sources_config, identity_scope=modern_scope(self.store.root)
+                )
 
             self.store.refresh_views(list(_LAYER1_VIEWS))
 
@@ -1717,11 +1726,18 @@ class DataQualityChecker:
         compute_availability(as_of_date, self._now_fn())
 
         with store_workflow(self.store.root):
+            require_identity_coverage(self.store.root, as_of_date)
+            identity_scope = modern_scope(self.store.root)
+            if identity_scope is not None:
+                # The SQL QA path also needs scoped canonical validation before use.
+                self.store.read_canonical("financial_pit", end_date=as_of_date)
             data_gen: int | None = None
             policy_fp: str | None = None
             if persist_log:
                 data_gen = self.store.current_generation("financial_pit", as_of_date)
-                policy_fp = compute_policy_fingerprint("financial_pit", self.sources_config)
+                policy_fp = compute_policy_fingerprint(
+                    "financial_pit", self.sources_config, identity_scope=identity_scope
+                )
 
             # Physical-schema-first preflight over participating files only; do NOT bind
             # the persistent full-table financial_pit DuckDB view.

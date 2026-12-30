@@ -30,7 +30,13 @@ from qw.core.errors import (
 from qw.core.models import Board, QualityReport
 from qw.core.run_log import RunLogger
 from qw.data._canonical_io import store_workflow
-from qw.data._stock_identity import AUDIT_DIR, load_identity_scope, require_probe_capture
+from qw.data._stock_identity import (
+    AUDIT_DIR,
+    block_identity_coverage,
+    load_identity_scope,
+    modern_scope,
+    require_probe_capture,
+)
 from qw.data.qlib_export import _export_qlib_with_guidance
 from qw.data.quality_evidence import policy_fingerprint
 from qw.data.readiness import CheckLayer, CheckScope, DataReadiness
@@ -151,13 +157,16 @@ def build_default_sources(
     runtime_paths: RuntimePathsConfig,
 ) -> dict[str, DataSource]:
     """Instantiate production adapters; Tushare reads the optional audit intent lazily."""
+    tushare_config = sources_config.tushare
+    if modern_scope(runtime_paths.data_dir) is not None:
+        tushare_config = tushare_config.model_copy(update={"financial_batch_mode": "by_symbol"})
     return {
         "tushare": TushareSource(
-            config=sources_config.tushare,
+            config=tushare_config,
             env_file=Path(".env"),
             stock_identity_root=runtime_paths.data_dir,
         ),
-        "akshare": AKShareSource(),
+        "akshare": AKShareSource(stock_identity_root=runtime_paths.data_dir),
     }
 
 
@@ -346,6 +355,8 @@ def _handle_sync(
         if identity_scope is not None:
             _run_params["phase1_stock_identity_scope"] = identity_scope
             add_artifact(str(data_dir / SCOPE_FILE))
+            if args.skip_quality and modern_scope(data_dir) is not None:
+                block_identity_coverage(data_dir, reason="scoped sync cannot skip QA")
         sources = _resolve_sources(
             sources_cfg,
             runtime_paths.model_copy(update={"data_dir": data_dir}),
@@ -437,9 +448,11 @@ def _handle_update(
         trade_d = _parse_iso_date(args.date, flag="--date")
         sources_cfg, runtime_paths = _load_config_and_paths(Path(args.sources_config))
         data_dir = _resolve_data_dir(args, runtime_paths)
+        if args.skip_quality and modern_scope(data_dir) is not None:
+            block_identity_coverage(data_dir, reason="scoped update cannot skip QA")
         sources = _resolve_sources(
             sources_cfg,
-            runtime_paths,
+            runtime_paths.model_copy(update={"data_dir": data_dir}),
             source_factory=source_factory,
         )
 

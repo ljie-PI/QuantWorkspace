@@ -141,7 +141,10 @@ def online_commands(
     day = trade_date.isoformat()
     last_history = (trade_date - timedelta(days=1)).isoformat()
     start = args.start.isoformat()
+    history_start = args.warmup_start.isoformat() if args.warmup_start else start
     financial_start, financial_end = (bound.isoformat() for bound in financial_range)
+    if args.warmup_start:
+        financial_start = "2022-01-01"
     common = ["--sources-config", str(config), "--runs-dir", str(output / "runs")]
     store = [*common, "--data-dir", str(output / "data_store")]
     qw = [*UV_RUN, "--extra", "sources", "qw", "data"]
@@ -153,7 +156,7 @@ def online_commands(
                 *qw,
                 "sync",
                 "--start",
-                start,
+                history_start,
                 "--end",
                 last_history,
                 "--index-ids",
@@ -260,6 +263,8 @@ def online(args: argparse.Namespace) -> int:
     trade_date = args.date or shanghai_now().date()
     if args.start >= trade_date:
         raise ValueError("--start must precede --date (historical sync ends the day before --date)")
+    if args.warmup_start is not None and not args.audit_t600018:
+        raise ValueError("--warmup-start requires --audit-t600018")
     if any(not value.strip() or value.startswith("-") for value in args.instruments):
         raise ValueError("--instruments requires instrument IDs, such as XSHG:600000")
     financial_default = date(2023, 1, 1) if args.audit_t600018 else date(trade_date.year - 3, 1, 1)
@@ -292,7 +297,7 @@ def online(args: argparse.Namespace) -> int:
             from qw._phase1_identity import SCOPE_FILE, scope_intent
 
             marker = output / "data_store" / SCOPE_FILE
-            scope = scope_intent(args.start, trade_date)
+            scope = scope_intent(args.start, trade_date, warmup_start=args.warmup_start)
             print(f"Scoped stock identity audit: {scope} (not verified coverage)", flush=True)
             if not args.dry_run:
                 marker.parent.mkdir(mode=0o700)
@@ -368,6 +373,11 @@ def main(argv: list[str] | None = None) -> int:
         "--audit-t600018",
         action="store_true",
         help="audit only the approved Tushare D identity in a fresh scoped store",
+    )
+    real.add_argument(
+        "--warmup-start",
+        type=iso_date,
+        help="enable the modern identity scope with actual market warm-up from this date",
     )
     ui = modes.add_parser("viz", help="launch read-only charts on the loopback interface")
     ui.add_argument("--data-dir", help="validation data_store path (default: QUANT_DATA_DIR)")

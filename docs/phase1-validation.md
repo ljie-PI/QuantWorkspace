@@ -45,7 +45,7 @@ Tushare 认证只走其[官方 HTTPS JSON API](https://tushare.pro/document/1?do
 
 财报 `--financial-start`/`--financial-end` 是**报告期**而非公告期，默认目标年前第 3 年的 1 月 1 日至目标日；`--instruments` 可传多个标的，默认 `XSHG:600000`。仓库 `config/sources.yaml` 使用 `tushare.financial_batch_mode: auto`：以 `income_vip(limit=1)` 探权限，拒绝或不支持才退回 2,000 积分逐股；默认市场 update 在逐股模式下跳过财报，所以另跑显式财报 sync。需要固定逐股或另验 VIP 时，用 `--sources-config /path/to/sources.yaml` 指向仓库配置的副本，把该字段设为 `by_symbol` 或 `vip`。VIP 需要相应端点权限（计划以 5,000 积分为典型），不按 `--instruments` 限流，周期 sync 还会按实现从起始年再前推两个会计年；请预估真实请求量。脚本不证明完整 VIP 出口闸：另按 [Phase 1.5 §6](plans/p1.5-qlib-daily-gaps-and-financial-pit.md#6-既有规范库安全修复与回填maintainer-runbook) 做漏抓回补，并按 [Phase 1.6](plans/p1.6-data-hardening-readiness-and-viz.md#exit-gates) 验周末重叠、自然日财报 QA、水位和首屏调用矩阵。
 
-### 限定范围：`T600018.SH` 原行隔离审计
+### 限定范围：`T600018.SH` 原行隔离与 600018 现代身份
 
 只有获批的运行才加 `--audit-t600018`，并指定**全新**验证目录。历史市场范围必须覆盖目标日前最近 10 个开市日（实际 Tushare 日历不足即阻断）及目标日盘后；财报计划范围固定为 `XSHG:600000` 的 `2023-01-01` 至目标日。例如 2026-12-30 开市日盘后：
 
@@ -60,7 +60,11 @@ env -u TUSHARE_TOKEN -u UV_ENV_FILE uv run --offline --no-project --no-env-file 
 
 旧“上港集箱”最后交易日是 2006-09-25（[换股实施公告](https://static.cninfo.com.cn/finalpage/2006-09-22/18374067.PDF)、[交割公告](https://static.cninfo.com.cn/finalpage/2006-10-18/18466637.PDF)），现行“上港集团”新证券于 2006-10-26 上市（[上市公告](https://paper.cnstock.com/html/2006-10/24/content_49198892.htm)）。未以推测的摘牌日期作为机器边界；不剥 `T`，不视为更名，也不能据此把历史裸码归给现行标的。`2023-01-01` 只是财报样本起点。
 
-**当前范围只能审计，不能出包。** 规范记录仍以证券代码关联，没有足够的供应商证券身份桥接：`trade_date` 与 `pre_close` 的上一交易记录、复权因子基期、名称/状态/行业的生效区间、分红的报告期与除权/支付日、财报的报告期与 PIT 修订在代码复用后仍需逐端点确证，不能只看抓取日或公告日。作用域文件保留为阻断证据，合规候选不会标为已发布；当端点归属及窗口外依赖尚未核真，历史 sync 在归档股票基础表前停止，readiness、复权/股票池和统一/独立 Qlib 出口都不允许发布。不能用 `--allow-unverified`、`--skip-financial`、删除作用域文件或复用此前目录来越闸。`probe` 缺可审计的 D 行或发现其他异常即非零退出；即使 `probe` 退出 0，也只代表证据采集完成，仍须逐端点核对。未生成导出时无 Manifest，不能声称通过 Phase 1。
+不加 `--warmup-start` 时仍是只审计、不能出包的模式。获批现代运行加 `--warmup-start 2026-09-11`（对应上例 12 月窗口），使用**全新**目录：实际从该日补行情/因子等全市场数据，取得首个验收日所需的上市日历、前 5 个开市日、ADV 与有效价格前驱；财报实际从 2022-01-01 为 `XSHG:600000` 补报告期前驱，验收仍自 2023-01-01 起、至目标日，只走普通逐股（`income_vip` 实测 40203）。不要把预热并入验收起点，也不要用只有 11 日的日历判断上市会话。
+
+现代运行要求 `600018.SH` 正常 L 行匹配上港集团与 **2006-10-26** 上市。该起点为本次政策的包含下界，不是对旧历史的身份声明。按交易日、有效区间、除权/报告期排除旧记录；只在已确认的现股行业 `in_date=20000719` 且整个区间跨起点时夹紧并留原行；`T00018.SH` 只在确证的行业/分红端点隔离，不映射，仍拒绝未批准别名、身份冲突或必需的旧前驱。旧 QA 的 policy fingerprint 不能用于新 scope，仍运行原 Layer 1/2/3。限定信息在 `phase1-stock-identity-scope.json`、`stock_identity_audit/` 与成功时的 Manifest v1.1 附加字段 `identity_scope`；没有 Manifest 就没有通过。
+
+限定运行的东财 push2 遇 429 或连接主动断开即保存 `eastmoney-push2-stop.json`；同一目录下后续同类调用不再请求。禁用 `--allow-unverified`、`--skip-financial`、`--skip-quality` 或删除作用域文件；源不可用告警不等于快照对账通过。
 
 ## 只读可视化
 

@@ -1503,6 +1503,95 @@ class IdentityStockClient(FakeTushareClient):
         )
 
 
+def test_modern_identity_filters_by_endpoint_axis_and_preserves_audit(tmp_path: Path) -> None:
+    from qw._phase1_identity import SCOPE_FILE, scope_intent
+    from qw.data._stock_identity import modern_source_rows
+
+    start, target = date(2026, 12, 16), date(2026, 12, 30)
+    (tmp_path / SCOPE_FILE).write_text(
+        json.dumps(scope_intent(start, target, warmup_start=date(2026, 9, 14))),
+        encoding="utf-8",
+    )
+    bars = pd.DataFrame(
+        [
+            {"ts_code": "600018.SH", "trade_date": "20060925", "close": 16.37},
+            {"ts_code": "600018.SH", "trade_date": "20061026", "close": 3.79},
+        ]
+    )
+    assert modern_source_rows(tmp_path, "daily", bars)["close"].tolist() == [3.79]
+
+    factors = pd.DataFrame([{"ts_code": "600018.SH", "end_date": "20060930",
+                             "ann_date": "20061030"}])
+    assert modern_source_rows(tmp_path, "income", factors).empty
+
+    memberships = pd.DataFrame(
+        [
+            {"ts_code": "600018.SH", "name": "上港集团", "in_date": "20000719", "out_date": None},
+            {"ts_code": "600018.SH", "name": "上港集箱", "in_date": "20000719",
+             "out_date": "20061025"},
+            {"ts_code": "T00018.SH", "name": "上港集箱(退市)", "in_date": "20000719",
+             "out_date": None},
+        ]
+    )
+    result = modern_source_rows(tmp_path, "index_member_all", memberships)
+    assert result[["ts_code", "in_date"]].values.tolist() == [["600018.SH", "20061026"]]
+    with pytest.raises(errors.QuantError, match="unapproved"):
+        modern_source_rows(tmp_path, "daily", pd.DataFrame([{"ts_code": "T00018.SH"}]))
+    reports = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in (tmp_path / "stock_identity_audit" / "rows").glob("*.json")
+    ]
+    by_endpoint = {r["endpoint"]: r["events"] for r in reports}
+    assert by_endpoint["daily"][0]["raw_row"] == bars.iloc[0].to_dict()
+    assert by_endpoint["income"][0]["raw_row"]["ann_date"] == "20061030"
+    assert {e["disposition"] for e in by_endpoint["index_member_all"]} == {
+        "clipped", "excluded", "quarantined",
+    }
+
+
+def test_modern_mode_keeps_current_l_and_archives_old_d_instead_of_merging(tmp_path: Path) -> None:
+    from qw._phase1_identity import SCOPE_FILE, scope_intent
+    from qw.data.sources.tushare import TushareSource
+
+    marker = scope_intent(date(2026, 12, 16), date(2026, 12, 30), warmup_start=date(2026, 9, 14))
+    (tmp_path / SCOPE_FILE).write_text(json.dumps(marker), encoding="utf-8")
+    client = IdentityStockClient()
+    result = TushareSource(client=client, stock_identity_root=tmp_path).fetch_stock_basic()
+    current = result.loc[result["instrument_id"].eq("XSHG:600018")]
+    assert current[["list_status", "list_date"]].to_dict("records") == [
+        {"list_status": "L", "list_date": date(2006, 10, 26)}
+    ]
+    assert not result["instrument_id"].str.contains("T600018").any()
+    path, = (tmp_path / "stock_identity_audit").glob("*.json")
+    audit = json.loads(path.read_text(encoding="utf-8"))
+    assert audit["status"] == "ready" and audit["quarantine"][0]["raw_row"] == client.old
+
+
+def test_modern_eastmoney_stop_survives_a_new_adapter(tmp_path: Path) -> None:
+    from http.client import RemoteDisconnected
+
+    from qw._phase1_identity import SCOPE_FILE, scope_intent
+    from qw.data.sources.akshare import AKShareSource
+
+    marker = scope_intent(date(2026, 12, 16), date(2026, 12, 30), warmup_start=date(2026, 9, 14))
+    (tmp_path / SCOPE_FILE).write_text(json.dumps(marker), encoding="utf-8")
+
+    class Client:
+        calls = 0
+
+        def stock_zh_a_spot_em(self) -> pd.DataFrame:
+            self.calls += 1
+            raise RemoteDisconnected("server closed without response")
+
+    client = Client()
+    for _ in range(2):
+        source = AKShareSource(client=client, stock_identity_root=tmp_path)
+        with pytest.raises(errors.QuantError, match="push2 halted"):
+            source.fetch_market_spot_snapshot()
+    assert client.calls == 1
+    assert (tmp_path / "eastmoney-push2-stop.json").is_file()
+
+
 def test_scoped_stock_basic_preserves_exact_d_row_before_identity_gate(tmp_path: Path) -> None:
     from qw.data.sources.tushare import TushareSource
 
@@ -1607,7 +1696,7 @@ def test_scoped_cli_probe_and_sync_keep_evidence_but_block_all_market_writes_aft
     monkeypatch.setenv("QUANT_DATA_DIR", str(data))
     client = IdentityStockClient()
     monkeypatch.setattr(cli, "TushareSource", lambda **kw: TushareSource(client=client, **kw))
-    monkeypatch.setattr(cli, "AKShareSource", FakeAKShareClient)
+    monkeypatch.setattr(cli, "AKShareSource", lambda **_: FakeAKShareClient())
     runs = ["--runs-dir", str(tmp_path / "runs")]
     capabilities = tmp_path / "capabilities.yaml"
     assert main(["data", "probe", "--output", str(capabilities), *runs]) == 0
@@ -1651,7 +1740,7 @@ def test_scoped_probe_exits_nonzero_for_missing_or_rejected_identity_capture(
     else:
         client.rows["D"].remove(client.old)
     monkeypatch.setattr(cli, "TushareSource", lambda **kw: TushareSource(client=client, **kw))
-    monkeypatch.setattr(cli, "AKShareSource", FakeAKShareClient)
+    monkeypatch.setattr(cli, "AKShareSource", lambda **_: FakeAKShareClient())
     output = tmp_path / "capabilities.yaml"
     rc = main(["data", "probe", "--output", str(output), "--runs-dir", str(tmp_path / "runs")])
     assert rc == (1 if unapproved else 2)

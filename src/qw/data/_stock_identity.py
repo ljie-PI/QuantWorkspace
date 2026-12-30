@@ -8,17 +8,22 @@ from collections.abc import Hashable, Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import uuid4
 
 import pandas as pd
 
-from qw._phase1_identity import SCOPE_FILE, scope_intent
+from qw._phase1_identity import MODERN_POLICY, MODERN_START, SCOPE_FILE, scope_intent
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 from qw.core.run_log import SHANGHAI_TZ
 
+if TYPE_CHECKING:
+    from qw.data.store import DataStore
+
 LEGACY_CODE = "T600018.SH"
 CURRENT_CODE = "600018.SH"
+CURRENT_ID = "XSHG:600018"
+EVENT_LEGACY_CODE = "T00018.SH"
 AUDIT_DIR = "stock_identity_audit"
 CURRENT_OFFICIAL_LISTING_DATE = "2006-10-26"
 _COUNTERS = (
@@ -49,7 +54,9 @@ def load_identity_scope(root: Path) -> dict[str, str | int] | None:
         raise _blocked("cannot read the Phase 1 identity scope", path) from None
     try:
         expected = scope_intent(
-            date.fromisoformat(raw["market_start"]), date.fromisoformat(raw["market_target"])
+            date.fromisoformat(raw["market_start"]),
+            date.fromisoformat(raw["market_target"]),
+            warmup_start=date.fromisoformat(raw["warmup_start"]) if "warmup_start" in raw else None,
         )
     except (KeyError, TypeError, ValueError):
         raise _blocked("invalid Phase 1 identity scope", path) from None
@@ -66,9 +73,54 @@ def _blocked(message: str, report: Path) -> QuantError:
     )
 
 
-def require_identity_coverage(root: Path) -> None:
-    if load_identity_scope(root) is not None:
+def modern_scope(root: Path) -> dict[str, str | int] | None:
+    scope = load_identity_scope(root)
+    return scope if scope is not None and scope["policy"] == MODERN_POLICY else None
+
+
+def _ready_stock_report(report: dict[str, Any], scope: dict[str, str | int]) -> bool:
+    if report["scope"] != scope or report["finalized"] is not True or report["status"] != "ready":
+        return False
+    old, current = report["quarantine"], report["current"]
+    return (
+        bool(old and current)
+        and all(
+            event["request_status"] == event["returned_status"] == "D"
+            and event["raw_code"] == LEGACY_CODE
+            for event in old
+        )
+        and all(
+            event["request_status"] == event["returned_status"] == "L"
+            and event["raw_code"] == CURRENT_CODE
+            and event["raw_row"]["list_date"] == "20061026"
+            and event["raw_row"]["name"] == "上港集团"
+            and event["raw_row"]["exchange"] == "SSE"
+            for event in current
+        )
+    )
+
+
+def require_identity_coverage(root: Path, *dates: date | None) -> None:
+    scope = load_identity_scope(root)
+    if scope is None:
+        return
+    if scope["policy"] != MODERN_POLICY:
         block_identity_coverage(root)
+    if any(day is not None and day < MODERN_START for day in dates):
+        block_identity_coverage(root, reason="required date precedes the 600018 modern listing")
+    target = date.fromisoformat(str(scope["market_target"]))
+    if any(day is not None and day > target for day in dates):
+        block_identity_coverage(root, reason="required date exceeds the approved target")
+    reports = list((root / AUDIT_DIR).glob("*.json"))
+    if not reports:
+        block_identity_coverage(root, reason="missing modern stock identity evidence")
+    for path in reports:
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            if not _ready_stock_report(report, scope):
+                raise ValueError
+        except (OSError, KeyError, TypeError, ValueError):
+            raise _blocked("invalid stock identity evidence", path) from None
 
 
 def block_identity_coverage(root: Path, *, reason: str = UNPROVEN) -> NoReturn:
@@ -89,10 +141,363 @@ def require_probe_capture(root: Path, scope: dict[str, str | int], reports: Sequ
                 f"scoped stock_basic probe rejected: {report['reason']}; evidence={path}",
                 details={"report_uri": str(path)},
             )
-        if report["status"] != "blocked" or not report["quarantine"]:
+        expected_status = "ready" if scope["policy"] == MODERN_POLICY else "blocked"
+        if (
+            report["status"] != expected_status
+            or not report["quarantine"]
+            or (expected_status == "ready" and not _ready_stock_report(report, scope))
+        ):
             raise ValueError
     except (OSError, KeyError, TypeError, ValueError):
         raise _blocked("missing complete approved D-row probe evidence", path) from None
+
+
+_SOURCE_AXES = {
+    "daily": "trade_date",
+    "adj_factor": "trade_date",
+    "daily_basic": "trade_date",
+    "stk_limit": "trade_date",
+    "suspend_d": "trade_date",
+    "namechange": "start_date",
+    "index_member_all": "in_date",
+    "dividend": "ex_date",
+    "income": "end_date",
+    "balancesheet": "end_date",
+    "cashflow": "end_date",
+    "fina_indicator": "end_date",
+}
+_EVIDENCE_FIELDS = frozenset(
+    {
+        "ts_code",
+        "trade_date",
+        "close",
+        "pre_close",
+        "adj_factor",
+        "name",
+        "start_date",
+        "end_date",
+        "in_date",
+        "out_date",
+        "is_new",
+        "l1_code",
+        "l1_name",
+        "ex_date",
+        "record_date",
+        "div_proc",
+        "f_ann_date",
+        "ann_date",
+        "report_type",
+        "update_flag",
+    }
+)
+
+
+def _date(value: Any) -> date | None:
+    if pd.isna(value):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value))
+    except ValueError:
+        return None
+
+
+def _persist_json(path: Path, report: Mapping[str, Any]) -> None:
+    temp: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as output:
+            temp = Path(output.name)
+            json.dump(report, output, ensure_ascii=False, allow_nan=False, indent=2)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temp, path)
+    except (OSError, TypeError, ValueError):
+        raise _blocked("cannot persist required stock identity evidence", path) from None
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def record_modern_rows(
+    root: Path,
+    endpoint: str,
+    events: list[dict[str, Any]],
+    *,
+    provider: str = "tushare",
+    token: str | None = None,
+) -> None:
+    if not events:
+        return
+    path = root / AUDIT_DIR / "rows" / f"{uuid4().hex}.json"
+    if token and any(token in str(event["raw_row"]) for event in events):
+        raise _blocked("refused possible credential in stock identity row", path)
+    _persist_json(
+        path,
+        {
+            "scope": modern_scope(root),
+            "provider": provider,
+            "endpoint": endpoint,
+            "captured_at": datetime.now(SHANGHAI_TZ).isoformat(),
+            "events": events,
+        },
+    )
+
+
+def manifest_identity_evidence(root: Path) -> dict[str, Any] | None:
+    scope = modern_scope(root)
+    if scope is None:
+        return None
+    counts: dict[str, int] = {}
+    audit_paths = (root / AUDIT_DIR).glob("*.json")
+    row_paths = (root / AUDIT_DIR / "rows").glob("*.json")
+    for path in (*audit_paths, *row_paths):
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+            for entry in report.get("quarantine", ()):
+                code = entry["raw_code"]
+                counts[code] = counts.get(code, 0) + 1
+            for entry in report.get("events", ()):
+                if entry["disposition"] == "quarantined":
+                    counts[EVENT_LEGACY_CODE] = counts.get(EVENT_LEGACY_CODE, 0) + 1
+        except (OSError, KeyError, TypeError, ValueError):
+            raise _blocked("unreadable modern identity audit", path) from None
+    return {
+        **scope,
+        "audit_directory": AUDIT_DIR,
+        "quarantine_observations_including_replays": counts,
+    }
+
+
+def modern_source_rows(
+    root: Path, endpoint: str, frame: pd.DataFrame, *, token: str | None = None
+) -> pd.DataFrame:
+    base = endpoint.removesuffix("_vip")
+    if frame.empty or base not in _SOURCE_AXES or modern_scope(root) is None:
+        return frame
+    if "ts_code" not in frame.columns:
+        block_identity_coverage(root, reason=f"{endpoint} omitted its security identifiers")
+    codes = frame["ts_code"].astype("string")
+    allow_legacy = base in {"dividend", "index_member_all"}
+    native = codes.str.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", na=False)
+    if allow_legacy:
+        native |= codes.eq(EVENT_LEGACY_CODE).fillna(False)
+    unapproved = not native.all()
+    offsets = [
+        i
+        for i, code in enumerate(codes.tolist())
+        if isinstance(code, str)
+        and (code == CURRENT_CODE or (allow_legacy and code == EVENT_LEGACY_CODE))
+    ]
+    if not offsets:
+        if unapproved:
+            raise QuantError(CFG_INVALID, f"unapproved stock code returned by {endpoint}")
+        return frame
+    result = frame.copy().reset_index(drop=True)
+    drop: list[int] = []
+    events: list[dict[str, Any]] = []
+    for offset in offsets:
+        row = result.iloc[offset].to_dict()
+        axis = _SOURCE_AXES[base]
+        effective = _date(row.get(axis))
+        end = _date(row.get("out_date" if base == "index_member_all" else "end_date"))
+        raw = {
+            key: None if pd.isna(value) else value
+            for key, value in row.items()
+            if key in _EVIDENCE_FIELDS
+        }
+        code = row["ts_code"]
+        if code == EVENT_LEGACY_CODE:
+            if base == "dividend" and (effective is None or effective >= MODERN_START):
+                block_identity_coverage(
+                    root, reason="unproven modern dividend under historical alias"
+                )
+            drop.append(offset)
+            disposition, reason = "quarantined", "approved exact endpoint alias; never normalized"
+        elif effective is None:
+            block_identity_coverage(root, reason=f"missing {endpoint} identity axis {axis}")
+        elif effective < MODERN_START:
+            if base in ("index_member_all", "namechange") and (end is None or end >= MODERN_START):
+                if (
+                    base != "index_member_all"
+                    or row.get("name") != "上港集团"
+                    or effective != date(2000, 7, 19)
+                ):
+                    block_identity_coverage(
+                        root, reason=f"unproven {endpoint} interval crosses listing"
+                    )
+                result.at[offset, axis] = MODERN_START.strftime("%Y%m%d")
+                disposition, reason = "clipped", "observed current issuer industry interval"
+            else:
+                drop.append(offset)
+                disposition, reason = "excluded", f"{axis} predates current listing"
+        elif base == "dividend" and (end is None or end < MODERN_START):
+            block_identity_coverage(
+                root, reason="modern ex-date has unproven dividend report identity"
+            )
+        else:
+            continue
+        events.append({"disposition": disposition, "reason": reason, "raw_row": raw})
+    record_modern_rows(root, endpoint, events, token=token)
+    if unapproved:
+        raise QuantError(CFG_INVALID, f"unapproved stock code returned by {endpoint}")
+    return result.drop(index=drop)
+
+
+_CANONICAL_AXES = {
+    "stock_basic": ("list_date",),
+    "daily": ("trade_date",),
+    "adj_factor": ("trade_date",),
+    "daily_basic": ("trade_date",),
+    "stk_limit": ("trade_date",),
+    "suspend": ("trade_date",),
+    "namechange": ("start_date",),
+    "industry_map": ("effective_from",),
+    "dividend": ("end_date", "ex_date"),
+}
+
+
+def validate_modern_canonical(root: Path, dataset: str, frame: pd.DataFrame) -> None:
+    if frame.empty or dataset not in (*_CANONICAL_AXES, "financial_pit"):
+        return
+    scope = modern_scope(root)
+    if scope is None:
+        return
+    if dataset == "financial_pit":
+        start = date.fromisoformat(str(scope["financial_warmup_start"]))
+        end = date.fromisoformat(str(scope["financial_end"]))
+        if not frame["instrument_id"].eq(scope["financial_instrument"]).all() or not all(
+            (period := _date(value)) is not None and start <= period <= end
+            for value in frame["report_period_end"]
+        ):
+            block_identity_coverage(
+                root, reason="financial rows outside the scoped symbol or period"
+            )
+        return
+    rows = frame.loc[frame["instrument_id"].eq(CURRENT_ID)]
+    for axis in _CANONICAL_AXES[dataset]:
+        if not all(
+            (day := _date(value)) is not None and day >= MODERN_START for value in rows[axis]
+        ):
+            block_identity_coverage(
+                root, reason=f"canonical {dataset}.{axis} crosses modern listing"
+            )
+    if (
+        dataset == "stock_basic"
+        and not rows.empty
+        and (
+            len(rows) != 1
+            or _date(rows.iloc[0]["list_date"]) != MODERN_START
+            or rows.iloc[0]["list_status"] != "L"
+            or pd.notna(rows.iloc[0]["delist_date"])
+        )
+    ):
+        block_identity_coverage(
+            root, reason="canonical 600018 does not match the current L identity"
+        )
+
+
+def require_market_dependencies(
+    store: DataStore, start: date, end: date, *, universe: bool = False
+) -> None:
+    scope = modern_scope(store.root)
+    if scope is None:
+        return
+    require_identity_coverage(store.root, start, end)
+    approved_start = date.fromisoformat(str(scope["market_start"]))
+    if end < approved_start:
+        return  # warm-up QA is not a request to release a validation session
+    stock = store.read_canonical("stock_basic", instrument_ids=[CURRENT_ID])
+    if stock.empty:
+        block_identity_coverage(store.root, reason="missing canonical modern 600018 life record")
+    cal = store.read_canonical("trade_cal", end_date=end)
+    days = sorted(
+        {
+            day
+            for row in cal.to_dict("records")
+            if row["is_open"] and (day := _date(row["trade_date"])) is not None
+        }
+    )
+    start = max(start, approved_start)
+    if end not in days or start not in days:
+        block_identity_coverage(
+            store.root, reason="missing approved open session in canonical calendar"
+        )
+    first = days.index(start)
+    if first < 5 or (universe and first + 1 < 60):
+        block_identity_coverage(
+            store.root, reason="missing five predecessor or sixty listing calendar sessions"
+        )
+    price = store.read_canonical("daily", end_date=end, instrument_ids=[CURRENT_ID])
+    factors = store.read_canonical("adj_factor", end_date=end, instrument_ids=[CURRENT_ID])
+    # Validate history read by direct DuckDB joins (names, industry, ex-events and suspension).
+    div = store.read_canonical("dividend", end_date=end, instrument_ids=[CURRENT_ID])
+    suspended = store.read_canonical("suspend", end_date=end, instrument_ids=[CURRENT_ID])
+    store.read_canonical("namechange", instrument_ids=[CURRENT_ID])
+    store.read_canonical("industry_map", instrument_ids=[CURRENT_ID])
+    ex_dates = set(div["ex_date"])
+    suspended_dates = set(suspended.loc[suspended["suspend_type"].eq("S"), "trade_date"])
+    bars = {
+        day: row
+        for row in price.to_dict("records")
+        if (day := _date(row["trade_date"])) is not None
+    }
+    adj = factors.set_index("trade_date")["adj_factor"].to_dict()
+    prior_active = sorted(
+        day
+        for day, row in bars.items()
+        if day < start
+        and day not in suspended_dates
+        and pd.notna(row["volume_shares"])
+        and row["volume_shares"] > 0
+    )
+    start_volume = bars.get(start, {}).get("volume_shares")
+    start_traded = (
+        start not in suspended_dates
+        and start_volume is not None
+        and pd.notna(start_volume)
+        and start_volume > 0
+    )
+    adv_prior = 19 if start_traded else 20
+    if universe and len(prior_active) < adv_prior:
+        block_identity_coverage(store.root, reason="missing modern 600018 ADV coverage")
+    earliest = min(days[first - 5], prior_active[-adv_prior]) if universe else days[first - 5]
+    valid_adj = {day for day, value in adj.items() if pd.notna(value) and 0 < value < float("inf")}
+    last_active: date | None = None
+    for day in days:
+        if day > end:
+            break
+        bar = bars.get(day)
+        if day >= earliest:
+            if (bar is None and day not in suspended_dates) or day not in valid_adj:
+                block_identity_coverage(
+                    store.root, reason=f"missing modern 600018 bar or factor on {day}"
+                )
+        if (
+            bar is None
+            or day in suspended_dates
+            or pd.isna(bar["volume_shares"])
+            or bar["volume_shares"] <= 0
+        ):
+            continue
+        if day >= start:
+            if last_active is None or last_active not in valid_adj:
+                block_identity_coverage(
+                    store.root, reason=f"missing modern 600018 predecessor for {day}"
+                )
+            pre = bar["pre_close"]
+            if pd.notna(pre) and pre > 0 and day not in ex_dates:
+                previous = bars[last_active]["close"]
+                if pd.isna(previous) or abs(pre - previous) > 0.000001:
+                    block_identity_coverage(
+                        store.root, reason=f"unexplained 600018 pre-close on {day}"
+                    )
+        last_active = day
 
 
 class StockBasicIdentityAudit:
@@ -202,22 +607,7 @@ class StockBasicIdentityAudit:
             "quarantine": self.quarantine,
             "current": self.current,
         }
-        temp: Path | None = None
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.path.parent, delete=False
-            ) as output:
-                temp = Path(output.name)
-                json.dump(report, output, ensure_ascii=False, allow_nan=False, indent=2)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temp, self.path)
-        except (OSError, TypeError, ValueError):
-            raise _blocked("cannot persist required stock identity evidence", self.path) from None
-        finally:
-            if temp is not None:
-                temp.unlink(missing_ok=True)
+        _persist_json(self.path, report)
 
     def blocked(self) -> QuantError:
         return _blocked(f"{UNPROVEN}; counts={self.counts}", self.path)

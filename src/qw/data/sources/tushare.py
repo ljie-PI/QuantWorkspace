@@ -19,11 +19,12 @@ from decimal import Decimal
 from functools import partial
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
+from qw._phase1_identity import MODERN_POLICY, MODERN_START
 from qw._tushare_token import TushareTokenError, resolve_tushare_token
 from qw.core.config import FinancialBatchMode, TushareSourceConfig
 from qw.core.errors import (
@@ -36,7 +37,12 @@ from qw.core.errors import (
 )
 from qw.core.models import EndpointCapability, derive_board, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
-from qw.data._stock_identity import StockBasicIdentityAudit, load_identity_scope
+from qw.data._stock_identity import (
+    CURRENT_ID,
+    StockBasicIdentityAudit,
+    load_identity_scope,
+    modern_source_rows,
+)
 from qw.data.financial_pit_policy import (
     FINANCIAL_REPORT_TYPE_PRIORITY,
     SUPPORTED_FINANCIAL_REPORT_TYPES,
@@ -671,9 +677,12 @@ class TushareSource:
                 raw = fn(**kwargs)
                 if raw is None:
                     return pd.DataFrame()
-                if not isinstance(raw, pd.DataFrame):
-                    return pd.DataFrame(raw)
-                return raw
+                frame = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+                if self._stock_identity_root is not None:
+                    return modern_source_rows(
+                        self._stock_identity_root, endpoint, frame, token=self._resolved_token
+                    )
+                return frame
             except QuantError:
                 raise
             except Exception as exc:
@@ -856,7 +865,7 @@ class TushareSource:
         if self._stock_identity_root is not None:
             scope = load_identity_scope(self._stock_identity_root)
             if scope is not None:
-                self._audit_stock_basic(self._stock_identity_root, scope)
+                return self._audit_stock_basic(self._stock_identity_root, scope)
 
         frames: list[pd.DataFrame] = []
         for list_status in ("L", "D", "P"):
@@ -928,10 +937,11 @@ class TushareSource:
             "delist_date": parse_optional_date(rec.get("delist_date")),
         }
 
-    def _audit_stock_basic(self, root: Path, scope: dict[str, str | int]) -> NoReturn:
+    def _audit_stock_basic(self, root: Path, scope: dict[str, str | int]) -> pd.DataFrame:
         audit = StockBasicIdentityAudit(root, scope, _STOCK_BASIC_FIELDS, self._explicit_token)
         batches: dict[str, list[dict[Hashable, Any]]] = {}
         validated: dict[str, dict[str, Any]] = {}
+        canonical: list[dict[str, Any]] = []
         try:
             for status, counters in audit.counts.items():
                 counters["requested"] = 1
@@ -964,6 +974,7 @@ class TushareSource:
                             audit.counts[status]["duplicate"] += 1
                         else:
                             validated[key] = raw
+                            canonical.append(row)
                             audit.counts[status]["passed"] += 1
                     except (ValueError, QuantError):
                         audit.counts[status]["rejected"] += 1
@@ -979,6 +990,23 @@ class TushareSource:
                 f"scoped stock_basic rejected: {audit.reason}; evidence={audit.path}",
                 details={"report_uri": str(audit.path)},
             ) from None
+        if scope["policy"] == MODERN_POLICY:
+            if not audit.quarantine or not audit.current or any(
+                item["raw_row"]["name"] != "上港集团"
+                or item["request_status"] != "L"
+                or item["raw_row"]["exchange"] != "SSE"
+                or item["raw_row"]["list_date"] != MODERN_START.strftime("%Y%m%d")
+                for item in audit.current
+            ) or not any(row["instrument_id"] == CURRENT_ID for row in canonical):
+                audit.reason = "missing exact current L identity and old D isolation evidence"
+                audit.write(finalized=True)
+                raise audit.blocked()
+            audit.status = "ready"
+            audit.reason = "current L identity matches listing; old D isolated"
+            audit.write(finalized=True)
+            return pd.DataFrame(canonical, columns=STOCK_BASIC_COLS).sort_values(
+                "instrument_id", kind="mergesort"
+            ).reset_index(drop=True)
         audit.write(finalized=True)
         raise audit.blocked()
 

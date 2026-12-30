@@ -93,9 +93,16 @@ def _canonical_finite_float_hex(value: object, *, field_name: str) -> str:
 def policy_fingerprint(
     scope: QualityScope,
     sources_config: SourcesConfig | None = None,
+    *,
+    identity_scope: dict[str, str | int] | None = None,
 ) -> str:
     """Compute the deterministic Layer 1 quality policy fingerprint for ``scope``."""
     if scope == "financial_pit":
+        if identity_scope is not None:
+            scope_digest = hashlib.sha256(
+                json.dumps(identity_scope, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            return f"{FINANCIAL_PIT_LAYER1_POLICY_FINGERPRINT}:{scope_digest}"
         return FINANCIAL_PIT_LAYER1_POLICY_FINGERPRINT
     if scope != "market":
         raise QuantError(
@@ -107,7 +114,7 @@ def policy_fingerprint(
     thresholds = (
         sources_config.quality if sources_config is not None else QualityThresholdsConfig()
     )
-    payload = {
+    payload: dict[str, object] = {
         "adj_ratio_rel_tol": _canonical_finite_float_hex(
             thresholds.adj_ratio_rel_tol,
             field_name="adj_ratio_rel_tol",
@@ -117,6 +124,8 @@ def policy_fingerprint(
             field_name="coverage_drop_threshold",
         ),
     }
+    if identity_scope is not None:
+        payload["identity_scope"] = identity_scope
     canonical_json = json.dumps(
         payload,
         sort_keys=True,

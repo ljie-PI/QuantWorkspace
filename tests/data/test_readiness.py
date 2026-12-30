@@ -575,6 +575,69 @@ def _seed_minimal_store(
 # ---------------------------------------------------------------------------
 
 
+def test_modern_identity_keeps_old_windows_and_pre_policy_qa_blocked(
+    tmp_path: Path, seed_layer1_qa: Any
+) -> None:
+    from qw._phase1_identity import SCOPE_FILE, scope_intent
+    from qw.data._stock_identity import AUDIT_DIR
+    from qw.data.adjust import compute_pit_adjusted_bars
+    from qw.data.universe import build_universe
+
+    start = date(2026, 12, 16)
+    target = date(2026, 12, 30)
+    scope = scope_intent(start, target, warmup_start=date(2026, 9, 14))
+    store = _seed_minimal_store(tmp_path / "store", [start], instruments=["XSHG:600018"])
+    store.write_canonical(
+        "stock_basic", _make_stock_basic_df(("XSHG:600018",), list_date=date(2006, 10, 26))
+    )
+    seed_layer1_qa(store, [start], scope="market")
+    (store.root / SCOPE_FILE).write_text(json.dumps(scope), encoding="utf-8")
+    audit = store.root / AUDIT_DIR
+    audit.mkdir()
+    (audit / "fixture.json").write_text(
+        json.dumps(
+            {
+                "scope": scope, "finalized": True, "status": "ready",
+                "quarantine": [
+                    {"request_status": "D", "returned_status": "D", "raw_code": "T600018.SH"}
+                ],
+                "current": [{
+                    "request_status": "L", "returned_status": "L", "raw_code": "600018.SH",
+                    "raw_row": {"name": "上港集团", "exchange": "SSE", "list_date": "20061026"},
+                }],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(QuantError, match="precedes the 600018 modern listing"):
+        compute_pit_adjusted_bars(store, start, start_date=date(2006, 9, 25))
+    with pytest.raises(QuantError, match="daily.trade_date crosses modern listing"):
+        store.write_canonical("daily", _make_daily_df(date(2006, 9, 25), ["XSHG:600018"]))
+    store.write_canonical("daily", _make_daily_df(date(2006, 10, 26), ["XSHG:600018"]))
+    with pytest.raises(QuantError, match="stale"):
+        DataReadiness(store).require_export(ExportReadiness(market_dates=(start,)))
+    with pytest.raises(QuantError, match="predecessor|calendar"):
+        DataReadiness(store).check(start, layer="1")
+
+    warmup = date(2026, 9, 14)
+    weekdays = list(pd.bdate_range(warmup, start).date)
+    store.write_canonical(
+        "trade_cal", _make_trade_cal_df(warmup, start, closed_dates={
+            day.date() for day in pd.date_range(warmup, start) if day.weekday() >= 5
+        }),
+    )
+    store.write_canonical(
+        "daily", pd.concat([_make_daily_df(day, ["XSHG:600018"]) for day in weekdays[-21:]]),
+        source="tushare",
+    )
+    store.write_canonical(
+        "adj_factor", pd.concat([_make_adj_df(day, ["XSHG:600018"]) for day in weekdays[-21:]]),
+        source="tushare",
+    )
+    assert build_universe(store, start)["instrument_id"].tolist() == ["XSHG:600018"]
+    assert compute_pit_adjusted_bars(store, start, start_date=start)["tr_close"].tolist() == [10.0]
+
+
 def test_unproven_stock_identity_cannot_publish_even_with_existing_market_qa(
     tmp_path: Path, seed_layer1_qa: Any
 ) -> None:

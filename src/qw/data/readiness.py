@@ -15,7 +15,12 @@ from qw.core.models import QualityReport, QualityScope
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data._canonical_io import store_workflow
 from qw.data._pit_helpers import coerce_optional_date, is_null
-from qw.data._stock_identity import require_identity_coverage
+from qw.data._stock_identity import (
+    block_identity_coverage,
+    modern_scope,
+    require_identity_coverage,
+    require_market_dependencies,
+)
 from qw.data.quality import DataQualityChecker
 from qw.data.quality_evidence import policy_fingerprint
 from qw.data.sources.base import DataSource
@@ -300,7 +305,9 @@ class DataReadiness:
     ) -> ReadinessResult:
         """Evaluate §2.3 four-class candidates and run required Layer 1 checks under latch."""
         with store_workflow(self.store.root):
-            require_identity_coverage(self.store.root)
+            require_identity_coverage(self.store.root, report.start, report.end)
+            if skip_quality and modern_scope(self.store.root) is not None:
+                block_identity_coverage(self.store.root, reason="modern audit cannot skip quality")
             if skip_quality or report.closed_default_or_mixed_skip:
                 return ReadinessResult(
                     reports=(),
@@ -311,8 +318,11 @@ class DataReadiness:
                 )
 
             today_sh = _today_shanghai(self._now_fn)
-            expected_market_policy = policy_fingerprint("market", self.sources_config)
-            expected_fin_policy = policy_fingerprint("financial_pit")
+            identity_scope = modern_scope(self.store.root)
+            expected_market_policy = policy_fingerprint(
+                "market", self.sources_config, identity_scope=identity_scope
+            )
+            expected_fin_policy = policy_fingerprint("financial_pit", identity_scope=identity_scope)
 
             market_evidence: dict[date, _EvidenceRow] | None = None
 
@@ -520,7 +530,9 @@ class DataReadiness:
             )
 
         with store_workflow(self.store.root):
-            require_identity_coverage(self.store.root)
+            require_identity_coverage(self.store.root, trade_date)
+            if scope in ("market", "all"):
+                require_market_dependencies(self.store, trade_date, trade_date)
             reports: list[QualityReport] = []
             all_artifacts: list[str] = []
             seen_artifacts: set[str] = set()
@@ -656,7 +668,9 @@ class DataReadiness:
 
     def require_export(self, request: ExportReadiness) -> None:
         """Evaluate Quality Evidence for enabled export scopes without running QA or writing."""
-        require_identity_coverage(self.store.root)
+        require_identity_coverage(self.store.root, *request.market_dates, request.financial_as_of)
+        if not request.require_qa_passed and modern_scope(self.store.root) is not None:
+            block_identity_coverage(self.store.root, reason="modern audit cannot bypass QA")
         market_dates = tuple(sorted(set(request.market_dates)))
         check_market = len(market_dates) > 0
         check_financial = request.financial_as_of is not None
@@ -684,7 +698,9 @@ class DataReadiness:
         *,
         require_qa_passed: bool,
     ) -> None:
-        expected_policy = policy_fingerprint("market", self.sources_config)
+        expected_policy = policy_fingerprint(
+            "market", self.sources_config, identity_scope=modern_scope(self.store.root)
+        )
         evidence_by_date = _read_latest_layer1_evidence(self.store, "market")
 
         blocked_dates: list[date] = []
@@ -831,7 +847,9 @@ class DataReadiness:
         *,
         require_qa_passed: bool,
     ) -> None:
-        expected_policy = policy_fingerprint("financial_pit")
+        expected_policy = policy_fingerprint(
+            "financial_pit", identity_scope=modern_scope(self.store.root)
+        )
         expected_gen = self.store.current_generation("financial_pit", effective_as_of)
         evidence_by_date = _read_latest_layer1_evidence(self.store, "financial_pit")
         recheck_cmd = self._format_recheck_cmd("financial_pit", effective_as_of)

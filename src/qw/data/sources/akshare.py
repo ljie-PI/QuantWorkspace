@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import importlib
+import json
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+from types import FunctionType
 from typing import Any, Literal
 
 import pandas as pd
 
+from qw._phase1_identity import MODERN_START
 from qw.core.errors import (
     CFG_INVALID,
     SOURCE_RATE_LIMITED,
@@ -20,6 +24,12 @@ from qw.core.errors import (
 )
 from qw.core.models import EndpointCapability, normalize_instrument_id, to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._stock_identity import (
+    EVENT_LEGACY_CODE,
+    block_identity_coverage,
+    modern_scope,
+    record_modern_rows,
+)
 from qw.data.sources._common import (
     DAILY_COLS,
     DIVIDEND_COLS,
@@ -45,6 +55,50 @@ _REPORT_QUARTER_ENDS: tuple[tuple[int, int], ...] = (
     (9, 30),
     (12, 31),
 )
+_SCOPED_PUSH2 = {
+    "stock_zh_a_spot_em", "stock_board_industry_name_em", "stock_board_industry_cons_em",
+}
+
+
+def _one_attempt_push2(fn: Any, kwargs: dict[str, Any]) -> Any:
+    paginate = fn.__globals__.get("fetch_paginated_data")
+    if not isinstance(paginate, FunctionType) or "_get_page" not in paginate.__code__.co_names:
+        raise QuantError(CFG_INVALID, "AKShare push2 pagination contract changed")
+    http = paginate.__globals__["http"]
+
+    def page(url: str, params: dict[str, Any]) -> Any:
+        response = http.request_with_retry(
+            "get", url, params=params, fresh_session=True, max_retries=1, allow_redirects=False
+        )
+        response.raise_for_status()
+        return response
+
+    def bind(function: FunctionType, **overrides: Any) -> FunctionType:
+        clone = FunctionType(
+            function.__code__, {**function.__globals__, **overrides},
+            function.__name__, function.__defaults__, function.__closure__,
+        )
+        clone.__kwdefaults__ = function.__kwdefaults__
+        return clone
+
+    return bind(fn, fetch_paginated_data=bind(paginate, _get_page=page))(**kwargs)
+
+
+def _push2_limited(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    pending = [exc]
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if type(error).__name__ in {
+            "Push2RateLimitError", "RemoteDisconnected", "ConnectionResetError",
+        } or getattr(getattr(error, "response", None), "status_code", None) == 429:
+            return True
+        pending.extend(e for e in (*error.args, error.__cause__, error.__context__)
+                       if isinstance(e, BaseException))
+    return False
 
 
 def _dividend_report_periods(
@@ -85,6 +139,7 @@ class AKShareSource:
         today_fn: Callable[[], date] = today_shanghai,
         probe_sample_date: date | None = None,
         sdk_version: str | None = None,
+        stock_identity_root: Path | None = None,
     ) -> None:
         if retry_times < 0:
             raise QuantError(
@@ -98,6 +153,8 @@ class AKShareSource:
         self._probe_sample_date = probe_sample_date
         self._sdk_version = sdk_version
         self._client: Any | None = client
+        self._stock_identity_root = stock_identity_root
+        self._injected = client is not None
 
     def __repr__(self) -> str:
         return f"AKShareSource(retry_times={self.retry_times})"
@@ -139,6 +196,10 @@ class AKShareSource:
                 message=f"akshare client does not expose endpoint {endpoint!r}",
                 details={"provider": self.name, "endpoint": endpoint},
             )
+
+        scope_root = self._stock_identity_root
+        if endpoint in _SCOPED_PUSH2 and scope_root is not None and modern_scope(scope_root):
+            return self._call_scoped_push2(scope_root, endpoint, fn, kwargs)
 
         attempts = self.retry_times + 1
         last_exc: Exception | None = None
@@ -187,6 +248,57 @@ class AKShareSource:
             message=f"akshare request failed on {endpoint}: {last_exc}",
             details={"provider": self.name, "endpoint": endpoint, "reason": "upstream_error"},
         )
+
+    def _call_scoped_push2(
+        self, root: Path, endpoint: str, fn: Any, kwargs: dict[str, Any]
+    ) -> pd.DataFrame:
+        stop = root / "eastmoney-push2-stop.json"
+        if stop.exists():
+            raise QuantError(SOURCE_RATE_LIMITED, f"push2 halted in this scope; evidence={stop}")
+        try:
+            raw = fn(**kwargs) if self._injected else _one_attempt_push2(fn, kwargs)
+        except QuantError:
+            raise
+        except Exception as exc:
+            if _push2_limited(exc):
+                try:
+                    with stop.open("x", encoding="utf-8") as handle:
+                        json.dump({
+                            "endpoint": endpoint,
+                            "stopped_at": datetime.now(SHANGHAI_TZ).isoformat(),
+                            "reason": "429 or upstream disconnected; no further push2 request",
+                        }, handle)
+                except FileExistsError:
+                    pass
+                except OSError:
+                    block_identity_coverage(root, reason="cannot persist push2 stop evidence")
+                raise QuantError(SOURCE_RATE_LIMITED, f"push2 halted; evidence={stop}") from None
+            raise QuantError(
+                SOURCE_RATE_LIMITED, f"akshare {endpoint} unavailable ({type(exc).__name__})"
+            ) from None
+        if not isinstance(raw, pd.DataFrame):
+            raise QuantError(CFG_INVALID, f"invalid AKShare response for {endpoint}")
+        return raw
+
+    def _exclude_legacy_event(self, endpoint: str, code: Any, raw: dict[Hashable, Any]) -> bool:
+        root = self._stock_identity_root
+        if (
+            root is None or not isinstance(code, str) or not code.startswith("T")
+            or not modern_scope(root)
+        ):
+            return False
+        if code != EVENT_LEGACY_CODE:
+            raise QuantError(CFG_INVALID, f"unapproved historical code returned by {endpoint}")
+        event = str(raw.get("除权除息日", raw.get("ex_date", "")))
+        if endpoint == "stock_fhps_em" and (
+            (day := parse_optional_date(event)) is None or day >= MODERN_START
+        ):
+            block_identity_coverage(root, reason="unproven AKShare historical dividend")
+        record_modern_rows(root, endpoint, [{
+            "raw_row": {key: None if pd.isna(value) else value for key, value in raw.items()},
+            "disposition": "quarantined", "reason": "exact endpoint alias; never normalized",
+        }], provider="akshare")
+        return True
 
     def _unsupported(self, dataset: str, reason: str) -> QuantError:
         return QuantError(
@@ -440,6 +552,8 @@ class AKShareSource:
             period_date = parse_optional_date(period)
 
             for rec in raw.to_dict(orient="records"):
+                if self._exclude_legacy_event("stock_fhps_em", rec.get("代码"), rec):
+                    continue
                 progress = first_present(rec, ("方案进度", "进度"))
                 if progress is not None and "实施" not in str(progress):
                     continue
@@ -554,10 +668,18 @@ class AKShareSource:
             if cons.empty:
                 continue
             code_col = "代码" if "代码" in cons.columns else cons.columns[0]
-            for raw_code in cons[code_col].tolist():
+            for record in cons.to_dict(orient="records"):
+                raw_code = record[code_col]
+                if self._exclude_legacy_event("stock_board_industry_cons_em", raw_code, record):
+                    continue
                 instrument_id = infer_a_share_instrument_id(raw_code)
                 if instrument_id is None:
                     continue
+                root = self._stock_identity_root
+                if instrument_id == "XSHG:600018" and root is not None and modern_scope(root):
+                    block_identity_coverage(
+                        root, reason="AKShare snapshot lacks 600018 industry interval"
+                    )
                 rows.append(
                     {
                         "instrument_id": instrument_id,

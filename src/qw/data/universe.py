@@ -14,7 +14,7 @@ from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import Board
 from qw.data._canonical_io import canonical_read_guard
 from qw.data._pit_helpers import coerce_optional_date, is_null, is_suspend_type, validate_date
-from qw.data._stock_identity import require_identity_coverage
+from qw.data._stock_identity import require_identity_coverage, require_market_dependencies
 from qw.data.store import DataStore
 
 EXCLUDE_DELISTED: Final[str] = "delisted"
@@ -266,7 +266,8 @@ def build_universe(
 
     Reads strictly data visible on or before ``trade_date`` (zero lookahead).
     """
-    require_identity_coverage(store.root)
+    require_identity_coverage(store.root, trade_date)
+    require_market_dependencies(store, trade_date, trade_date, universe=True)
     validate_date(trade_date, label="trade_date")
     active_policy = policy if policy is not None else UniversePolicy()
     cal = _resolve_calendar(store, calendar)

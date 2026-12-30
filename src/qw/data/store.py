@@ -35,6 +35,7 @@ from qw.data._canonical_io import (
     store_workflow,
 )
 from qw.data._pit_helpers import validate_date
+from qw.data._stock_identity import modern_scope, validate_modern_canonical
 from qw.data.financial_pit_policy import (
     prefer_incoming_financial_report_type,
     validate_financial_update_flag_arrow_type,
@@ -2702,6 +2703,7 @@ class DataStore:
     ) -> MergeResult:
 
         incoming, clean_source = self._prepare_canonical_df(spec, df, source=source)
+        validate_modern_canonical(self.root, spec.name, incoming)
         effective_source = clean_source
         if effective_source is None and spec.has_source and len(incoming) > 0:
             unique_sources = [str(s) for s in incoming["source"].dropna().unique().tolist()]
@@ -2881,11 +2883,13 @@ class DataStore:
             if spec.name == "canonical_generations":
                 self._validate_generation_registry_unlocked()
             if spec.name == "financial_pit":
-                return self._read_financial_pit_canonical_unlocked(
+                result = self._read_financial_pit_canonical_unlocked(
                     start_date=start_date,
                     end_date=end_date,
                     instrument_ids=instrument_ids,
                 )
+                validate_modern_canonical(self.root, spec.name, result)
+                return result
             files = self.canonical_files(dataset, start_date=start_date, end_date=end_date)
             if not files:
                 return _empty_df_for_spec(spec)
@@ -2894,9 +2898,18 @@ class DataStore:
                 raw_table = _read_parquet_strict(files[0], dataset="quality_log")
                 df = _quality_log_arrow_to_df(raw_table)
             else:
-                tables = [pq.read_table(path) for path in files]
+                if (
+                    instrument_ids is not None
+                    and spec.instrument_column is not None
+                    and modern_scope(self.root) is not None
+                ):
+                    filters = [(spec.instrument_column, "in", list(instrument_ids))]
+                    tables = [pq.read_table(path, filters=filters) for path in files]
+                else:
+                    tables = [pq.read_table(path) for path in files]
                 combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
                 df = _arrow_to_df(combined)
+                validate_modern_canonical(self.root, spec.name, df)
 
             if spec.date_column is not None and (
                 start_date is not None or end_date is not None

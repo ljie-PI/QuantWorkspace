@@ -24,7 +24,7 @@ MARKET_POLICY_FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(
     r"\Amarket-layer1-v[1-9][0-9]*:[0-9a-f]{64}\Z"
 )
 FINANCIAL_PIT_POLICY_FINGERPRINT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\Afinancial-pit-layer1-v[1-9][0-9]*\Z"
+    r"\Afinancial-pit-layer1-v[1-9][0-9]*(?::[0-9a-f]{64})?\Z"
 )
 
 Exchange = Literal["XSHG", "XSHE", "XBSE"]

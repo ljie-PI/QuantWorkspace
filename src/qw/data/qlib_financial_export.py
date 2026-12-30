@@ -31,7 +31,7 @@ from qw.core.models import FinancialMetricKind, to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data._canonical_io import store_workflow
 from qw.data._pit_helpers import coerce_optional_date, is_null, to_finite_float, validate_date
-from qw.data._stock_identity import require_identity_coverage
+from qw.data._stock_identity import require_identity_coverage, validate_modern_canonical
 from qw.data.financial_pit_policy import validate_financial_update_flag_scalar
 from qw.data.readiness import DataReadiness, ExportReadiness
 from qw.data.store import DataStore
@@ -615,6 +615,7 @@ def prepare_qlib_financial_export(
     # Full-history PIT load with physical-schema-first preflight on participating files
     # (retains NULL report_period_end / NULL ann_date rows for legacy corrupt-row diagnostics).
     fin_df = store.read_financial_export_candidates(as_of_date)
+    validate_modern_canonical(store.root, "financial_pit", fin_df)
 
     # Validate PIT-visible rows and deduplicate per (instrument_id, field, report_period, eff_date)
     deduped: dict[tuple[str, str, int, date], _DedupCandidate] = {}
@@ -1052,7 +1053,7 @@ def export_qlib_financial(
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
     exported_at = _resolve_exported_at(now_fn)
     with store_workflow(store.root):
-        require_identity_coverage(store.root)
+        require_identity_coverage(store.root, as_of_date)
         prepared = prepare_qlib_financial_export(
             store,
             as_of_date=as_of_date,

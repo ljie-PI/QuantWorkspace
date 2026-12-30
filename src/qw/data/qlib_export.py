@@ -27,7 +27,13 @@ from qw.data._pit_helpers import (
     to_finite_float,
     validate_date,
 )
-from qw.data._stock_identity import require_identity_coverage
+from qw.data._stock_identity import (
+    block_identity_coverage,
+    manifest_identity_evidence,
+    modern_scope,
+    require_identity_coverage,
+    require_market_dependencies,
+)
 from qw.data.adjust import compute_pit_adjusted_bars
 from qw.data.qlib_financial_export import (
     FinancialSeriesMetadata,
@@ -254,6 +260,7 @@ class QlibExportManifest(BaseModel):
     financial_ann_date_shift_sessions: int = 1
     financial_instrument_count: int = 0
     financial_series: dict[str, FinancialSeriesMetadata] = Field(default_factory=dict)
+    identity_scope: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -664,7 +671,11 @@ def _export_qlib_with_guidance(
 ) -> QlibExportResult:
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
     with store_workflow(store.root):
-        require_identity_coverage(store.root)
+        require_identity_coverage(store.root, start, end)
+        if modern_scope(store.root) is not None and (
+            not include_financial or not require_qa_passed
+        ):
+            block_identity_coverage(store.root, reason="modern export requires financial and QA")
         return _export_qlib_unlocked(
             store,
             output_dir,
@@ -715,6 +726,8 @@ def _export_qlib_unlocked(
             details={"start": resolved_start.isoformat(), "end": resolved_end.isoformat()},
         )
     resolved_end = cal_dates[-1]
+    require_market_dependencies(store, cal_dates[0], resolved_end, universe=True)
+    identity_evidence = manifest_identity_evidence(store.root)
     if len(cal_dates) > _MAX_FLOAT32_EXACT_INT:
         raise QuantError(
             code=CFG_INVALID,
@@ -1199,9 +1212,12 @@ def _export_qlib_unlocked(
             if financial_result is not None and financial_exported
             else {}
         ),
+        identity_scope=identity_evidence,
     )
     manifest_path = _atomic_write_text(
-        manifest.model_dump_json(indent=2) + "\n",
+        manifest.model_dump_json(
+            indent=2, exclude={"identity_scope"} if manifest.identity_scope is None else None
+        ) + "\n",
         out_root / "export_manifest.json",
     )
 

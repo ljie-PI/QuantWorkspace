@@ -11,6 +11,7 @@ from typing import Literal, cast
 
 import pandas as pd
 
+from qw._phase1_identity import MODERN_POLICY
 from qw.core.config import DatasetRouteConfig, SourcesConfig
 from qw.core.errors import (
     CFG_INVALID,
@@ -1059,7 +1060,8 @@ class DataSyncer:
         with store_workflow(self.store.root):
             self._validated_sources_config()
             identity_scope = load_identity_scope(self.store.root)
-            if identity_scope is not None and (
+            modern = identity_scope is not None and identity_scope["policy"] == MODERN_POLICY
+            if identity_scope is not None and not modern and (
                 datasets is not None
                 or start.isoformat() != identity_scope["market_start"]
                 or (end + timedelta(days=1)).isoformat() != identity_scope["market_target"]
@@ -1067,6 +1069,24 @@ class DataSyncer:
                 block_identity_coverage(
                     self.store.root, reason="sync outside the approved stock identity audit scope"
                 )
+            if modern and identity_scope is not None:
+                market_sync = (
+                    datasets is None
+                    and start.isoformat() == identity_scope["warmup_start"]
+                    and (end + timedelta(days=1)).isoformat() == identity_scope["market_target"]
+                )
+                financial_sync = (
+                    tuple(datasets or ()) == ("financial_pit",)
+                    and tuple(instruments or ()) == (identity_scope["financial_instrument"],)
+                    and start.isoformat() == identity_scope["financial_warmup_start"]
+                    and end.isoformat() == identity_scope["financial_end"]
+                )
+                if not (market_sync or financial_sync):
+                    block_identity_coverage(
+                        self.store.root, reason="sync outside modern identity scope"
+                    )
+                if financial_sync:
+                    require_identity_coverage(self.store.root, start, end)
             if start > end:
                 raise QuantError(
                     code=CFG_INVALID,
@@ -1085,6 +1105,10 @@ class DataSyncer:
             financial_mode: Literal["vip", "by_symbol"] | None = None
             if _FINANCIAL_DATASET in target_datasets:
                 financial_mode = self._resolve_financial_mode()
+                if modern and financial_mode != "by_symbol":
+                    block_identity_coverage(
+                        self.store.root, reason="modern audit requires by_symbol"
+                    )
             report = SyncReport(start=start, end=end)
             range_key = f"{start.isoformat()}_{end.isoformat()}"
             daily_sessions: list[date] = []
@@ -1105,7 +1129,21 @@ class DataSyncer:
                 if explicit_requested:
                     explicit_non_daily_steps.append(cal_step)
 
-            if identity_scope is not None:
+            if modern and identity_scope is not None and datasets is None:
+                status = self._read_trade_cal_status() or {}
+                market_start = date.fromisoformat(str(identity_scope["market_start"]))
+                calendar_days = _natural_days_inclusive(start, end)
+                if (
+                    not all(day in status for day in calendar_days)
+                    or sum(status[day] for day in calendar_days if market_start <= day) != 10
+                    or sum(status[day] for day in calendar_days if day <= market_start) < 60
+                ):
+                    block_identity_coverage(
+                        self.store.root,
+                        reason="missing approved ten sessions or sixty calendar warm-up sessions",
+                    )
+
+            if identity_scope is not None and not modern:
                 status = self._read_trade_cal_status() or {}
                 calendar_days = _natural_days_inclusive(start, end)
                 if (
@@ -1249,7 +1287,12 @@ class DataSyncer:
     ) -> SyncReport:
         """Incrementally update canonical tables for a single ``trade_date``."""
         with store_workflow(self.store.root):
-            require_identity_coverage(self.store.root)
+            require_identity_coverage(self.store.root, trade_date)
+            scope = load_identity_scope(self.store.root)
+            if scope is not None and trade_date.isoformat() != scope["market_target"]:
+                block_identity_coverage(
+                    self.store.root, reason="update outside modern identity target"
+                )
             self._validated_sources_config()
             normalized_instruments = self._normalize_instruments(instruments)
             default_update: list[str] = list(_BY_DATE_DATASETS) + ["dividend", "index_daily"]

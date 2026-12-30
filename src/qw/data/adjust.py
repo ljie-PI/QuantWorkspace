@@ -21,7 +21,11 @@ from qw.data._pit_helpers import (
     to_finite_float,
     validate_date,
 )
-from qw.data._stock_identity import require_identity_coverage
+from qw.data._stock_identity import (
+    modern_scope,
+    require_identity_coverage,
+    require_market_dependencies,
+)
 from qw.data.store import DataStore
 
 LabelStatus = Literal["ok", "delisted_early", "stale_suspended", "unavailable"]
@@ -146,12 +150,14 @@ def compute_pit_adjusted_bars(
     Any modification to ``daily`` or ``adj_factor`` rows with ``trade_date > decision_date``
     cannot affect the returned DataFrame.
     """
-    require_identity_coverage(store.root)
+    require_identity_coverage(store.root, start_date, decision_date)
     validate_date(decision_date, label="decision_date")
     if start_date is not None:
         validate_date(start_date, label="start_date")
         if start_date > decision_date:
             return _empty_adjusted_bars_df()
+        if modern_scope(store.root) is not None:
+            require_market_dependencies(store, start_date, decision_date)
 
     inst_filter = _normalize_instrument_filter(instrument_ids)
     if inst_filter is not None and len(inst_filter) == 0:
