@@ -36,6 +36,7 @@ QuantWorkspace 与 Qlib 采用**上游单向文件契约解耦**：
 - 架构决策记录（ADR）：[`docs/adr/`](docs/adr/)
 - 分阶段实施方案（Phase 1–4）：[`docs/plans/README.md`](docs/plans/README.md)
   - [Phase 1：多源数据底座与 Qlib 单向导出](docs/plans/p1-data-and-qlib-bridge.md)
+  - [Phase 1 验证手册：离线闸、真源、只读可视化与 Qlib 读回](docs/phase1-validation.md)
   - [Phase 2：Qlib 上游桥接、统计防坑与组合构建](docs/plans/p2-research-validation-and-portfolio.md)
   - [Phase 3：A 股规则库、事件账本与原生日频回测](docs/plans/p3-native-backtest-and-ledger.md)
   - [Phase 4：模拟盘与单券商目标文件实盘执行](docs/plans/p4-paper-and-live-execution.md)
