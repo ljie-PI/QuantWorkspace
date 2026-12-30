@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
-import importlib
+import json
 import logging
 import math
-import os
 import re
+import ssl
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
-from typing import Any, Literal
+from decimal import Decimal, InvalidOperation
+from functools import partial, wraps
+from http.client import HTTPException, HTTPSConnection
+from importlib.metadata import PackageNotFoundError, version
+from typing import Any, Concatenate, Literal
 
 import numpy as np
 import pandas as pd
 
+from qw._tushare_token import TushareTokenError, resolve_tushare_token
 from qw.core.config import FinancialBatchMode, TushareSourceConfig
 from qw.core.errors import (
     CFG_INVALID,
@@ -263,14 +268,115 @@ def _is_st_name(name: str) -> bool:
     return ("ST" in upper) or ("退" in upper)
 
 
-def _is_auth_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
+def _is_auth_message(msg: str) -> bool:
     return any(kw in msg for kw in _AUTH_KEYWORDS) or bool(_AUTH_STATUS_RE.search(msg))
 
 
-def _is_rate_limit_error(exc: Exception) -> bool:
-    msg = str(exc).lower()
+def _is_rate_limit_message(msg: str) -> bool:
     return any(kw in msg for kw in _RATE_LIMIT_KEYWORDS) or bool(_RATE_LIMIT_STATUS_RE.search(msg))
+
+
+class _TushareApiError(RuntimeError):
+    def __init__(self, code: int, message: object) -> None:
+        # Classify upstream text without retaining or exposing it.
+        msg = message.lower() if isinstance(message, str) else ""
+        self.rate_limited = code == 429 or _is_rate_limit_message(msg)
+        self.auth_failed = (
+            code in (401, 403, 2002, 40203, 40204)
+            or (code == 40101 and "token" in msg)
+            or _is_auth_message(msg)
+        )
+        super().__init__(f"Tushare API code {code}")
+
+
+class _TushareHttpsClient:
+    def __init__(self, token: str) -> None:
+        self._token = token
+        self._tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self._tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        self._tls.load_default_certs()
+
+    def query(self, endpoint: str, *, fields: str = "", **params: Any) -> pd.DataFrame:
+        body = json.dumps(
+            {"api_name": endpoint, "token": self._token, "params": params, "fields": fields}
+        ).encode("utf-8")
+        try:
+            # A direct connection neither uses environment proxies nor follows redirects.
+            with closing(HTTPSConnection("api.tushare.pro", timeout=30, context=self._tls)) as conn:
+                conn.request("POST", "/", body=body, headers={"Content-Type": "application/json"})
+                with conn.getresponse() as response:
+                    if 300 <= response.status < 400:
+                        raise RuntimeError(
+                            f"Tushare HTTPS redirect refused (HTTP {response.status})"
+                        )
+                    if response.status != 200:
+                        raise RuntimeError(f"Tushare HTTP {response.status}")
+                    payload = json.loads(response.read())
+        except ssl.SSLError:
+            raise RuntimeError("Tushare HTTPS TLS verification or handshake failed") from None
+        except (OSError, HTTPException):
+            raise ConnectionError("Tushare HTTPS transport failed") from None
+        except (ValueError, RecursionError):
+            raise RuntimeError("Tushare returned invalid JSON") from None
+
+        if not isinstance(payload, dict) or type(code := payload.get("code")) is not int:
+            raise RuntimeError("Tushare returned an invalid API envelope")
+        if code != 0:
+            raise _TushareApiError(code, payload.get("msg"))
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise RuntimeError("Tushare returned invalid tabular data")
+        columns, rows = data.get("fields"), data.get("items")
+        if (
+            not isinstance(columns, list)
+            or not all(isinstance(column, str) for column in columns)
+            or len(set(columns)) != len(columns)
+            or not isinstance(rows, list)
+            or not all(
+                isinstance(row, list)
+                and len(row) == len(columns)
+                and all(v is None or isinstance(v, (str, int, float)) for v in row)
+                for row in rows
+            )
+        ):
+            raise RuntimeError("Tushare returned invalid fields or items")
+        try:
+            return pd.DataFrame(rows, columns=columns)
+        except (ValueError, TypeError, OverflowError):
+            raise RuntimeError("Tushare returned invalid tabular data") from None
+
+
+def _validate_fields[**P, T](
+    fetch: Callable[Concatenate[TushareSource, P], T],
+) -> Callable[Concatenate[TushareSource, P], T]:
+    @wraps(fetch)
+    def checked(source: TushareSource, /, *args: P.args, **kwargs: P.kwargs) -> T:
+        try:
+            return fetch(source, *args, **kwargs)
+        except QuantError as exc:
+
+            def sanitize(value: Any) -> Any:
+                if isinstance(value, str):
+                    return source.redact_error(value)
+                if isinstance(value, dict):
+                    return {sanitize(key): sanitize(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return [sanitize(item) for item in value]
+                if isinstance(value, tuple):
+                    return tuple(sanitize(item) for item in value)
+                return value
+
+            raise QuantError(
+                exc.code, source.redact_error(exc.message), sanitize(exc.details)
+            ) from None
+        except (ValueError, KeyError, TypeError, OverflowError, InvalidOperation):
+            raise QuantError(
+                CFG_INVALID,
+                f"invalid Tushare row fields in {fetch.__name__}",
+                details={"provider": source.name, "reason": "invalid_fields"},
+            ) from None
+
+    return checked
 
 
 def _is_scalar_na(val: Any) -> bool:
@@ -485,11 +591,7 @@ class TushareSource:
         self._today_fn = today_fn
         self._probe_sample_date = probe_sample_date
         self._sdk_version = sdk_version
-        # Never read TUSHARE_TOKEN from os.environ in __init__ (lazy env lookup in _get_client)
-        self._explicit_token: str | None = (
-            token.strip() or None if token is not None else None
-        )
-        self._resolved_token: str | None = self._explicit_token
+        self._resolved_token: str | None = (token or "").strip() or None
         self._client: Any | None = client
         self._call_timestamps: deque[float] = deque()
         self.last_stock_basic_filtered_b_shares: int = 0
@@ -505,41 +607,30 @@ class TushareSource:
         if self._sdk_version is not None:
             return self._sdk_version
         try:
-            mod = importlib.import_module("tushare")
-            ver = getattr(mod, "__version__", None)
-            return str(ver) if ver is not None else None
-        except ImportError:
+            return version("tushare")
+        except PackageNotFoundError:
             return None
+
+    def redact_error(self, text: str) -> str:
+        """Redact the credential already in use, without resolving one for logging."""
+        return redact_token(text, self._resolved_token)
 
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
-        if self._resolved_token is None:
-            self._resolved_token = os.environ.get("TUSHARE_TOKEN", "").strip() or None
-        if not self._resolved_token:
+        try:
+            self._resolved_token = resolve_tushare_token(self._resolved_token)
+            self._client = _TushareHttpsClient(self._resolved_token)
+        except TushareTokenError as exc:
             raise QuantError(
                 code=SOURCE_AUTH_FAILED,
-                message="TUSHARE_TOKEN environment variable is not set",
+                message=str(exc),
                 details={"provider": self.name, "reason": "auth_failed"},
-            )
-        try:
-            ts = importlib.import_module("tushare")
-        except ImportError as exc:
-            raise QuantError(
-                code=CFG_INVALID,
-                message="tushare SDK is not installed; install optional extra 'sources'",
-                details={"provider": self.name},
-            ) from exc
-        ver = getattr(ts, "__version__", None)
-        if self._sdk_version is None and ver is not None:
-            self._sdk_version = str(ver)
-        try:
-            self._client = ts.pro_api(self._resolved_token)
-        except Exception as exc:
-            redacted = redact_token(str(exc), self._resolved_token)
+            ) from None
+        except OSError:
             raise QuantError(
                 code=SOURCE_AUTH_FAILED,
-                message=f"failed to initialize tushare client: {redacted}",
+                message="failed to initialize Tushare HTTPS trust store",
                 details={"provider": self.name, "reason": "auth_failed"},
             ) from None
         return self._client
@@ -565,7 +656,11 @@ class TushareSource:
 
     def _call_api(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
         client = self._get_client()
-        fn = getattr(client, endpoint, None)
+        fn = (
+            partial(client.query, endpoint)
+            if isinstance(client, _TushareHttpsClient)
+            else getattr(client, endpoint, None)
+        )
         if fn is None:
             raise QuantError(
                 code=SOURCE_UNSUPPORTED,
@@ -588,9 +683,14 @@ class TushareSource:
                 raise
             except Exception as exc:
                 last_exc = exc
-                redacted = redact_token(str(exc), self._resolved_token)
-                is_rate_limited = _is_rate_limit_error(exc)
-                if not is_rate_limited and _is_auth_error(exc):
+                message = str(exc).lower()
+                redacted = self.redact_error(str(exc))
+                if isinstance(exc, _TushareApiError):
+                    is_rate_limited, is_auth = exc.rate_limited, exc.auth_failed
+                else:
+                    is_rate_limited = _is_rate_limit_message(message)
+                    is_auth = _is_auth_message(message)
+                if not is_rate_limited and is_auth:
                     raise QuantError(
                         code=SOURCE_AUTH_FAILED,
                         message=f"tushare permission/auth error on {endpoint}: {redacted}",
@@ -736,6 +836,7 @@ class TushareSource:
             return pd.DataFrame()
         return pd.concat(pages, ignore_index=True)
 
+    @_validate_fields
     def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
         if start > end:
             return pd.DataFrame(columns=TRADE_CAL_COLS)
@@ -762,6 +863,7 @@ class TushareSource:
         df = df.drop_duplicates(subset=["exchange", "trade_date"], keep="last")
         return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
 
+    @_validate_fields
     def fetch_stock_basic(self) -> pd.DataFrame:
         frames: list[pd.DataFrame] = []
         for list_status in ("L", "D", "P"):
@@ -835,6 +937,7 @@ class TushareSource:
         df = df.drop_duplicates(subset=["instrument_id"], keep="first")
         return df.sort_values("instrument_id", kind="mergesort").reset_index(drop=True)
 
+    @_validate_fields
     def fetch_namechange(self) -> pd.DataFrame:
         raw = self._fetch_paginated(
             "namechange",
@@ -871,6 +974,7 @@ class TushareSource:
             na_position="last",
         ).reset_index(drop=True)
 
+    @_validate_fields
     def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api("daily", trade_date=fmt_date(trade_date))
         if raw.empty:
@@ -901,6 +1005,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validate_fields
     def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api("adj_factor", trade_date=fmt_date(trade_date))
         if raw.empty:
@@ -921,6 +1026,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validate_fields
     def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api(
             "daily_basic",
@@ -952,6 +1058,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validate_fields
     def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api("stk_limit", trade_date=fmt_date(trade_date))
         if raw.empty:
@@ -973,6 +1080,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validate_fields
     def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api("suspend_d", trade_date=fmt_date(trade_date))
         if raw.empty:
@@ -997,6 +1105,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validate_fields
     def fetch_dividends(self, start: date, end: date) -> pd.DataFrame:
         """Fetch implemented dividends sliced by ``ex_date`` with cross-page/slice dedupe."""
         if start > end:
@@ -1064,6 +1173,7 @@ class TushareSource:
         df = df.drop_duplicates(subset=["instrument_id", "end_date", "ex_date"], keep="last")
         return df.sort_values(["ex_date", "instrument_id"], kind="mergesort").reset_index(drop=True)
 
+    @_validate_fields
     def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
         if start > end:
             return pd.DataFrame(columns=INDEX_DAILY_COLS)
@@ -1094,6 +1204,7 @@ class TushareSource:
         df = pd.DataFrame(rows, columns=INDEX_DAILY_COLS)
         return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
 
+    @_validate_fields
     def fetch_industry_map(self) -> pd.DataFrame:
         """Fetch both historical (``is_new='N'``) and current (``is_new='Y'``) industry rows."""
         hist_part = self._fetch_paginated(
@@ -1161,6 +1272,7 @@ class TushareSource:
     # Financial PIT (Phase 1.5 / T1.5.3, ADR-0006)
     # ------------------------------------------------------------------
 
+    @_validate_fields
     def resolve_financial_batch_mode(self) -> Literal["vip", "by_symbol"]:
         """Resolve effective financial PIT batch mode (VIP batch vs per-symbol)."""
         if self.financial_batch_mode == "vip":
@@ -1691,6 +1803,7 @@ class TushareSource:
             kind="mergesort",
         ).reset_index(drop=True)
 
+    @_validate_fields
     def fetch_financial_pit_by_symbol(
         self,
         instrument_id: str,
@@ -1730,9 +1843,11 @@ class TushareSource:
         )
         return self._normalize_financial_pit_rows(records, target_ann_date=target)
 
+    @_validate_fields
     def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
         return self._fetch_financial_pit_vip(date_field="period", target=period)
 
+    @_validate_fields
     def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
         return self._fetch_financial_pit_vip(date_field="ann_date", target=ann_date)
 

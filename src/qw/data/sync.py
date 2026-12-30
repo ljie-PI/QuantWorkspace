@@ -22,7 +22,9 @@ from qw.core.errors import (
 )
 from qw.core.models import normalize_instrument_id
 from qw.data._canonical_io import store_workflow
+from qw.data.sources._common import redact_env_token
 from qw.data.sources.base import DataSource, FinancialPitDataSource
+from qw.data.sources.tushare import TushareSource
 from qw.data.store import DataStore, MergeResult
 
 logger = logging.getLogger(__name__)
@@ -115,6 +117,12 @@ class SyncReport:
     @property
     def failed_count(self) -> int:
         return sum(1 for step in self.steps if step.status == "failed")
+
+
+def _safe_source_message(text: str, source: DataSource) -> str:
+    if isinstance(source, TushareSource):
+        text = source.redact_error(text)
+    return redact_env_token(text)
 
 
 def _safe_raw_key(value: str) -> str:
@@ -495,6 +503,10 @@ class DataSyncer:
             try:
                 df = fetcher(adapter)
             except QuantError as exc:
+                message = _safe_source_message(exc.message, adapter)
+                safe_error = (
+                    exc if message == exc.message else QuantError(exc.code, message, exc.details)
+                )
                 if exc.code not in _FALLBACK_ELIGIBLE_ERROR_CODES:
                     self.store.record_checkpoint(
                         dataset,
@@ -502,13 +514,15 @@ class DataSyncer:
                         status="failed",
                         source=source_name,
                         row_count=0,
-                        note=str(exc),
+                        note=f"[{exc.code}] {message}",
                     )
+                    if safe_error is not exc:
+                        raise safe_error from None
                     raise
-                last_error = exc
+                last_error = safe_error
                 if exc.code == SOURCE_RATE_LIMITED:
-                    rate_limit_error = exc
-                error_notes.append(f"{source_name}: [{exc.code}] {exc.message}")
+                    rate_limit_error = safe_error
+                error_notes.append(f"{source_name}: [{exc.code}] {message}")
                 if not is_fallback:
                     logger.warning(
                         "Primary source %r failed for dataset %r (%s): [%s] %s; trying fallbacks",
@@ -516,7 +530,7 @@ class DataSyncer:
                         dataset,
                         checkpoint_key,
                         exc.code,
-                        exc.message,
+                        message,
                     )
                 else:
                     logger.warning(
@@ -525,18 +539,21 @@ class DataSyncer:
                         dataset,
                         checkpoint_key,
                         exc.code,
-                        exc.message,
+                        message,
                     )
                 continue
             except Exception as exc:
+                note = _safe_source_message(str(exc), adapter)
                 self.store.record_checkpoint(
                     dataset,
                     checkpoint_key,
                     status="failed",
                     source=source_name,
                     row_count=0,
-                    note=str(exc),
+                    note=note,
                 )
+                if note != str(exc):
+                    raise RuntimeError(note) from None
                 raise
 
             # Archive raw payload isolated by provider, then merge into canonical layer.
@@ -550,14 +567,21 @@ class DataSyncer:
                     forbid_cross_source_mix=route.forbid_cross_source_mix,
                 )
             except Exception as exc:
+                note = _safe_source_message(str(exc), adapter)
                 self.store.record_checkpoint(
                     dataset,
                     checkpoint_key,
                     status="failed",
                     source=adapter.name,
                     row_count=0,
-                    note=str(exc),
+                    note=note,
                 )
+                if note != str(exc):
+                    if isinstance(exc, QuantError):
+                        raise QuantError(
+                            exc.code, _safe_source_message(exc.message, adapter)
+                        ) from None
+                    raise RuntimeError(note) from None
                 raise
 
             merge_results.append(merge_res)

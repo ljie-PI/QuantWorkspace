@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime
@@ -31,7 +30,7 @@ from qw.data._canonical_io import store_workflow
 from qw.data.qlib_export import _export_qlib_with_guidance
 from qw.data.quality_evidence import policy_fingerprint
 from qw.data.readiness import CheckLayer, CheckScope, DataReadiness
-from qw.data.sources._common import redact_token
+from qw.data.sources._common import redact_env_token
 from qw.data.sources.akshare import AKShareSource
 from qw.data.sources.base import DataSource
 from qw.data.sources.probe import run_probe
@@ -55,11 +54,6 @@ _VALID_BOARDS: Final[frozenset[str]] = frozenset(get_args(Board))
 EXIT_OK: Final[int] = 0
 EXIT_FAILED: Final[int] = 1
 EXIT_BLOCKED: Final[int] = 2
-
-
-def _redact_message(text: str) -> str:
-    env_token = os.environ.get("TUSHARE_TOKEN", "").strip() or None
-    return redact_token(text, token=env_token)
 
 
 def _parse_iso_date(raw: str, *, flag: str) -> date:
@@ -223,6 +217,7 @@ def _execute_with_run_log(
             seen_artifacts: set[str] = set()
 
             def _add_unique_artifact(uri: str) -> None:
+                uri = redact_env_token(uri)
                 if uri and uri not in seen_artifacts:
                     seen_artifacts.add(uri)
                     rl.add_artifact(uri)
@@ -237,11 +232,11 @@ def _execute_with_run_log(
                     _add_unique_artifact(report_uri)
                 raise
     except QuantError as exc:
-        safe_msg = _redact_message(exc.message)
+        safe_msg = redact_env_token(exc.message)
         print(f"[{exc.code}] {safe_msg}", file=sys.stderr)
         return EXIT_BLOCKED if exc.code in _BLOCKING_ERROR_CODES else EXIT_FAILED
     except Exception as exc:
-        safe_msg = _redact_message(str(exc))
+        safe_msg = redact_env_token(str(exc))
         print(f"[{type(exc).__name__}] {safe_msg}", file=sys.stderr)
         return EXIT_FAILED
     return EXIT_OK
@@ -331,7 +326,7 @@ def _handle_sync(
         data_dir = _resolve_data_dir(args, runtime_paths)
         sources = _resolve_sources(
             sources_cfg,
-            runtime_paths,
+            runtime_paths.model_copy(update={"data_dir": data_dir}),
             source_factory=source_factory,
         )
 
@@ -422,7 +417,7 @@ def _handle_update(
         data_dir = _resolve_data_dir(args, runtime_paths)
         sources = _resolve_sources(
             sources_cfg,
-            runtime_paths,
+            runtime_paths.model_copy(update={"data_dir": data_dir}),
             source_factory=source_factory,
         )
 
@@ -531,7 +526,7 @@ def _handle_check(
                 )
             ext_sources = _resolve_sources(
                 ext_cfg,
-                runtime_paths,
+                runtime_paths.model_copy(update={"data_dir": data_dir}),
                 source_factory=source_factory,
             )
             return ext_cfg, ext_sources
