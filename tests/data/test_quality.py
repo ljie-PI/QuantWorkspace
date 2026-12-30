@@ -1092,6 +1092,7 @@ class TestLayer2SpotReconciliation:
         )
 
         assert report.status == "pass"
+        assert report.verified is True
         assert report.blocker_count == 0
         assert report.warning_count == 0
         assert primary_src.spot_calls == 1
@@ -1207,7 +1208,8 @@ class TestLayer2SpotReconciliation:
         canonical_df.loc[1, "turnover_cny"] = round(vol_row1 * 10.10, 2)
         store.write_canonical("daily", canonical_df)
 
-        ak_df = canonical_df.assign(source="akshare")
+        # A real mismatch in a partial snapshot must still block.
+        ak_df = canonical_df.iloc[:2].assign(source="akshare")
         # Row 0: +0.02 CNY diff (> 0.01 tol) -> MUST flag
         ak_df.loc[0, "close"] = float(ak_df.loc[0, "close"]) + 0.02
         # Row 1: +0.01 CNY diff (== 0.01 tol) -> MUST pass
@@ -1223,12 +1225,11 @@ class TestLayer2SpotReconciliation:
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
-        assert report.status == "warning"
-        assert report.warning_count >= 1
-        close_check = next(
-            c for c in report.checks if c.check_id == "layer2_spot_close_mismatch"
-        )
-        assert close_check.severity == "warning"
+        assert report.status == "blocked"
+        assert report.verified is False
+        assert any(c.check_id == "layer2_snapshot_incomplete" for c in report.checks)
+        close_check = next(c for c in report.checks if c.check_id == "layer2_spot_close_mismatch")
+        assert close_check.severity == "blocker"
         assert close_check.affected_count == 1
         assert close_check.sample_uri is not None
         diff_path = Path(close_check.sample_uri)
@@ -1251,7 +1252,7 @@ class TestLayer2SpotReconciliation:
 
         logs = store.read_quality_log_records(trade_date=td, layer="layer2")
         assert len(logs) == 2
-        assert logs[-1].status == "warning"
+        assert logs[-1].status == "blocked"
         assert logs[-1].report_uri == str(diff_path)
 
     def test_turnover_dual_tolerance_or_rule(self, tmp_path: Path) -> None:
@@ -1282,22 +1283,26 @@ class TestLayer2SpotReconciliation:
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
         )
-        assert report.status == "warning"
-        turn_check = next(
-            c for c in report.checks if c.check_id == "layer2_spot_turnover_mismatch"
-        )
-        assert turn_check.severity == "warning"
+        assert report.status == "blocked"
+        turn_check = next(c for c in report.checks if c.check_id == "layer2_spot_turnover_mismatch")
+        assert turn_check.severity == "blocker"
         assert turn_check.affected_count == 1
         diff_df = pd.read_csv(Path(turn_check.sample_uri or ""))
         assert diff_df["instrument_id"].tolist() == ["XSHG:600002"]
 
-    def test_all_verify_sources_unavailable_emits_warning_not_silent_pass(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(
+        "spot_error",
+        [
+            QuantError(code=SOURCE_UNSUPPORTED, message="source down"),
+            QuantError(code=SOURCE_RATE_LIMITED, message="Eastmoney circuit is open"),
+            TimeoutError("snapshot timed out"),
+        ],
+    )
+    def test_verify_source_unavailable_emits_warning_not_silent_pass(
+        self, tmp_path: Path, spot_error: Exception
     ) -> None:
         store = DataStore(tmp_path)
-        sources_cfg = _sources_config_with_routes(
-            daily_verify=("fake_primary", "fake_secondary")
-        )
+        sources_cfg = _sources_config_with_routes(daily_verify=("fake_primary", "fake_secondary"))
         td = date(2026, 7, 6)
         store.write_canonical("daily", _make_clean_daily_rows(td, count=3))
 
@@ -1305,18 +1310,20 @@ class TestLayer2SpotReconciliation:
             store,
             td,
             sources={
-                "fake_primary": _FakeVerifySource("fake_primary", spot_df=None),
                 "fake_secondary": _FakeVerifySource(
                     "fake_secondary",
-                    spot_error=QuantError(code=SOURCE_UNSUPPORTED, message="down"),
+                    spot_error=spot_error,
                 ),
             },
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
         )
         assert report.status == "warning"
+        assert report.verified is False
         assert any(
-            c.check_id == "layer2_spot_source_unavailable" and c.severity == "warning"
+            c.check_id == "layer2_spot_source_unavailable"
+            and c.severity == "warning"
+            and str(spot_error) in c.message
             for c in report.checks
         )
         logs = store.read_quality_log_records(trade_date=td, layer="layer2")
@@ -1354,8 +1361,18 @@ class TestLayer2SpotReconciliation:
         assert tampered.spot_calls == 1
         assert secondary_src.spot_calls == 0
 
-    def test_layer2_missing_turnover_and_trade_date_columns_emit_warnings(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(
+        "damage,reason",
+        [
+            ("empty", "empty snapshot"),
+            ("missing", "trade_date, turnover_cny"),
+            ("duplicate", "duplicate (trade_date, instrument_id)"),
+            ("nonfinite", "invalid close"),
+            ("invalid_date", "invalid trade_date"),
+        ],
+    )
+    def test_layer2_rejects_malformed_snapshot(
+        self, tmp_path: Path, damage: str, reason: str
     ) -> None:
         store = DataStore(tmp_path)
         sources_cfg = load_sources_config()
@@ -1363,59 +1380,68 @@ class TestLayer2SpotReconciliation:
         canonical_df = _make_clean_daily_rows(td, count=3)
         store.write_canonical("daily", canonical_df)
 
-        # Snapshot intentionally lacks both turnover_cny and trade_date columns
-        partial_spot = canonical_df[["instrument_id", "close"]].copy()
+        snapshot = {
+            "empty": canonical_df.iloc[:0],
+            "missing": canonical_df[["instrument_id", "close"]],
+            "duplicate": pd.concat(
+                [canonical_df, canonical_df.iloc[:1].assign(instrument_id="600000.SH")],
+                ignore_index=True,
+            ),
+            "nonfinite": canonical_df.assign(close=[10, 10, float("inf")]),
+            "invalid_date": canonical_df.assign(trade_date=[td, td, "invalid"]),
+        }[damage]
         report = run_layer2(
             store,
             td,
-            sources={"akshare": _FakeVerifySource("akshare", spot_df=partial_spot)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=snapshot)},
             sources_config=sources_cfg,
             now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
         )
         assert report.status == "warning"
-        warn_ids = {c.check_id for c in report.checks if c.severity == "warning"}
-        assert "layer2_spot_missing_turnover_col" in warn_ids
-        assert "layer2_spot_missing_trade_date_col" in warn_ids
+        assert report.verified is False
+        (check,) = report.checks
+        assert check.check_id == "layer2_snapshot_invalid"
+        assert reason in check.message
 
-    def test_layer2_low_overlap_warns_while_snapshot_excluding_bse_passes(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("matched_count", [0, 10, 16, 17, 18])
+    def test_layer2_snapshot_coverage_uses_all_canonical_instruments(
+        self, tmp_path: Path, matched_count: int
     ) -> None:
         store = DataStore(tmp_path)
         sources_cfg = load_sources_config()
         td = date(2026, 7, 6)
         clock = datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ)
 
-        non_bse_df = _make_clean_daily_rows(td, count=10)
-        bse_df = _make_clean_daily_rows(td, count=2)
-        bse_df["instrument_id"] = ["XBSE:430047", "XBSE:830799"]
-        store.write_canonical("daily", pd.concat([non_bse_df, bse_df], ignore_index=True))
+        canonical = _make_clean_daily_rows(td, count=20)
+        canonical.loc[16, ["volume_shares", "turnover_cny"]] = 0
+        canonical.loc[17:, "instrument_id"] = ["XBSE:430047", "XBSE:830799", "XBSE:920001"]
+        store.write_canonical("daily", canonical)
 
-        # Case A: snapshot includes all 10 non-BSE stocks and omits 2 BSE stocks -> PASS
-        snapshot_no_bse = non_bse_df.assign(source="akshare")
-        r_ok = run_layer2(
+        extra = canonical.iloc[[-1]].assign(instrument_id="XSHE:000001")
+        snapshot = pd.concat([canonical.iloc[:matched_count], extra], ignore_index=True)
+        report = run_layer2(
             store,
             td,
-            sources={"akshare": _FakeVerifySource("akshare", spot_df=snapshot_no_bse)},
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=snapshot)},
             sources_config=sources_cfg,
             now_fn=lambda: clock,
         )
-        assert r_ok.status == "pass"
-
-        # Case B: Snapshot only covers 4 of 10 non-BSE stocks (40% < 95%) -> warning
-        snapshot_partial = non_bse_df.iloc[:4].assign(source="akshare")
-        r_low = run_layer2(
-            store,
-            td,
-            sources={"akshare": _FakeVerifySource("akshare", spot_df=snapshot_partial)},
-            sources_config=sources_cfg,
-            now_fn=lambda: clock,
-        )
-        assert r_low.status == "warning"
-        overlap_check = next(
-            c for c in r_low.checks if c.check_id == "layer2_spot_low_overlap"
-        )
-        assert overlap_check.severity == "warning"
-        assert overlap_check.affected_count == 6
+        incomplete = [c for c in report.checks if c.check_id == "layer2_snapshot_incomplete"]
+        if matched_count >= 17:
+            assert report.status == "pass"
+            assert report.verified is True
+            assert not incomplete
+        else:
+            assert report.status == "warning"
+            assert report.verified is False
+            (check,) = incomplete
+            assert check.severity == "warning"
+            assert check.affected_count == 20 - matched_count
+            assert check.model_dump(mode="json")["details"] == {
+                "matched_count": matched_count,
+                "canonical_count": 20,
+                "coverage_ratio": matched_count / 20,
+            }
 
 
 class TestLayer3AnomalyReview:

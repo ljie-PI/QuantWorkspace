@@ -1141,9 +1141,9 @@ class FakeAKShareClient:
         self._record_and_check("stock_zh_a_spot_em", {})
         return pd.DataFrame(_load_fixture("akshare_market_spot.json"))
 
-    def stock_zh_a_hist(self, **kwargs: Any) -> pd.DataFrame:
-        self._record_and_check("stock_zh_a_hist", kwargs)
-        return pd.DataFrame(_load_fixture("akshare_stock_hist.json"))
+    def stock_zh_a_hist_em(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("stock_zh_a_hist_em", kwargs)
+        return pd.DataFrame(_load_fixture("akshare_stock_hist.json")[::-1])
 
     def stock_fhps_em(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("stock_fhps_em", kwargs)
@@ -1151,15 +1151,18 @@ class FakeAKShareClient:
             return pd.DataFrame(_load_fixture("akshare_dividend.json"))
         return pd.DataFrame()
 
-    def tool_trade_date_hist_sina(self) -> pd.DataFrame:
-        self._record_and_check("tool_trade_date_hist_sina", {})
+    def calendar_trade_date_hist_sina(self) -> pd.DataFrame:
+        self._record_and_check("calendar_trade_date_hist_sina", {})
         if self.empty_trade_cal:
             return pd.DataFrame()
-        return pd.DataFrame(_load_fixture("akshare_trade_cal.json"))
+        raw = pd.DataFrame(_load_fixture("akshare_trade_cal.json"))
+        return raw.assign(trade_date=raw["trade_date"].map(date.fromisoformat))
 
-    def stock_zh_index_daily_em(self, **kwargs: Any) -> pd.DataFrame:
-        self._record_and_check("stock_zh_index_daily_em", kwargs)
-        return pd.DataFrame(_load_fixture("akshare_index_daily.json"))
+    def index_zh_daily_sina(self, **kwargs: Any) -> pd.DataFrame:
+        self._record_and_check("index_zh_daily_sina", kwargs)
+        return pd.DataFrame(_load_fixture("akshare_index_daily.json")[::-1]).astype(
+            {"open": "str", "close": "str"}
+        )[["close", "date", "low", "open", "high"]]
 
     def stock_board_industry_name_em(self) -> pd.DataFrame:
         self._record_and_check("stock_board_industry_name_em", {})
@@ -1181,7 +1184,9 @@ def test_akshare_spot_uses_same_rules_for_bare_and_mic_codes(
     raw = pd.DataFrame({"代码": codes, "最新价": list(range(1, len(codes) + 1))})
     monkeypatch.setattr(client, "stock_zh_a_spot_em", lambda: raw)
     source = AKShareSource(client=client)
-    assert source.fetch_market_spot_snapshot()["close"].tolist() == [4.0, 2.0]
+    snapshot = source.fetch_market_spot_snapshot()
+    assert snapshot["close"].tolist() == [3.0, 4.0, 1.0, 2.0]
+    assert snapshot["instrument_id"].duplicated(keep=False).all()
     monkeypatch.setattr(client, "stock_zh_a_spot_em", lambda: raw.iloc[[0, 2]])
     bare = source.fetch_market_spot_snapshot()
     monkeypatch.setattr(client, "stock_zh_a_spot_em", lambda: raw.iloc[[1, 3]])
@@ -1251,16 +1256,24 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
 
     # 2. Targeted single-stock raw daily verification (MUST pass adjust="")
     hist_df = source.fetch_daily_by_symbol("XSHG:600000", date(2026, 7, 6), date(2026, 7, 7))
-    hist_call = [kw for name, kw in client.calls if name == "stock_zh_a_hist"][-1]
-    assert hist_call["adjust"] == ""
-    assert hist_call["symbol"] == "600000"
-    assert len(hist_df) == 2
+    assert client.calls[-1] == (
+        "stock_zh_a_hist_em",
+        {
+            "symbol": "600000",
+            "period": "daily",
+            "start_date": "20260706",
+            "end_date": "20260707",
+            "adjust": "",
+        },
+    )
+    assert hist_df["trade_date"].tolist() == [date(2026, 7, 6), date(2026, 7, 7)]
     assert hist_df.iloc[0]["instrument_id"] == "XSHG:600000"
     assert hist_df.iloc[0]["volume_shares"] == 1_234_500
     assert hist_df.iloc[0]["turnover_cny"] == pytest.approx(12_530_175.0)
+    assert hist_df["pre_close"].isna().all()
 
     # fetch_daily_by_date: today uses spot snapshot; historical without symbols -> UNSUPPORTED;
-    # targeted historical with explicit symbols uses stock_zh_a_hist(..., adjust="")
+    # targeted historical with explicit symbols uses stock_zh_a_hist_em(..., adjust="")
     today_df = source.fetch_daily_by_date(date(2026, 7, 6))
     assert len(today_df) == 3
     targeted_df = source.fetch_daily_by_date(date(2026, 7, 7), symbols=["XSHG:600000"])
@@ -1316,14 +1329,15 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
     assert d_000001["bonus_ratio"] == pytest.approx(0.5)
 
     # 4. Trade calendar
-    cal_df = source.fetch_trade_cal(date(2026, 7, 3), date(2026, 7, 7))
+    cal_df = source.fetch_trade_cal(date(2026, 7, 1), date(2026, 7, 9))
+    assert client.calls[-1] == ("calendar_trade_date_hist_sina", {})
     assert list(cal_df.columns) == ["exchange", "trade_date", "is_open"]
+    assert cal_df["trade_date"].iloc[[0, -1]].tolist() == [date(2026, 7, 3), date(2026, 7, 7)]
     assert list(cal_df["is_open"]) == [True, False, False, True, True]
 
     # 5. Index daily
     idx_df = source.fetch_index_daily("XSHG:000300", date(2026, 7, 6), date(2026, 7, 7))
-    idx_call = [kw for name, kw in client.calls if name == "stock_zh_index_daily_em"][-1]
-    assert idx_call["symbol"] == "sh000300"
+    assert client.calls[-1] == ("index_zh_daily_sina", {"symbol": "sh000300"})
     assert list(idx_df.columns) == [
         "trade_date",
         "index_id",
@@ -1335,6 +1349,10 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
     ]
     assert idx_df.iloc[0]["index_id"] == "XSHG:000300"
     assert idx_df.iloc[0]["source"] == "akshare"
+    assert idx_df["trade_date"].tolist() == [date(2026, 7, 6), date(2026, 7, 7)]
+    assert idx_df["close"].tolist() == [3842.25, 3855.0]
+    same_day = source.fetch_index_daily("XSHG:000300", date(2026, 7, 7), date(2026, 7, 7))
+    assert same_day["close"].tolist() == [3855.0]
 
     # 6. Industry map with pit_quality == "current_snapshot_approx"
     ind_df = source.fetch_industry_map()
@@ -1349,6 +1367,11 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
     assert len(ind_df) == 3
     assert set(ind_df["pit_quality"]) == {"current_snapshot_approx"}
     assert ind_df.loc[ind_df["instrument_id"] == "XSHE:300750", "industry_l1"].iloc[0] == "电力设备"
+    assert client.calls[-3:] == [
+        ("stock_board_industry_name_em", {}),
+        ("stock_board_industry_cons_em", {"symbol": "BK0475"}),
+        ("stock_board_industry_cons_em", {"symbol": "BK1031"}),
+    ]
 
 
 def test_akshare_empty_trade_cal_and_incomplete_ohlc_and_nan_fallback() -> None:
@@ -1398,7 +1421,7 @@ def test_akshare_empty_trade_cal_and_incomplete_ohlc_and_nan_fallback() -> None:
                 ]
             )
 
-        def stock_zh_a_hist(self, **kwargs: Any) -> pd.DataFrame:
+        def stock_zh_a_hist_em(self, **kwargs: Any) -> pd.DataFrame:
             return pd.DataFrame(
                 [
                     {
@@ -1437,6 +1460,110 @@ def test_akshare_empty_trade_cal_and_incomplete_ohlc_and_nan_fallback() -> None:
     assert hist.iloc[0]["open"] == pytest.approx(10.0)
     assert hist.iloc[0]["volume_shares"] == 20_000
     assert hist.iloc[0]["turnover_cny"] == pytest.approx(204_000.0)
+
+
+@pytest.mark.parametrize("calendar_case", ["out_of_range", "bad_column", "bad_date"])
+def test_akshare_probe_rejects_bad_or_uncovered_calendar_and_empty_bars(
+    calendar_case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qw.data.sources.akshare import AKShareSource
+
+    client = FakeAKShareClient()
+    if calendar_case == "bad_column":
+        monkeypatch.setattr(
+            client, "calendar_trade_date_hist_sina", lambda: pd.DataFrame({"d": [1]})
+        )
+    elif calendar_case == "bad_date":
+        monkeypatch.setattr(
+            client,
+            "calendar_trade_date_hist_sina",
+            lambda: pd.DataFrame({"trade_date": [date(2026, 7, 7), "bad date"]}),
+        )
+    monkeypatch.setattr(client, "stock_zh_a_hist_em", lambda **_: pd.DataFrame())
+    monkeypatch.setattr(client, "index_zh_daily_sina", lambda **_: pd.DataFrame())
+    sample = date(2026, 8, 1) if calendar_case == "out_of_range" else date(2026, 7, 7)
+    source = AKShareSource(client=client, today_fn=lambda: sample)
+
+    results = source.probe()
+    assert {results[key].status for key in ("trade_cal", "daily", "index_daily")} == {"unavailable"}
+    assert source.fetch_daily_by_symbol("XSHG:600000", sample, sample).empty
+    assert source.fetch_index_daily("XSHG:000300", sample, sample).empty
+    if calendar_case != "out_of_range":
+        with pytest.raises(errors.QuantError, match="trade_date"):
+            source.fetch_trade_cal(sample, sample)
+    else:
+        assert source.fetch_trade_cal(sample, sample).empty
+
+
+@pytest.mark.parametrize("endpoint", ["stock_zh_a_hist_em", "index_zh_daily_sina"])
+def test_akshare_distinguishes_malformed_bars_from_empty(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qw.data.sources.akshare import AKShareSource
+
+    client = FakeAKShareClient()
+    monkeypatch.setattr(client, endpoint, lambda **_: pd.DataFrame({"wrong": [1]}))
+    td = date(2026, 7, 7)
+    source = AKShareSource(client=client)
+    fetch = (
+        partial(source.fetch_daily_by_symbol, "XSHG:600000", td, td)
+        if endpoint == "stock_zh_a_hist_em"
+        else partial(source.fetch_index_daily, "XSHG:000300", td, td)
+    )
+    with pytest.raises(errors.QuantError) as exc_info:
+        fetch()
+    assert exc_info.value.code == errors.CFG_INVALID
+
+
+@pytest.mark.parametrize("failure", ["429", "disconnect", "timeout"])
+def test_akshare_eastmoney_circuit_is_single_attempt_and_instance_local(
+    failure: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from qw.data.sources.akshare import AKShareSource
+
+    class HttpError(Exception):
+        response = SimpleNamespace(status_code=429)
+
+    error = {
+        "429": HttpError("too many requests"),
+        "disconnect": ConnectionResetError("reset"),
+        "timeout": TimeoutError("timed out"),
+    }[failure]
+    client = FakeAKShareClient()
+    spot = client.stock_zh_a_spot_em
+
+    def failed_spot() -> pd.DataFrame:
+        client.calls.append(("stock_zh_a_spot_em", {}))
+        raise error
+
+    monkeypatch.setattr(client, "stock_zh_a_spot_em", failed_spot)
+    sleeps: list[float] = []
+    td = date(2026, 7, 7)
+    source = AKShareSource(client=client, today_fn=lambda: td, sleep_fn=sleeps.append)
+    with pytest.raises(errors.QuantError) as first:
+        source.fetch_market_spot_snapshot()
+    assert first.value.code == errors.SOURCE_RATE_LIMITED
+    for fetch in (source.fetch_market_spot_snapshot, source.fetch_industry_map):
+        with pytest.raises(errors.QuantError, match="circuit is open") as subsequent:
+            fetch()
+        assert subsequent.value.code == errors.SOURCE_RATE_LIMITED
+    assert client.calls == [("stock_zh_a_spot_em", {})]
+    assert sleeps == []
+    assert sum("Eastmoney circuit opened" in record.message for record in caplog.records) == 1
+
+    assert not source.fetch_trade_cal(td, td).empty
+    assert not source.fetch_index_daily("XSHG:000300", td, td).empty
+    monkeypatch.setattr(client, "stock_zh_a_spot_em", spot)
+    assert not AKShareSource(client=client, today_fn=lambda: td).fetch_market_spot_snapshot().empty
+
+    client.failing_endpoints.add("index_zh_daily_sina")
+    client.calls.clear()
+    assert source.probe()["index_daily"].status == "unavailable"
+    assert [call for call in client.calls if call[0].startswith("index_")] == [
+        ("index_zh_daily_sina", {"symbol": "sh000300"}),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1483,7 +1610,7 @@ def test_probe_handles_tushare_denied_b_share_note_minimal_samples_and_redaction
         retry_times=0,
         today_fn=lambda: date(2026, 7, 7),
         probe_sample_date=date(2026, 7, 7),
-        sdk_version="1.15.0-test",
+        sdk_version="1.20.98-test",
     )
 
     out_path = tmp_path / "capabilities.yaml"
@@ -1520,10 +1647,11 @@ def test_probe_handles_tushare_denied_b_share_note_minimal_samples_and_redaction
     assert "filtered_b_shares=3" in ts_caps.datasets["stock_basic"].note
 
     ak_caps = reloaded.providers["akshare"]
-    assert ak_caps.sdk_version == "1.15.0-test"
+    assert ak_caps.sdk_version == "1.20.98-test"
     assert ak_caps.datasets["market_spot"].status == "unavailable"
     assert ak_caps.datasets["industry_map"].status == "verified"
     assert ak_caps.datasets["daily"].status == "verified"
+    assert ("stock_board_industry_cons_em", {"symbol": "BK0475"}) in ak_client.calls
 
     assert "qmt_export" not in reloaded.providers
 

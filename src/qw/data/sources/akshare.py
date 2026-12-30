@@ -30,6 +30,7 @@ from qw.data.sources._common import (
     first_present,
     fmt_date,
     parse_optional_date,
+    parse_required_date,
     require_float,
     stock_rows,
     to_decimal,
@@ -46,6 +47,33 @@ _REPORT_QUARTER_ENDS: tuple[tuple[int, int], ...] = (
     (9, 30),
     (12, 31),
 )
+
+
+def _trade_date(value: Any) -> date:
+    try:
+        return parse_required_date(value, field="trade_date")
+    except (TypeError, ValueError) as exc:
+        raise QuantError(CFG_INVALID, "invalid AKShare trade_date") from exc
+
+
+def _is_eastmoney_interruption(exc: Exception) -> bool:
+    # Match the SDK and its optional transports without importing them.
+    return 429 in (
+        getattr(exc, "status_code", None),
+        getattr(exc, "code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ) or any(
+        cls.__name__
+        in {
+            "RateLimitError",
+            "ConnectionError",
+            "Timeout",
+            "TimeoutError",
+            "IncompleteRead",
+            "ChunkedEncodingError",
+        }
+        for cls in type(exc).__mro__
+    )
 
 
 def _dividend_report_periods(
@@ -99,6 +127,7 @@ class AKShareSource:
         self._probe_sample_date = probe_sample_date
         self._sdk_version = sdk_version
         self._client: Any | None = client
+        self._eastmoney_tripped: bool = False
 
     def __repr__(self) -> str:
         return f"AKShareSource(retry_times={self.retry_times})"
@@ -132,6 +161,11 @@ class AKShareSource:
         return self._client
 
     def _call_api(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
+        eastmoney = endpoint.endswith("_em")
+        if eastmoney and self._eastmoney_tripped:
+            raise QuantError(
+                SOURCE_RATE_LIMITED, f"AKShare Eastmoney circuit is open; skipped {endpoint}"
+            )
         client = self._get_client()
         fn = getattr(client, endpoint, None)
         if fn is None:
@@ -141,18 +175,26 @@ class AKShareSource:
                 details={"provider": self.name, "endpoint": endpoint},
             )
 
-        attempts = self.retry_times + 1
+        attempts = 1 if eastmoney or endpoint == "index_zh_daily_sina" else self.retry_times + 1
         last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
                 raw = fn(**kwargs)
-                if not isinstance(raw, pd.DataFrame):
+                if (
+                    not isinstance(raw, pd.DataFrame)
+                    or not raw.columns.is_unique
+                    or (len(raw.index) and not len(raw.columns))
+                ):
                     raise QuantError(CFG_INVALID, f"invalid AKShare table for {endpoint}")
                 return raw
             except QuantError:
                 raise
             except Exception as exc:
                 last_exc = exc
+                interrupted = eastmoney and _is_eastmoney_interruption(exc)
+                if interrupted:
+                    self._eastmoney_tripped = True
+                    logger.warning("AKShare Eastmoney circuit opened on %s: %s", endpoint, exc)
                 if attempt < attempts - 1:
                     delay = self._backoff_base_sec * (2**attempt)
                     logger.warning(
@@ -167,7 +209,7 @@ class AKShareSource:
                     continue
                 reason = (
                     "network_error"
-                    if isinstance(exc, (TimeoutError, ConnectionError))
+                    if interrupted or isinstance(exc, (TimeoutError, ConnectionError))
                     else "upstream_error"
                 )
                 raise QuantError(
@@ -253,26 +295,18 @@ class AKShareSource:
     def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
         if start > end:
             return pd.DataFrame(columns=TRADE_CAL_COLS)
-        raw = self._call_api("tool_trade_date_hist_sina")
+        raw = self._call_api("calendar_trade_date_hist_sina")
         if raw.empty:
             return pd.DataFrame(columns=TRADE_CAL_COLS)
 
-        col = "trade_date" if "trade_date" in raw.columns else raw.columns[0]
-        all_parsed: set[date] = set()
-        open_dates: set[date] = set()
-        for val in raw[col].tolist():
-            parsed = parse_optional_date(val)
-            if parsed is not None:
-                all_parsed.add(parsed)
-                if start <= parsed <= end:
-                    open_dates.add(parsed)
-
-        if not all_parsed:
-            return pd.DataFrame(columns=TRADE_CAL_COLS)
+        if "trade_date" not in raw.columns:
+            raise QuantError(CFG_INVALID, "AKShare Sina calendar missing trade_date")
+        open_dates = {_trade_date(value) for value in raw["trade_date"]}
 
         rows: list[dict[str, Any]] = []
-        cursor = start
-        while cursor <= end:
+        cursor = max(start, min(open_dates))
+        covered_end = min(end, max(open_dates))
+        while cursor <= covered_end:
             rows.append(
                 {
                     "exchange": "XSHG",
@@ -298,7 +332,7 @@ class AKShareSource:
             low_val = to_optional_float(rec.get("最低"))
             pre_close_val = to_optional_float(rec.get("昨收"))
             vol_lots = to_optional_float(rec.get("成交量")) or 0.0
-            turnover = to_optional_float(rec.get("成交额")) or 0.0
+            turnover = to_optional_float(rec.get("成交额"))
 
             rec_date = parse_optional_date(first_present(rec, ("trade_date", "日期"))) or snap_date
             rows.append(
@@ -320,7 +354,6 @@ class AKShareSource:
             return pd.DataFrame(columns=DAILY_COLS)
 
         df = pd.DataFrame(rows, columns=DAILY_COLS)
-        df = df.drop_duplicates(subset=["trade_date", "instrument_id"], keep="last")
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
         )
@@ -342,7 +375,7 @@ class AKShareSource:
             raise QuantError(CFG_INVALID, f"invalid AKShare daily stock instrument: {reason}")
         _, code = canonical.split(":")
         raw = self._call_api(
-            "stock_zh_a_hist",
+            "stock_zh_a_hist_em",
             symbol=code,
             period="daily",
             start_date=fmt_date(start),
@@ -358,11 +391,11 @@ class AKShareSource:
             raw = raw.assign(**{code_column: canonical})
         rows: list[dict[str, Any]] = []
         for _, rec in stock_rows(raw, self.name, "daily", code_column, expected_id=canonical):
-            td = parse_optional_date(first_present(rec, ("日期", "date")))
-            if td is None or td < start or td > end:
+            td = _trade_date(first_present(rec, ("日期", "date")))
+            if td < start or td > end:
                 continue
-            vol_lots = to_optional_float(first_present(rec, ("成交量", "volume"))) or 0.0
-            turnover = to_optional_float(first_present(rec, ("成交额", "amount"))) or 0.0
+            vol_lots = require_float(first_present(rec, ("成交量", "volume")), field="volume")
+            turnover = require_float(first_present(rec, ("成交额", "amount")), field="amount")
             rows.append(
                 {
                     "trade_date": td,
@@ -419,8 +452,10 @@ class AKShareSource:
         spot = self.fetch_market_spot_snapshot()
         if spot.empty:
             return spot
-        filtered = spot.loc[spot["trade_date"] == trade_date].dropna(
-            subset=["open", "high", "low", "close"]
+        filtered = (
+            spot.loc[spot["trade_date"] == trade_date]
+            .drop_duplicates(subset=["instrument_id"], keep="last")
+            .dropna(subset=["open", "high", "low", "close", "turnover_cny"])
         )
         return filtered.reset_index(drop=True)
 
@@ -500,20 +535,14 @@ class AKShareSource:
             return pd.DataFrame(columns=INDEX_DAILY_COLS)
         canonical = normalize_instrument_id(index_id)
         _, lower_sym = to_qlib_symbol(canonical)
-        client = self._get_client()
-        endpoint = (
-            "stock_zh_index_daily_em"
-            if hasattr(client, "stock_zh_index_daily_em")
-            else "stock_zh_index_daily"
-        )
-        raw = self._call_api(endpoint, symbol=lower_sym)
+        raw = self._call_api("index_zh_daily_sina", symbol=lower_sym)
         if raw.empty:
             return pd.DataFrame(columns=INDEX_DAILY_COLS)
 
         rows: list[dict[str, Any]] = []
         for rec in raw.to_dict(orient="records"):
-            td = parse_optional_date(first_present(rec, ("date", "日期")))
-            if td is None or td < start or td > end:
+            td = _trade_date(first_present(rec, ("date", "日期")))
+            if td < start or td > end:
                 continue
             rows.append(
                 {
@@ -531,18 +560,25 @@ class AKShareSource:
         df = pd.DataFrame(rows, columns=INDEX_DAILY_COLS)
         return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
 
-    def fetch_industry_map(self) -> pd.DataFrame:
+    def _industry_boards(self) -> pd.DataFrame:
         boards = self._call_api("stock_board_industry_name_em")
+        if not boards.empty and not {"板块名称", "板块代码"}.issubset(boards.columns):
+            raise QuantError(CFG_INVALID, "AKShare industry boards missing name or code")
+        return boards
+
+    def fetch_industry_map(self) -> pd.DataFrame:
+        boards = self._industry_boards()
         if boards.empty:
             return pd.DataFrame(columns=INDUSTRY_MAP_COLS)
 
-        name_col = "板块名称" if "板块名称" in boards.columns else boards.columns[0]
         rows: list[dict[str, Any]] = []
-        for board_name_raw in boards[name_col].tolist():
+        for board_name_raw, board_code in boards[["板块名称", "板块代码"]].itertuples(
+            index=False, name=None
+        ):
             board_name = str(board_name_raw).strip()
             if not board_name:
                 continue
-            cons = self._call_api("stock_board_industry_cons_em", symbol=board_name)
+            cons = self._call_api("stock_board_industry_cons_em", symbol=board_code)
             for instrument_id, _ in stock_rows(cons, self.name, "industry_map", "代码"):
                 rows.append(
                     {
@@ -612,22 +648,22 @@ class AKShareSource:
             return cal
 
         def _probe_industry_minimal() -> pd.DataFrame:
-            boards = self._call_api("stock_board_industry_name_em")
+            boards = self._industry_boards()
             if boards.empty:
                 return boards
-            name_col = "板块名称" if "板块名称" in boards.columns else boards.columns[0]
-            first_board = str(boards[name_col].iloc[0]).strip()
-            return self._call_api("stock_board_industry_cons_em", symbol=first_board)
+            return self._call_api("stock_board_industry_cons_em", symbol=boards["板块代码"].iloc[0])
 
         results["trade_cal"] = self._probe_one(_probe_trade_cal, require_non_empty=True)
         results["daily"] = self._probe_one(
-            lambda: self.fetch_daily_by_symbol("XSHG:600000", sample_date, sample_date)
+            lambda: self.fetch_daily_by_symbol("XSHG:600000", sample_date, sample_date),
+            require_non_empty=True,
         )
         results["dividend"] = self._probe_one(
             lambda: self._call_api("stock_fhps_em", date=f"{sample_date.year - 1}1231")
         )
         results["index_daily"] = self._probe_one(
-            lambda: self.fetch_index_daily("XSHG:000300", sample_start, sample_date)
+            lambda: self.fetch_index_daily("XSHG:000300", sample_start, sample_date),
+            require_non_empty=True,
         )
         results["industry_map"] = self._probe_one(_probe_industry_minimal)
         results["market_spot"] = self._probe_one(self.fetch_market_spot_snapshot)

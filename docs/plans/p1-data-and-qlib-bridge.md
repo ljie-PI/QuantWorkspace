@@ -403,8 +403,10 @@ quality:
 | 层级 | 执行时机 | 检查项 | 失败处理 |
 |---|---|---|---|
 | **Layer 1：单源全市场硬质检** | 每次 `sync`/`update` 后自动运行（DuckDB SQL，秒级） | ① `high >= max(open,close) >= min(open,close) >= low > 0`；② `volume_shares > 0` 时均价 `turnover_cny / volume_shares ∈ [low*0.99, high*1.01]`（抓单位换算错误）；③ 股票数相对前 5 交易日均值跌幅 `<= 5%`；④ 主键无重复；⑤ 除权日 `adj[t]/adj[t-1]` 与 `dividend` 理论乘数 `(prev_close * (1 + bonus_ratio)) / (prev_close - cash_div)` 偏差在容差内 | `blocker`：阻断当日数据标记为 `ready`，输出异常样本 CSV |
-| **Layer 2：盘后快照轻对账** | 每日 15:30 后 `qw data check --date <T>` | （QMT 来源已取消）按配置 `daily_verify`（默认 **AKShare 1 次全市场批量快照**）比对 Tushare 当日未复权 `close`（容差 `<= 0.01 CNY`）与 `turnover_cny`（`<= 0.1%` 或 `<= 1,000 CNY`）；源级不可用可回退，`DATA_QUALITY_BLOCKER` 不静默回退 | 差异行超阈值则告警并输出 `diff_report.csv`；盘前实盘风控据此决策 |
+| **Layer 2：盘后快照轻对账** | 每日 15:30 后 `qw data check --date <T>` | 按 `daily_verify`（默认 AKShare 全市场快照）比对规范 `daily` 的未复权 `close`（容差 `<= 0.01 CNY`）与 `turnover_cny`（`<= 0.1%` 或 `<= 1,000 CNY`）；覆盖率按当日全部规范标的计算（含北交所和零量标的），须达到 85% | 无有效快照或覆盖不足时 `WARN`、`verified=False`；合法重合行差异超阈值仍 `BLOCK` 并输出 `diff_report.csv`；`DATA_QUALITY_BLOCKER` 不静默回退 |
 | **Layer 3：异常标的按需复核** | 历史回填或触发异常跳变（单日后复权收益 `|r| > 25%` 且非无涨跌幅新股/北交所） | 仅针对异常标的调备源复核原价与相邻日复权比值 `adj[t]/adj[t-1]` | 生成人工复核报告 |
+
+AKShare 适配器使用 1.20.x 公开接口：交易日历和指数日线走新浪，日历只在 SDK 覆盖区间内补齐闭市日；个股未复权日线和行业成分走东财，行业成分按板块代码查询。每次东财 SDK 调用不做适配器重试；首次限流、断连或超时后，同一适配器实例后续东财调用快速失败，新浪调用不受影响。
 
 **质检结果落库与 `available_at` 规则（写入 `canonical/quality_log.parquet`）**：
 每次运行 Layer 1/2/3 均写入 `QualityLogRecord`：

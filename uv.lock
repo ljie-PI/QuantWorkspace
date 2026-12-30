@@ -2116,7 +2116,7 @@ viz = [
 
 [package.metadata]
 requires-dist = [
-    { name = "akshare", marker = "extra == 'sources'" },
+    { name = "akshare", marker = "extra == 'sources'", specifier = ">=1.20.98,<1.21" },
     { name = "clarabel", marker = "extra == 'optimize'" },
     { name = "cvxpy", marker = "extra == 'optimize'" },
     { name = "duckdb" },
