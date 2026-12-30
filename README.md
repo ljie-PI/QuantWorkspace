@@ -33,6 +33,14 @@ QuantWorkspace 与 Qlib 采用**上游单向文件契约解耦**：
 
 从运行 `qw` 的目录将 [`.env.example`](.env.example) 复制为 `.env`，只填写 `TUSHARE_TOKEN`；也可设置同名进程环境变量，非空环境变量优先。不要提交实际凭据。只有请求 Tushare 数据时才会读取凭据；请求通过 TLS 1.2+ 直连 `https://api.tushare.pro/`，不使用环境代理。
 
+## Phase 1 验证
+
+```bash
+uv run --no-project --no-env-file python scripts/validate_phase1.py --help
+```
+
+[Phase 1 验证指南](docs/phase1-validation.md)涵盖离线测试、隔离的在线验证与预演、只读可视化和独立 Qlib 读回。
+
 ## 文档导航
 
 - 领域词汇与核心不变量：[`CONTEXT.md`](CONTEXT.md)
@@ -46,4 +54,5 @@ QuantWorkspace 与 Qlib 采用**上游单向文件契约解耦**：
 
 ## 当前状态
 
-已完成架构重构与分阶段实施方案（v3.0），待按 `Phase 1 → Phase 4` 顺序落地可执行代码。
+Phase 1 已提供数据采集、质检、Qlib 导出和只读可视化入口；进入 Phase 2 前仍须满足
+[Phase 1.6 出口门禁](docs/plans/p1.6-data-hardening-readiness-and-viz.md#exit-gates)。
