@@ -3627,12 +3627,13 @@ def test_export_qlib_benchmarks_export_exclusion_and_pruning(tmp_path: Path) -> 
     assert float(f300[0]) == 1.0
     assert math.isnan(float(chg300[0]))
     assert abs(float(chg300[1]) - (3525.0 / 3500.0 - 1.0)) < 1e-6
-    # Gap at idx 3 is NaN across all fields; idx 4 change uses idx 2 (previous valid close!)
+    # A missing open session cannot turn a multi-day move into a one-day return.
     assert math.isnan(float(c300[3]))
     assert math.isnan(float(f300[3]))
     assert math.isnan(float(chg300[3]))
     assert float(f300[4]) == 1.0
-    assert abs(float(chg300[4]) - (3600.0 / 3550.0 - 1.0)) < 1e-6
+    assert math.isnan(float(chg300[4]))
+    assert abs(float(chg300[5]) - (3625.0 / 3600.0 - 1.0)) < 1e-6
 
     # Pure NumPy readback on SZ399001 (start_idx == 5)
     s399, c399 = read_qlib_bin(out_dir / "features" / "sz399001" / "close.day.bin")

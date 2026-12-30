@@ -135,7 +135,12 @@ def parse_optional_date(val: Any) -> date | None:
 
 def parse_required_date(val: Any, *, field: str) -> date:
     """Parse a required date value, raising ``QuantError(CFG_INVALID)`` if missing."""
-    parsed = parse_optional_date(val)
+    try:
+        parsed = parse_optional_date(val)
+    except (TypeError, ValueError, OverflowError):
+        raise QuantError(
+            CFG_INVALID, f"invalid required date for field {field!r}", details={"field": field}
+        ) from None
     if parsed is None:
         raise QuantError(
             code=CFG_INVALID,
@@ -154,7 +159,14 @@ def to_optional_float(val: Any) -> float | None:
 
 def require_float(val: Any, *, field: str) -> float:
     """Convert a required numeric field to float or raise ``QuantError(CFG_INVALID)``."""
-    parsed = to_optional_float(val)
+    try:
+        parsed = to_optional_float(val)
+    except (TypeError, ValueError, OverflowError):
+        raise QuantError(
+            CFG_INVALID,
+            f"invalid required numeric value for field {field!r}",
+            details={"field": field},
+        ) from None
     if parsed is None:
         raise QuantError(
             code=CFG_INVALID,

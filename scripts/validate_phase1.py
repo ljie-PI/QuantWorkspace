@@ -293,6 +293,7 @@ def online(args: argparse.Namespace) -> int:
     result = 1
     try:
         env.update({key: str(output / name) for key, name in STORAGE_ENV.items()})
+        env["QUANT_PHASE1_RUN_DIR"] = str(output / "data_store")
         if args.audit_t600018:
             from qw._phase1_identity import SCOPE_FILE, scope_intent
 

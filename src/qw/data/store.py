@@ -81,9 +81,7 @@ _MARKET_OBSERVED_TRADE_DATE_DATASETS: tuple[str, ...] = (
 _DAY_ONLY_MARKET_DATASETS: frozenset[str] = frozenset(
     {"daily_basic", "index_daily", "stk_limit", "suspend"}
 )
-_NO_GENERATION_DATASETS: frozenset[str] = frozenset(
-    {"stock_basic", "namechange", "industry_map"}
-)
+_NO_GENERATION_DATASETS: frozenset[str] = frozenset({"namechange", "industry_map"})
 _NON_WRITABLE_CANONICAL_DATASETS: frozenset[str] = frozenset(
     {"quality_log", "revisions_log", "canonical_generations"}
 )
@@ -2495,18 +2493,52 @@ class DataStore:
                     dates_by_inst[inst_str].add(d)
         return dates_by_inst
 
-    def _checked_market_dates_after_unlocked(self, day: date) -> set[date]:
-        path = self.canonical_path("quality_log")
-        if not path.is_file():
+    def _market_calendar_gap_dependents_unlocked(
+        self, changed_days: set[date], cal_states: dict[date, str]
+    ) -> set[date]:
+        daily = [str(path) for path in self.canonical_files("daily")]
+        if not changed_days or not daily:
             return set()
-        evidence = _quality_log_arrow_to_df(_read_parquet_strict(path, dataset="quality_log"))
-        return {
-            td
-            for value in evidence.loc[
-                (evidence["scope"] == "market") & (evidence["layer"] == "layer1"), "trade_date"
-            ]
-            if (td := _coerce_optional_date(value)) is not None and td > day
-        }
+        closed = [day for day, state in cal_states.items() if state == "closed"]
+        events = [str(path) for path in self.canonical_files("dividend")]
+        with duckdb.connect() as con:
+            con.execute(
+                f"""
+                CREATE TEMP TABLE affected_edges AS
+                WITH traded AS (
+                    SELECT instrument_id, trade_date,
+                           LEAD(trade_date) OVER (
+                               PARTITION BY instrument_id ORDER BY trade_date
+                           ) AS next_traded
+                    FROM read_parquet(?)
+                    WHERE ({TRADED_DAILY_BAR_SQL})
+                      AND trade_date NOT IN (SELECT UNNEST(?::DATE[]))
+                )
+                SELECT t.instrument_id, d.day, t.next_traded
+                FROM traded t JOIN UNNEST(?::DATE[]) d(day)
+                  ON t.trade_date <= d.day AND (t.next_traded IS NULL OR t.next_traded > d.day)
+                """,
+                [daily, closed, sorted(changed_days)],
+            )
+            bumped = {
+                day
+                for (day,) in con.execute(
+                    "SELECT DISTINCT next_traded FROM affected_edges WHERE next_traded IS NOT NULL"
+                ).fetchall()
+            }
+            if events:
+                bumped.update(
+                    day
+                    for (day,) in con.execute(
+                        """
+                    SELECT DISTINCT e.ex_date FROM read_parquet(?) e JOIN affected_edges t
+                      ON e.instrument_id = t.instrument_id AND e.ex_date > t.day
+                     AND (t.next_traded IS NULL OR e.ex_date <= t.next_traded)
+                    """,
+                        [events],
+                    ).fetchall()
+                )
+        return bumped
 
     def _market_transition_dependents_unlocked(
         self, changed_by_inst: dict[str, set[date]], *, dividend_changed: bool = False
@@ -2519,6 +2551,9 @@ class DataStore:
             columns=["instrument_id", "trade_date"],
         )
         events = [str(path) for path in self.canonical_files("dividend")]
+        closed = [
+            d for d, state in self._read_trade_cal_states_unlocked().items() if state == "closed"
+        ]
         with duckdb.connect() as con:
             con.register("changed_rows", changes)
             con.execute(
@@ -2534,6 +2569,7 @@ class DataStore:
                     WHERE ({TRADED_DAILY_BAR_SQL})
                       AND trade_date >= (SELECT MIN(trade_date) FROM changes)
                       AND instrument_id IN (SELECT instrument_id FROM changes)
+                      AND trade_date NOT IN (SELECT UNNEST(?::DATE[]))
                 )
                 SELECT c.*, t.trade_date AS next_traded
                 FROM changes c ASOF LEFT JOIN traded t
@@ -2543,7 +2579,7 @@ class DataStore:
                     WHERE a.instrument_id = c.instrument_id AND a.trade_date = c.trade_date
                 )
                 """,
-                [daily, dividend_changed],
+                [daily, closed, dividend_changed],
             )
             bumped = {
                 day
@@ -2580,12 +2616,37 @@ class DataStore:
         if spec.name == "financial_pit":
             return {("financial_pit", _FINANCIAL_GENERATION_KEY)}
 
+        if spec.name == "stock_basic":
+            dates = self._read_daily_distinct_counts_unlocked()
+            return {
+                ("market", d.isoformat())
+                for old, new in changed_rows
+                if old is None or old["list_date"] != new["list_date"]
+                for row in (old, new)
+                if row is not None
+                and (d := _coerce_optional_date(row["list_date"])) in dates
+                and d is not None
+            }
+
         if spec.name in _DAY_ONLY_MARKET_DATASETS:
             day_only_dates: set[date] = set()
             for _, new_row in changed_rows:
                 d = _coerce_optional_date(new_row.get("trade_date"))
                 if d is not None:
                     day_only_dates.add(d)
+            if spec.name == "suspend":
+                changed = {
+                    (str(row["instrument_id"]), _coerce_optional_date(row["trade_date"]))
+                    for _, row in changed_rows
+                }
+                gap_events: dict[str, set[date]] = {}
+                for path in self.canonical_files("dividend"):
+                    events = pq.read_table(path, columns=["instrument_id", "ex_date"])
+                    for row in events.to_pylist():
+                        inst, day = row["instrument_id"], row["ex_date"]
+                        if day is not None and (inst, day) in changed:
+                            gap_events.setdefault(inst, set()).add(day)
+                day_only_dates.update(self._market_transition_dependents_unlocked(gap_events))
             return {("market", d.isoformat()) for d in day_only_dates}
 
         if spec.name == "dividend":
@@ -2624,14 +2685,20 @@ class DataStore:
                     post_in = _trailing_five_coverage_inputs(t, post_cal, daily_counts)
                     if pre_in != post_in:
                         bumped.add(t)
+
+                def gap_open(d: date, states: dict[date, str]) -> bool:
+                    return states.get(d) == "open" or (
+                        d in daily_counts and states.get(d) != "closed"
+                    )
+
                 gap_days = {
-                    d
-                    for d in effective_changed
-                    if d not in daily_counts
-                    and (pre_cal.get(d) == "open") != (post_cal.get(d) == "open")
+                    d for d in effective_changed if gap_open(d, pre_cal) != gap_open(d, post_cal)
                 }
                 if gap_days:
-                    bumped.update(self._checked_market_dates_after_unlocked(min(gap_days)))
+                    for states in (pre_cal, post_cal):
+                        bumped.update(
+                            self._market_calendar_gap_dependents_unlocked(gap_days, states)
+                        )
             return {("market", d.isoformat()) for d in bumped}
 
         if spec.name in ("daily", "adj_factor"):
@@ -2668,67 +2735,23 @@ class DataStore:
                     window_dates = {x for x, _ in pre_in} | {x for x, _ in post_in}
                     if pre_in != post_in or (changed_dates & window_dates):
                         bumped.add(t)
-                bumped.update(self._market_transition_dependents_unlocked(changed_by_inst))
+                affected = {
+                    inst: open_changes
+                    for inst, dates in changed_by_inst.items()
+                    if (open_changes := {d for d in dates if cal_states.get(d) != "closed"})
+                }
+                bumped.update(self._market_transition_dependents_unlocked(affected))
 
                 if spec.name == "daily":
                     new_gap_days = {
                         d
                         for d in pre_daily.keys() ^ post_daily.keys()
-                        if cal_states.get(d) != "open"
+                        if cal_states.get(d) not in {"open", "closed"}
                     }
                     if new_gap_days:
-                        bumped.update(self._checked_market_dates_after_unlocked(min(new_gap_days)))
-                else:
-                    old_factors = [str(path) for path in self.canonical_files("adj_factor")]
-                    with duckdb.connect() as con:
-                        earliest = (
-                            con.execute(
-                                "SELECT MIN(trade_date) FROM read_parquet(?)", [old_factors]
-                            ).fetchall()[0][0]
-                            if old_factors
-                            else None
-                        )
-                    if earliest is None or min_d < earliest:
                         bumped.update(
-                            d
-                            for d in self._checked_market_dates_after_unlocked(min_d)
-                            if earliest is None or d < earliest
+                            self._market_calendar_gap_dependents_unlocked(new_gap_days, cal_states)
                         )
-
-            # Independent nearest-earlier-record ex-dividend fanout (no is_open/vol/value filter)
-            if changed_by_inst:
-                div_events: list[tuple[str, date]] = []
-                for path in self.canonical_files("dividend"):
-                    tbl = pq.read_table(path, columns=["instrument_id", "ex_date"])
-                    for inst_val, ex_val in zip(
-                        tbl.column("instrument_id").to_pylist(),
-                        tbl.column("ex_date").to_pylist(),
-                        strict=True,
-                    ):
-                        if inst_val is None:
-                            continue
-                        inst_str = str(inst_val)
-                        inst_changed = changed_by_inst.get(inst_str)
-                        if not inst_changed:
-                            continue
-                        ex_d = _coerce_optional_date(ex_val)
-                        if ex_d is not None and ex_d > min(inst_changed):
-                            div_events.append((inst_str, ex_d))
-                if div_events:
-                    matched_insts = {inst for inst, _ in div_events}
-                    pre_dates_by_inst = self._read_dataset_dates_by_instrument_unlocked(
-                        spec.name, matched_insts
-                    )
-                    for inst_str, ex_d in div_events:
-                        inst_changed = changed_by_inst[inst_str]
-                        pre_dates = pre_dates_by_inst[inst_str]
-                        post_dates = pre_dates | inst_changed
-                        pre_nearest = max((x for x in pre_dates if x < ex_d), default=None)
-                        post_nearest = max((x for x in post_dates if x < ex_d), default=None)
-                        if post_nearest != pre_nearest or (
-                            pre_nearest is not None and pre_nearest in inst_changed
-                        ):
-                            bumped.add(ex_d)
 
             return {("market", d.isoformat()) for d in bumped}
 

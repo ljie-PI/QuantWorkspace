@@ -15,6 +15,7 @@ from typing import Any, Final, NamedTuple
 import numpy as np
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from qw._phase1_identity import FINANCIAL_INSTRUMENT
 from qw.core.calendar import TradingCalendar
 from qw.core.config import SourcesConfig
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
@@ -34,7 +35,7 @@ from qw.data._stock_identity import (
     require_identity_coverage,
     require_market_dependencies,
 )
-from qw.data.adjust import compute_pit_adjusted_bars
+from qw.data.adjust import _compute_pit_adjusted_bars, compute_pit_adjusted_bars
 from qw.data.qlib_financial_export import (
     FinancialSeriesMetadata,
     PreparedFinancialExport,
@@ -211,8 +212,8 @@ QLIB_BENCHMARK_FIELD_DEFINITIONS: Final[dict[str, dict[str, str]]] = {
         "unit": "decimal return",
         "adjustment": "unadjusted",
         "formula": (
-            "close / prev_valid_close - 1 across consecutive valid index bars in export range "
-            "(first valid bar is NaN)"
+            "close / previous_open_session_close - 1 within export range "
+            "(NaN on first valid bar and after a missing open session)"
         ),
     },
 }
@@ -491,7 +492,7 @@ def _load_prev_valid_tr_close_before_start(
     if not instrument_ids or resolved_start <= date.min:
         return {}
     prior_cutoff = resolved_start - timedelta(days=1)
-    prior_bars = compute_pit_adjusted_bars(
+    prior_bars = _compute_pit_adjusted_bars(
         store,
         decision_date=prior_cutoff,
         instrument_ids=instrument_ids,
@@ -714,6 +715,11 @@ def _export_qlib_unlocked(
     else:
         with canonical_read_guard(store.root):
             cal = TradingCalendar.from_parquet(store.canonical_path("trade_cal"))
+    if scope := modern_scope(store.root):
+        approved_start = date.fromisoformat(str(scope["market_start"]))
+        if start is not None and start < approved_start:
+            block_identity_coverage(store.root, reason="export precedes the approved market window")
+        start = approved_start if start is None else start
     resolved_start, resolved_end = _resolve_date_bounds(store, start=start, end=end)
     cal_dates = cal.range(resolved_start, resolved_end)
     if not cal_dates:
@@ -773,10 +779,16 @@ def _export_qlib_unlocked(
             readiness.require_export(
                 ExportReadiness(
                     financial_as_of=resolved_end,
-                    require_qa_passed=require_qa_passed,
+                    require_qa_passed=identity_evidence is not None or require_qa_passed,
                 )
             )
-
+    if identity_evidence is not None and (
+        prepared_financial is None
+        or not prepared_financial.has_visible_instrument(FINANCIAL_INSTRUMENT)
+    ):
+        block_identity_coverage(
+            store.root, reason=f"missing visible financial PIT for {FINANCIAL_INSTRUMENT}"
+        )
     # Load PIT-safe data strictly <= resolved_end
     adj_bars = compute_pit_adjusted_bars(
         store,
@@ -898,6 +910,13 @@ def _export_qlib_unlocked(
             index_id = str(rec["index_id"])
             row_dict = {str(k): v for k, v in rec.items()}
             index_bars_by_id.setdefault(index_id, []).append((date_to_idx[td_idx], row_dict))
+
+    if identity_evidence is not None and (
+        {idx for idx, _ in index_bars_by_id.get("XSHG:000300", ())} != set(range(len(cal_dates)))
+    ):
+        block_identity_coverage(
+            store.root, reason="benchmark XSHG:000300 does not cover every export day"
+        )
 
     index_symbol_map: dict[str, tuple[str, str]] = {
         index_id: to_qlib_symbol(index_id) for index_id in index_bars_by_id
@@ -1103,6 +1122,7 @@ def _export_qlib_unlocked(
             fld: np.full(span_len, np.nan, dtype="<f4") for fld in QLIB_BENCHMARK_FIELDS
         }
         prev_valid_close: float | None = None
+        prev_calendar_index: int | None = None
 
         for cal_idx, bar in indexed_idx_rows:
             pos = cal_idx - start_idx
@@ -1122,9 +1142,14 @@ def _export_qlib_unlocked(
             idx_arrays["low"][pos] = np.float32(l_val)
             idx_arrays["close"][pos] = np.float32(c_val)
             idx_arrays["factor"][pos] = np.float32(1.0)
-            if prev_valid_close is not None and prev_valid_close > 0.0:
+            if (
+                prev_valid_close is not None
+                and prev_valid_close > 0.0
+                and prev_calendar_index == cal_idx - 1
+            ):
                 idx_arrays["change"][pos] = np.float32(c_val / prev_valid_close - 1.0)
             prev_valid_close = c_val
+            prev_calendar_index = cal_idx
 
         bench_feat_dir = _ensure_exact_lowercase_dir(features_root, lower_idx)
         for fld in QLIB_BENCHMARK_FIELDS:

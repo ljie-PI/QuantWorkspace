@@ -22,6 +22,7 @@ from qw.data._pit_helpers import (
     validate_date,
 )
 from qw.data._stock_identity import (
+    block_identity_coverage,
     modern_scope,
     require_identity_coverage,
     require_market_dependencies,
@@ -150,6 +151,29 @@ def compute_pit_adjusted_bars(
     Any modification to ``daily`` or ``adj_factor`` rows with ``trade_date > decision_date``
     cannot affect the returned DataFrame.
     """
+    require_identity_coverage(store.root, start_date, decision_date)
+    if scope := modern_scope(store.root):
+        approved = date.fromisoformat(str(scope["market_start"]))
+        if start_date is not None and start_date < approved:
+            block_identity_coverage(
+                store.root, reason="adjustment precedes the approved market window"
+            )
+        start_date = approved if start_date is None else start_date
+    return _compute_pit_adjusted_bars(
+        store,
+        decision_date,
+        start_date=start_date,
+        instrument_ids=instrument_ids,
+    )
+
+
+def _compute_pit_adjusted_bars(
+    store: DataStore,
+    decision_date: date,
+    *,
+    start_date: date | None = None,
+    instrument_ids: Sequence[str] | None = None,
+) -> pd.DataFrame:
     require_identity_coverage(store.root, start_date, decision_date)
     validate_date(decision_date, label="decision_date")
     if start_date is not None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -11,7 +13,7 @@ from typing import Literal, cast
 
 import pandas as pd
 
-from qw._phase1_identity import MODERN_POLICY
+from qw._phase1_identity import FINANCIAL_INSTRUMENT, MODERN_POLICY
 from qw.core.config import DatasetRouteConfig, SourcesConfig
 from qw.core.errors import (
     CFG_INVALID,
@@ -26,6 +28,7 @@ from qw.data._canonical_io import store_workflow
 from qw.data._stock_identity import (
     block_identity_coverage,
     load_identity_scope,
+    modern_scope,
     require_identity_coverage,
 )
 from qw.data.sources.base import DataSource, FinancialPitDataSource
@@ -376,6 +379,8 @@ class DataSyncer:
 
     def _resolve_financial_mode(self) -> Literal["vip", "by_symbol"]:
         _route, adapter = self._require_financial_route_and_adapter()
+        if modern_scope(self.store.root) is not None:
+            return "by_symbol"
         financial_adapter = cast(FinancialPitDataSource, adapter)
         mode = financial_adapter.resolve_financial_batch_mode()
         if mode not in ("vip", "by_symbol"):
@@ -454,7 +459,21 @@ class DataSyncer:
             validated_financial_route, _adapter = (
                 self._require_financial_route_and_adapter()
             )
-        if resume and self.store.is_checkpoint_completed(dataset, checkpoint_key):
+        scope = modern_scope(self.store.root)
+        scope_note = None
+        if scope is not None:
+            scope_note = (
+                "phase1-scope:"
+                + hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+            )
+        checkpoint = self.store.get_checkpoint(dataset, checkpoint_key) if resume else None
+        if (
+            checkpoint is not None
+            and checkpoint.status == "completed"
+            and (scope_note is None or checkpoint.note == scope_note)
+        ):
+            if scope is not None:
+                require_identity_coverage(self.store.root)
             return SyncStepResult(
                 dataset=dataset,
                 checkpoint_key=checkpoint_key,
@@ -591,6 +610,7 @@ class DataSyncer:
                 status="completed",
                 source=succeeded_source,
                 row_count=net_row_count,
+                note=scope_note,
             )
             return SyncStepResult(
                 dataset=dataset,
@@ -746,7 +766,15 @@ class DataSyncer:
                 idx_key = f"{idx_id}:{checkpoint_key}"
 
                 def _fetch_index(src: DataSource, iid: str = idx_id) -> pd.DataFrame:
-                    return src.fetch_index_daily(iid, start, end)
+                    rows = src.fetch_index_daily(iid, start, end)
+                    if src.name == "akshare":
+                        states = self._read_trade_cal_status() or {}
+                        expected = {
+                            d for d, opened in states.items() if opened and start <= d <= end
+                        }
+                        if expected - set(rows["trade_date"]):
+                            raise QuantError(CFG_INVALID, "missing canonical open index sessions")
+                    return rows
 
                 idx_step = self._run_routed_step(
                     dataset="index_daily",
@@ -1268,6 +1296,8 @@ class DataSyncer:
     ) -> Literal["vip", "by_symbol"] | None:
         if current_mode is not None:
             return current_mode
+        if modern_scope(self.store.root) is not None:
+            return "by_symbol" if _FINANCIAL_DATASET in target_datasets else None
         if datasets is None:
             if self.sources_config.datasets.get(_FINANCIAL_DATASET) is None:
                 return None
@@ -1299,6 +1329,14 @@ class DataSyncer:
                 )
             self._validated_sources_config()
             normalized_instruments = self._normalize_instruments(instruments)
+            if (
+                scope is not None
+                and _FINANCIAL_DATASET in (datasets or ())
+                and normalized_instruments != [FINANCIAL_INSTRUMENT]
+            ):
+                block_identity_coverage(
+                    self.store.root, reason="modern financial update requires approved instrument"
+                )
             default_update: list[str] = list(_BY_DATE_DATASETS) + ["dividend", "index_daily"]
             if refresh_metadata:
                 default_update = ["trade_cal", *_STATIC_DATASETS, *default_update]

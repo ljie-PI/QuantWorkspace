@@ -38,6 +38,89 @@ def test_dotenv_parses_only_literal_tushare_assignment(
     assert not marker.exists()
 
 
+def test_invalid_vendor_field_does_not_expose_a_dotenv_resolved_fixture_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixture_token = "fixture-vendor-credential-value"
+    dotenv = tmp_path / "test.local"
+    dotenv.write_text(f"TUSHARE_TOKEN={fixture_token}\n", encoding="utf-8")
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    monkeypatch.setattr(
+        tushare,
+        "_TushareHttpsClient",
+        lambda _token: SimpleNamespace(
+            daily=lambda **_: pd.DataFrame(
+                [
+                    {
+                        "ts_code": "600000.SH",
+                        "trade_date": "20261229",
+                        "open": fixture_token,
+                        "high": 11.0,
+                        "low": 9.0,
+                        "close": 10.0,
+                        "pre_close": 10.0,
+                        "vol": 20.0,
+                        "amount": 20.0,
+                    }
+                ]
+            )
+        ),
+    )
+    with pytest.raises(QuantError, match="invalid required numeric") as raised:
+        TushareSource(env_file=dotenv).fetch_daily_by_date(date(2026, 12, 29))
+    assert fixture_token not in str(raised.value)
+    assert fixture_token not in str(raised.value.details)
+    assert raised.value.details["field"] == "open"
+    from qw.data.store import DataStore
+
+    canonical = tmp_path / "store"
+    runs = tmp_path / "runs"
+    store = DataStore(canonical)
+    day = date(2026, 12, 29)
+    store.write_canonical(
+        "trade_cal",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": day,
+                    "exchange": "XSHG",
+                    "is_open": True,
+                }
+            ]
+        ),
+    )
+    assert (
+        main(
+            [
+                "data",
+                "sync",
+                "--datasets",
+                "daily",
+                "--start",
+                day.isoformat(),
+                "--end",
+                day.isoformat(),
+                "--data-dir",
+                str(canonical),
+                "--runs-dir",
+                str(runs),
+            ],
+            source_factory=lambda *_: {"tushare": TushareSource(env_file=dotenv)},
+        )
+        == 1
+    )
+    stream = capsys.readouterr()
+    assert fixture_token not in stream.out + stream.err
+    checkpoint = store.get_checkpoint("daily", day.isoformat())
+    assert checkpoint is not None and checkpoint.status == "failed"
+    assert fixture_token not in (checkpoint.note or "")
+    meta = list(runs.glob("*/run_meta.json"))
+    assert len(meta) == 1 and fixture_token not in meta[0].read_text(encoding="utf-8")
+    assert store.read_canonical("daily").empty
+
+
 def test_nonempty_process_value_wins_without_reading_dotenv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -150,3 +233,18 @@ def test_local_checks_and_non_cli_adapters_do_not_read_dotenv(
     with pytest.raises(QuantError) as exc:
         TushareSource().fetch_trade_cal(date(2026, 3, 23), date(2026, 3, 23))
     assert exc.value.code == SOURCE_AUTH_FAILED
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory", "oversized"])
+def test_dotenv_only_reads_small_regular_files(tmp_path: Path, kind: str) -> None:
+    path = tmp_path / "synthetic.env"
+    if kind == "symlink":
+        target = tmp_path / "valid.local"
+        target.write_text("TUSHARE_TOKEN=fixture-token-only\n", encoding="utf-8")
+        path.symlink_to(target)
+    elif kind == "directory":
+        path.mkdir()
+    else:
+        path.write_text("TUSHARE_TOKEN=fixture-token-only\n" + "#" * 65536, encoding="utf-8")
+    with pytest.raises(TushareTokenError, match="regular dotenv file|exceeds 64 KiB"):
+        resolve_tushare_token({}, env_file=path)

@@ -121,6 +121,9 @@ class PreparedFinancialExport:
     def has_exportable_records(self) -> bool:
         return self.instrument_count > 0 and self.series_count > 0
 
+    def has_visible_instrument(self, instrument_id: str) -> bool:
+        return instrument_id in self._serialized_by_inst
+
 
 class _DedupCandidate(NamedTuple):
     update_flag: int

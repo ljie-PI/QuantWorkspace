@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import re
 from collections import Counter
@@ -17,6 +19,7 @@ import pandas as pd
 
 from qw._phase1_identity import MODERN_POLICY, MODERN_START, SCOPE_FILE, scope_intent
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
+from qw.core.models import classify_stock_symbol, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data.sources._common import B_SHARE_CODE_RE
 
@@ -29,6 +32,7 @@ CURRENT_ID = "XSHG:600018"
 EVENT_LEGACY_CODE = "T00018.SH"
 UNLISTED_NAMECHANGE_CODE = "X19363.SH"
 _REJECTION_SAMPLE_LIMIT = 12
+_ROW_DISPOSITIONS = {"quarantined", "excluded_b_share", "excluded", "clipped"}
 AUDIT_DIR = "stock_identity_audit"
 CURRENT_OFFICIAL_LISTING_DATE = "2006-10-26"
 _COUNTERS = (
@@ -240,18 +244,34 @@ def record_modern_rows(
 ) -> None:
     if not events:
         return
-    path = root / AUDIT_DIR / "rows" / f"{uuid4().hex}.json"
     if token and any(token in str(event["raw_row"]) for event in events):
-        raise _blocked("refused possible credential in stock identity row", path)
+        raise _blocked("refused possible credential in stock identity row", root / AUDIT_DIR)
+    scope = modern_scope(root)
+    normalized = []
+    for event in events:
+        code = event.get("raw_code", event["raw_row"].get("ts_code"))
+        raw_code, reason = _safe_rejected_code(code, token)
+        if reason != "unapproved_code" or event["disposition"] not in _ROW_DISPOSITIONS:
+            raise _blocked("invalid identity evidence disposition or raw code", root / AUDIT_DIR)
+        normalized.append({**event, "raw_code": raw_code})
+    payload = {
+        "scope": scope,
+        "provider": provider,
+        "endpoint": endpoint,
+        "page_offset": page_offset,
+        "events": normalized,
+    }
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    path = root / AUDIT_DIR / "rows" / f"{digest}.json"
+    prior = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if prior and any(prior.get(key) != value for key, value in payload.items()):
+        raise _blocked("conflicting replay of stock identity evidence", path)
     _persist_json(
         path,
         {
-            "scope": modern_scope(root),
-            "provider": provider,
-            "endpoint": endpoint,
-            "captured_at": datetime.now(SHANGHAI_TZ).isoformat(),
-            "page_offset": page_offset,
-            "events": events,
+            **payload,
+            "captured_at": prior.get("captured_at") or datetime.now(SHANGHAI_TZ).isoformat(),
+            "observations": prior.get("observations", 0) + 1,
         },
     )
 
@@ -267,15 +287,30 @@ def manifest_identity_evidence(root: Path) -> dict[str, Any] | None:
     for path in (*audit_paths, *row_paths):
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
+            if report["scope"] != scope:
+                raise ValueError("foreign identity scope")
+            observations = report.get("observations", 1)
+            if type(observations) is not int or observations < 1:
+                raise ValueError("invalid observation count")
             for entry in report.get("quarantine", ()):
                 code = entry["raw_code"]
+                if code != LEGACY_CODE or not _ready_stock_report(report, scope):
+                    raise ValueError("invalid identity quarantine report")
                 counts[code] = counts.get(code, 0) + 1
             for entry in report.get("events", ()):
+                raw = entry["raw_row"]
+                code = entry.get("raw_code", raw.get("ts_code", raw.get("code", raw.get("代码"))))
+                safe_code, reason = _safe_rejected_code(code, None)
+                if reason != "unapproved_code" or entry["disposition"] not in _ROW_DISPOSITIONS:
+                    raise ValueError("invalid identity event")
                 if entry["disposition"] == "quarantined":
-                    code = entry["raw_row"]["ts_code"]
-                    counts[code] = counts.get(code, 0) + 1
+                    if safe_code not in {EVENT_LEGACY_CODE, UNLISTED_NAMECHANGE_CODE}:
+                        raise ValueError("unexpected identity quarantine code")
+                    counts[safe_code] = counts.get(safe_code, 0) + observations
                 elif entry["disposition"] == "excluded_b_share":
-                    excluded_b_shares[report["endpoint"]] += 1
+                    if not B_SHARE_CODE_RE.fullmatch(safe_code):
+                        raise ValueError("unexpected B-share exclusion code")
+                    excluded_b_shares[report["endpoint"]] += observations
         except (OSError, KeyError, TypeError, ValueError):
             raise _blocked("unreadable modern identity audit", path) from None
     return {
@@ -301,7 +336,7 @@ def _safe_rejected_code(value: Any, token: str | None) -> tuple[str, str]:
 
 
 def _reject_stock_codes(
-    root: Path,
+    root: Path | None,
     endpoint: str,
     values: Sequence[Any],
     *,
@@ -309,15 +344,25 @@ def _reject_stock_codes(
     page_offset: int | None,
 ) -> NoReturn:
     counts = Counter(_safe_rejected_code(value, token) for value in values)
+    if root is None:
+        raise QuantError(
+            CFG_INVALID,
+            f"unapproved stock code returned by {endpoint}: {len(values)} row(s)",
+            details={"endpoint": endpoint, "total_rejected": len(values)},
+        )
     samples = [
         {"raw_code": code, "reason": reason, "count": count}
         for (code, reason), count in list(counts.items())[:_REJECTION_SAMPLE_LIMIT]
     ]
-    path = root / AUDIT_DIR / "rejections" / f"{uuid4().hex}.json"
+    scope = modern_scope(root)
+    evidence_dir = (
+        root / AUDIT_DIR / "rejections" if scope is not None else root / "source_rejections"
+    )
+    path = evidence_dir / f"{uuid4().hex}.json"
     _persist_json(
         path,
         {
-            "scope": modern_scope(root),
+            "scope": scope,
             "provider": "tushare",
             "endpoint": endpoint,
             "captured_at": datetime.now(SHANGHAI_TZ).isoformat(),
@@ -341,6 +386,29 @@ def _reject_stock_codes(
             "report_uri": str(path),
         },
     )
+
+
+def validate_source_stock_codes(
+    root: Path | None,
+    endpoint: str,
+    frame: pd.DataFrame,
+    *,
+    token: str | None,
+    page_offset: int | None,
+) -> None:
+    if frame.empty or endpoint.removesuffix("_vip") not in {*_SOURCE_AXES, "stock_basic"}:
+        return
+    if "ts_code" not in frame.columns:
+        raise QuantError(CFG_INVALID, f"{endpoint} omitted its security identifiers")
+    rejected = []
+    for raw in frame["ts_code"]:
+        if isinstance(raw, str) and re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", raw):
+            mic, symbol = normalize_instrument_id(raw).split(":")
+            if classify_stock_symbol(symbol, exchange=mic) is not None:
+                continue
+        rejected.append(raw)
+    if rejected:
+        _reject_stock_codes(root, endpoint, rejected, token=token, page_offset=page_offset)
 
 
 def modern_source_rows(
@@ -498,6 +566,8 @@ def require_market_dependencies(
     scope = modern_scope(store.root)
     if scope is None:
         return
+    from qw.data.quality import market_adj_ratio_matches
+
     require_identity_coverage(store.root, start, end)
     approved_start = date.fromisoformat(str(scope["market_start"]))
     if end < approved_start:
@@ -542,6 +612,7 @@ def require_market_dependencies(
         day
         for day, row in bars.items()
         if day < start
+        and day in days
         and day not in suspended_dates
         and pd.notna(row["volume_shares"])
         and row["volume_shares"] > 0
@@ -581,12 +652,15 @@ def require_market_dependencies(
                     store.root, reason=f"missing modern 600018 predecessor for {day}"
                 )
             pre = bar["pre_close"]
-            if pd.notna(pre) and pre > 0 and day not in ex_dates:
-                previous = bars[last_active]["close"]
-                if pd.isna(previous) or abs(pre - previous) > 0.000001:
-                    block_identity_coverage(
-                        store.root, reason=f"unexplained 600018 pre-close on {day}"
-                    )
+            previous = bars[last_active]["close"]
+            if not all(pd.notna(v) and math.isfinite(v) and v > 0 for v in (pre, previous)):
+                block_identity_coverage(store.root, reason=f"invalid 600018 price anchor on {day}")
+            if not market_adj_ratio_matches(
+                adj[day] / adj[last_active], previous / pre, ordinary=day not in ex_dates
+            ):
+                block_identity_coverage(
+                    store.root, reason=f"unexplained 600018 transition on {day}"
+                )
         last_active = day
 
 

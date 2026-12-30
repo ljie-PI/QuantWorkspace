@@ -102,7 +102,7 @@ def normalize_instrument_id(raw: str) -> str:
         prefix, code = match.group(1), match.group(2)
         return f"{_EXCHANGE_ALIAS_TO_MIC[prefix]}:{code}"
 
-    raise ValueError(f"invalid instrument_id: {raw!r}")
+    raise ValueError("invalid instrument_id format")
 
 
 InstrumentId = Annotated[str, AfterValidator(normalize_instrument_id)]
@@ -229,6 +229,7 @@ class _QualitySummaryBase(BaseModel):
 class QualityReport(_QualitySummaryBase):
     checks: list[QualityCheckItem]
     report_uri: str | None = None
+    verified: bool | None = None
 
 
 class QualityLogRecord(_QualitySummaryBase):

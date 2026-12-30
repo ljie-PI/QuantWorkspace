@@ -647,6 +647,134 @@ def test_modern_identity_keeps_old_windows_and_pre_policy_qa_blocked(
     )
     assert build_universe(store, start)["instrument_id"].tolist() == ["XSHG:600018"]
     assert compute_pit_adjusted_bars(store, start, start_date=start)["tr_close"].tolist() == [10.0]
+    assert compute_pit_adjusted_bars(store, start)["trade_date"].tolist() == [start]
+    scoped_bar = _make_daily_df(start, ["XSHG:600018"])
+    store.write_canonical("daily", scoped_bar.assign(pre_close=9.99))
+    assert not compute_pit_adjusted_bars(store, start).empty
+    store.write_canonical("daily", scoped_bar.assign(pre_close=9.9899))
+    with pytest.raises(QuantError, match="unexplained 600018 transition"):
+        compute_pit_adjusted_bars(store, start)
+    store.write_canonical("daily", scoped_bar)
+    readiness = DataReadiness(store)
+    readiness.check(start, layer="1").require_ready()
+    out = tmp_path / "scoped-qlib"
+
+    def reject(message: str) -> None:
+        with pytest.raises(QuantError, match=message):
+            export_qlib(store, out, end=start)
+        assert not out.exists()
+
+    reject("visible financial PIT")
+    store.write_canonical(
+        "financial_pit",
+        _make_financial_pit_df([("XSHG:600000", date(2026, 9, 30), start, "revenue", 120.0, 0)]),
+    )
+    reject("visible financial PIT")
+    store.write_canonical(
+        "financial_pit",
+        _make_financial_pit_df(
+            [("XSHG:600000", date(2025, 12, 31), date(2026, 3, 31), "revenue", 100.0, 0)]
+        ),
+    )
+    reject("financial_pit")
+    readiness.check(start, scope="financial_pit", layer="1").require_ready()
+    store.write_canonical(
+        "financial_pit",
+        _make_financial_pit_df(
+            [("XSHG:600000", date(2025, 12, 31), date(2026, 3, 31), "revenue", 101.0, 0)]
+        ),
+    )
+    reject("stale")
+    readiness.check(start, scope="financial_pit", layer="1").require_ready()
+    reject("benchmark XSHG:000300")
+    store.write_canonical(
+        "index_daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": start,
+                    "index_id": "XSHG:000300",
+                    "open": 3900.0,
+                    "high": 4000.0,
+                    "low": 3890.0,
+                    "close": 3950.0,
+                    "source": "tushare",
+                }
+            ]
+        ),
+    )
+    readiness.check(start, layer="1").require_ready()
+    from types import SimpleNamespace
+
+    from qw.data.sources.akshare import AKShareSource
+
+    queried: list[str] = []
+
+    def components(*, symbol: str) -> pd.DataFrame:
+        queried.append(symbol)
+        return pd.DataFrame({"代码": ["T00018.SH", "000001"]})
+
+    akshare = AKShareSource(
+        stock_identity_root=store.root,
+        client=SimpleNamespace(
+            stock_board_industry_name_em=lambda: pd.DataFrame(
+                {
+                    "板块名称": ["测试行业"],
+                    "板块代码": ["BK1234"],
+                }
+            ),
+            stock_board_industry_cons_em=components,
+        ),
+    )
+    for _ in range(2):
+        assert akshare.fetch_industry_map()["industry_l1"].tolist() == ["测试行业"]
+    assert queried == ["BK1234", "BK1234"]
+    assert len(list((audit / "rows").glob("*.json"))) == 1
+    result = export_qlib(store, out, end=start)
+    assert result.manifest.start_date == result.manifest.end_date == start
+    assert result.manifest.financial_exported
+    assert result.manifest.benchmarks == ["SH000300"]
+    assert result.manifest.identity_scope is not None
+    assert (
+        result.manifest.identity_scope["quarantine_observations_including_replays"]["T00018.SH"]
+        == 2
+    )
+
+    calls: list[tuple[str, date | None, date | None]] = []
+
+    class ScopedFinancialSource(_FakeSource):
+        def resolve_financial_batch_mode(self):
+            pytest.fail("A scoped DataSyncer must not resolve VIP permissions")
+
+        def fetch_financial_pit_by_symbol(self, instrument_id, start=None, end=None):
+            calls.append((instrument_id, start, end))
+            return _make_financial_pit_df(
+                [("XSHG:600000", date(2025, 12, 31), date(2026, 3, 31), "revenue", 101.0, 0)]
+            )
+
+    window_start = date(2022, 1, 1)
+    store.record_checkpoint(
+        "financial_pit",
+        "XSHG:600000:2022-01-01_2026-12-30",
+        status="completed",
+        source="tushare",
+        row_count=1,
+    )
+    scoped_syncer = DataSyncer(
+        store,
+        {"tushare": ScopedFinancialSource("tushare")},
+        _make_sources_config(),
+    )
+    for _ in range(2):
+        scoped_syncer.sync(
+            window_start,
+            target,
+            datasets=["financial_pit"],
+            instruments=["XSHG:600000"],
+        )
+    assert calls == [("XSHG:600000", window_start, target)]
+    with pytest.raises(QuantError, match="requires approved instrument"):
+        scoped_syncer.update(target, datasets=["financial_pit"], instruments=["XSHE:000001"])
 
 
 def test_unproven_stock_identity_cannot_publish_even_with_existing_market_qa(
@@ -733,7 +861,7 @@ def test_q9_seed_helper_defaults_overrides_explicit_null_and_custom_policy(
     assert row4["policy_fingerprint"] == other_fp
 
 
-@pytest.mark.parametrize("old_version", (1, 2))
+@pytest.mark.parametrize("old_version", (1, 2, 3))
 def test_old_market_evidence_requires_a_fresh_layer1_check(
     tmp_path: Path, old_version: int
 ) -> None:
@@ -787,6 +915,75 @@ def test_suspension_gap_revision_invalidates_ordinary_day_export_evidence(tmp_pa
     with pytest.raises(QuantError) as blocked:
         readiness.require_export(ExportReadiness(market_dates=(last,), require_qa_passed=False))
     assert blocked.value.details["blocked_count"] == 1
+
+
+def test_calendar_change_invalidates_actual_suspension_gap_but_not_unrelated_future(
+    tmp_path: Path,
+) -> None:
+    gap = date(2026, 6, 2)
+    resumed = date(2026, 6, 16)
+    distant = date(2026, 6, 26)
+    continuous = "XSHE:000001"
+    suspended = "XSHG:600000"
+    sessions = [d.date() for d in pd.bdate_range(date(2026, 6, 1), distant) if d.date() != gap]
+    store = _seed_minimal_store(
+        tmp_path,
+        sessions,
+        instruments=(continuous,),
+        cal_start=sessions[0],
+        cal_end=distant,
+        closed_dates={gap},
+    )
+    store.write_canonical(
+        "stock_basic",
+        _make_stock_basic_df([continuous, suspended]),
+    )
+    for td in sessions:
+        store.write_canonical("adj_factor", _make_adj_df(td, [suspended]))
+    for td in (sessions[0], resumed):
+        store.write_canonical("daily", _make_daily_df(td, [suspended]))
+    readiness = DataReadiness(store, now_fn=_fixed_now())
+    readiness.check(resumed, scope="market", layer="1").require_ready()
+    readiness.check(distant, scope="market", layer="1").require_ready()
+    before = store.current_generation("market", resumed)
+    unaffected = store.current_generation("market", distant)
+    store.write_canonical("trade_cal", _make_trade_cal_df(gap, gap))
+    assert store.current_generation("market", resumed) == before + 1
+    assert store.current_generation("market", distant) == unaffected
+
+
+def test_check_passes_the_explicit_data_dir_to_the_provider_factory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    td = date(2026, 6, 1)
+    store = _seed_minimal_store(tmp_path / "actual", [td], cal_start=td, cal_end=td)
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "unused"))
+    seen: list[Path] = []
+
+    def factory(_config: SourcesConfig, runtime: RuntimePathsConfig) -> dict[str, _FakeSource]:
+        seen.append(runtime.data_dir)
+        return {}
+
+    assert (
+        run_data_cli(
+            [
+                "check",
+                "--date",
+                td.isoformat(),
+                "--layer",
+                "2",
+                "--data-dir",
+                str(store.root),
+                "--runs-dir",
+                str(tmp_path / "runs"),
+            ],
+            source_factory=factory,
+            now_fn=_fixed_now(),
+        )
+        == EXIT_OK
+    )
+    assert seen == [store.root]
 
 
 def test_legacy_quality_log_without_new_columns_is_stale_for_g0_and_g1_and_blocked_not_bypassable(

@@ -323,7 +323,7 @@ class TestGenerationRegistryValidationAndDurability:
                         [datetime(2026, 7, 6, 15, 0, tzinfo=UTC)],
                         type=pa.timestamp("us", tz="UTC"),
                     ),
-                    "last_dataset": pa.array(["stock_basic"], type=pa.string()),
+                    "last_dataset": pa.array(["namechange"], type=pa.string()),
                     "last_reason": pa.array(["canonical_content_change"], type=pa.string()),
                 }
             ),
@@ -519,7 +519,7 @@ class TestInvalidationMatrix:
             assert store.current_generation("market", d) == g_pre[d] + 1
         assert store.current_generation("market", days[6]) == g_pre[days[6]]
 
-    def test_daily_and_adj_factor_independent_ex_div_nearest_predecessor_long_suspension(
+    def test_daily_and_adj_factor_share_actual_traded_predecessor_across_long_suspension(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
@@ -543,10 +543,10 @@ class TestInvalidationMatrix:
             "trade_cal",
             pd.DataFrame([{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in days]),
         )
-        # Seed daily on d0 (even volume=0) & d_ex, adj_factor on d0 & d_ex, dividend on d_ex
+        # Seed traded d0 & d_ex, adj_factor on d0 & d_ex, dividend on d_ex.
         store.write_canonical(
             "daily",
-            pd.DataFrame([_daily_row(d0, vol=0.0), _daily_row(d_ex)]),
+            pd.DataFrame([_daily_row(d0), _daily_row(d_ex)]),
         )
         store.write_canonical(
             "adj_factor",
@@ -556,7 +556,7 @@ class TestInvalidationMatrix:
 
         # 1) Updating daily on d0 must bump d_ex (long suspension nearest predecessor!)
         g_ex_0 = store.current_generation("market", d_ex)
-        res1 = store.write_canonical("daily", pd.DataFrame([_daily_row(d0, close=12.0, vol=0.0)]))
+        res1 = store.write_canonical("daily", pd.DataFrame([_daily_row(d0, close=12.0)]))
         assert d_ex in res1.bumped_market_dates
         assert store.current_generation("market", d_ex) == g_ex_0 + 1
 
@@ -568,15 +568,18 @@ class TestInvalidationMatrix:
 
         # 3) Now updating daily on d0 does NOT bump d_ex (nearest daily predecessor is d8, not d0!)
         g_ex_2 = store.current_generation("market", d_ex)
-        res3 = store.write_canonical("daily", pd.DataFrame([_daily_row(d0, close=13.0, vol=0.0)]))
+        res3 = store.write_canonical("daily", pd.DataFrame([_daily_row(d0, close=13.0)]))
         assert d_ex not in res3.bumped_market_dates
         assert store.current_generation("market", d_ex) == g_ex_2
 
-        # 4) Independence: adj_factor STILL only has d0 < d_ex (no d8 in adj_factor!),
-        # so updating adj_factor on d0 MUST STILL bump d_ex!
+        # 4) Adjustment evidence is anchored to the same actual trading day, not
+        # the latest available factor on a different date.
         g_ex_3 = store.current_generation("market", d_ex)
         res4 = store.write_canonical("adj_factor", pd.DataFrame([_adj_row(d0, factor=1.01)]))
-        assert d_ex in res4.bumped_market_dates
+        assert d_ex not in res4.bumped_market_dates
+        assert store.current_generation("market", d_ex) == g_ex_3
+        res5 = store.write_canonical("adj_factor", pd.DataFrame([_adj_row(d8, factor=1.01)]))
+        assert d_ex in res5.bumped_market_dates
         assert store.current_generation("market", d_ex) == g_ex_3 + 1
 
     def test_adj_factor_trailing_five_window_and_sixth_day_untouched(self, tmp_path: Path) -> None:

@@ -15,11 +15,11 @@ from collections.abc import Callable, Hashable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
-from functools import partial
+from decimal import Decimal, InvalidOperation
+from functools import partial, wraps
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Concatenate, Literal
 
 import numpy as np
 import pandas as pd
@@ -35,7 +35,12 @@ from qw.core.errors import (
     SOURCE_UNSUPPORTED,
     QuantError,
 )
-from qw.core.models import EndpointCapability, derive_board, normalize_instrument_id
+from qw.core.models import (
+    EndpointCapability,
+    classify_stock_symbol,
+    derive_board,
+    normalize_instrument_id,
+)
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data._stock_identity import (
     CURRENT_ID,
@@ -43,6 +48,7 @@ from qw.data._stock_identity import (
     load_identity_scope,
     modern_scope,
     modern_source_rows,
+    validate_source_stock_codes,
 )
 from qw.data.financial_pit_policy import (
     FINANCIAL_REPORT_TYPE_PRIORITY,
@@ -69,6 +75,7 @@ from qw.data.sources._common import (
     parse_optional_date,
     parse_required_date,
     redact_token,
+    require_float,
     to_decimal,
     to_optional_float,
     today_shanghai,
@@ -495,6 +502,41 @@ def _quarter_period_info(report_period_end: date) -> tuple[int, int] | None:
     return report_period, quarter
 
 
+def _validated_tushare_fields[**P](
+    fetch: Callable[Concatenate[TushareSource, P], pd.DataFrame],
+) -> Callable[Concatenate[TushareSource, P], pd.DataFrame]:
+    @wraps(fetch)
+    def checked(source: TushareSource, /, *args: P.args, **kwargs: P.kwargs) -> pd.DataFrame:
+        try:
+            return fetch(source, *args, **kwargs)
+        except QuantError as exc:
+
+            def sanitize(value: Any) -> Any:
+                if isinstance(value, str):
+                    return redact_token(value, source._resolved_token)
+                if isinstance(value, dict):
+                    return {sanitize(key): sanitize(item) for key, item in value.items()}
+                if isinstance(value, (tuple, list)):
+                    return [sanitize(item) for item in value]
+                return value
+
+            raise QuantError(
+                exc.code, sanitize(exc.message), details=sanitize(exc.details)
+            ) from None
+        except (ValueError, KeyError, TypeError, OverflowError, InvalidOperation):
+            raise QuantError(
+                CFG_INVALID,
+                f"invalid Tushare row fields in {fetch.__name__}",
+                details={
+                    "provider": "tushare",
+                    "operation": fetch.__name__,
+                    "reason": "invalid_fields",
+                },
+            ) from None
+
+    return checked
+
+
 class TushareSource:
     """Tushare Pro adapter strictly fetching raw unadjusted prices by ``trade_date``."""
 
@@ -677,7 +719,21 @@ class TushareSource:
             )
             if excluded.any():
                 logger.info("tushare %s excluded %d B-share row(s)", endpoint, excluded.sum())
-                return frame.loc[~excluded]
+                frame = frame.loc[~excluded]
+        if endpoint.removesuffix("_vip") not in {
+            "stock_basic",
+            "income",
+            "balancesheet",
+            "cashflow",
+            "fina_indicator",
+        }:
+            validate_source_stock_codes(
+                self._stock_identity_root,
+                endpoint,
+                frame,
+                token=self._resolved_token,
+                page_offset=page_offset,
+            )
         return frame
 
     def _call_api(self, endpoint: str, *, _filter_rows: bool = True, **kwargs: Any) -> pd.DataFrame:
@@ -856,6 +912,7 @@ class TushareSource:
             return pd.DataFrame()
         return pd.concat(pages, ignore_index=True)
 
+    @_validated_tushare_fields
     def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
         if start > end:
             return pd.DataFrame(columns=TRADE_CAL_COLS)
@@ -882,6 +939,7 @@ class TushareSource:
         df = df.drop_duplicates(subset=["exchange", "trade_date"], keep="last")
         return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
 
+    @_validated_tushare_fields
     def fetch_stock_basic(self) -> pd.DataFrame:
         if self._stock_identity_root is not None:
             scope = load_identity_scope(self._stock_identity_root)
@@ -903,6 +961,17 @@ class TushareSource:
             return pd.DataFrame(columns=STOCK_BASIC_COLS)
 
         combined = pd.concat(frames, ignore_index=True)
+        validate_source_stock_codes(
+            self._stock_identity_root,
+            "stock_basic",
+            combined.loc[
+                ~combined["ts_code"].map(
+                    lambda code: isinstance(code, str) and is_b_share_code(code)
+                )
+            ],
+            token=self._resolved_token,
+            page_offset=None,
+        )
         rows: list[dict[str, Any]] = []
         filtered_b_shares = 0
 
@@ -936,11 +1005,15 @@ class TushareSource:
             str(curr_raw).strip().upper() if curr_raw is not None and not pd.isna(curr_raw) else ""
         )
         instrument_id = normalize_instrument_id(ts_code) if inspect_identity else None
-        if (currency and currency != "CNY") or is_b_share_code(ts_code):
+        if is_b_share_code(ts_code):
             return None
 
         instrument_id = instrument_id or normalize_instrument_id(ts_code)
         exchange, symbol = instrument_id.split(":")
+        if classify_stock_symbol(symbol, exchange=exchange) is None:
+            raise QuantError(CFG_INVALID, "unapproved stock_basic exchange or code range")
+        if currency and currency != "CNY":
+            return None
         market_raw = rec.get("market")
         market = (
             str(market_raw).strip() if market_raw is not None and not pd.isna(market_raw) else None
@@ -1035,6 +1108,7 @@ class TushareSource:
         audit.write(finalized=True)
         raise audit.blocked()
 
+    @_validated_tushare_fields
     def fetch_namechange(self) -> pd.DataFrame:
         fields = _NAMECHANGE_FIELDS
         if self._stock_identity_root is not None and modern_scope(self._stock_identity_root):
@@ -1074,6 +1148,7 @@ class TushareSource:
             na_position="last",
         ).reset_index(drop=True)
 
+    @_validated_tushare_fields
     def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api("daily", trade_date=fmt_date(trade_date))
         if raw.empty:
@@ -1089,10 +1164,10 @@ class TushareSource:
                 {
                     "trade_date": td,
                     "instrument_id": instrument_id,
-                    "open": float(rec["open"]),
-                    "high": float(rec["high"]),
-                    "low": float(rec["low"]),
-                    "close": float(rec["close"]),
+                    "open": require_float(rec.get("open"), field="open"),
+                    "high": require_float(rec.get("high"), field="high"),
+                    "low": require_float(rec.get("low"), field="low"),
+                    "close": require_float(rec.get("close"), field="close"),
                     "pre_close": to_optional_float(rec.get("pre_close")),
                     "volume_shares": int(round(vol_lots * 100.0)),
                     "turnover_cny": amount_k * 1000.0,
@@ -1104,6 +1179,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validated_tushare_fields
     def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api("adj_factor", trade_date=fmt_date(trade_date))
         if raw.empty:
@@ -1124,6 +1200,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validated_tushare_fields
     def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api(
             "daily_basic",
@@ -1155,6 +1232,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validated_tushare_fields
     def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api("stk_limit", trade_date=fmt_date(trade_date))
         if raw.empty:
@@ -1176,6 +1254,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validated_tushare_fields
     def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api("suspend_d", trade_date=fmt_date(trade_date))
         if raw.empty:
@@ -1200,6 +1279,7 @@ class TushareSource:
             drop=True
         )
 
+    @_validated_tushare_fields
     def fetch_dividends(self, start: date, end: date) -> pd.DataFrame:
         """Fetch implemented dividends sliced by ``ex_date`` with cross-page/slice dedupe."""
         if start > end:
@@ -1267,6 +1347,7 @@ class TushareSource:
         df = df.drop_duplicates(subset=["instrument_id", "end_date", "ex_date"], keep="last")
         return df.sort_values(["ex_date", "instrument_id"], kind="mergesort").reset_index(drop=True)
 
+    @_validated_tushare_fields
     def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
         if start > end:
             return pd.DataFrame(columns=INDEX_DAILY_COLS)
@@ -1297,6 +1378,7 @@ class TushareSource:
         df = pd.DataFrame(rows, columns=INDEX_DAILY_COLS)
         return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
 
+    @_validated_tushare_fields
     def fetch_industry_map(self) -> pd.DataFrame:
         """Fetch both historical (``is_new='N'``) and current (``is_new='Y'``) industry rows."""
         hist_part = self._fetch_paginated(
@@ -1315,6 +1397,18 @@ class TushareSource:
 
         combined = pd.concat(frames, ignore_index=True)
         parsed_records = combined.to_dict(orient="records")
+        for rec in parsed_records:
+            out = rec.get("out_date")
+            if not (pd.isna(out) or (isinstance(out, str) and not out.strip())):
+                if not isinstance(out, date) and (
+                    not isinstance(out, str)
+                    or not re.fullmatch(r"[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}", out.strip())
+                ):
+                    raise QuantError(CFG_INVALID, "invalid industry out_date")
+                try:
+                    parse_required_date(out, field="out_date")
+                except (ValueError, QuantError):
+                    raise QuantError(CFG_INVALID, "invalid industry out_date") from None
         has_historical_exits = any(
             parse_optional_date(rec.get("out_date")) is not None for rec in parsed_records
         )
@@ -1331,7 +1425,18 @@ class TushareSource:
                 if (has_historical_exits and in_d is not None)
                 else "current_snapshot_approx"
             )
-            deduped_map[(instrument_id, industry_l1, in_d)] = {
+            dedup_key = (instrument_id, industry_l1, in_d)
+            if (
+                instrument_id == CURRENT_ID
+                and self._stock_identity_root is not None
+                and modern_scope(self._stock_identity_root)
+                and any(
+                    inst == instrument_id and begin == in_d and prior["effective_to"] != out_d
+                    for (inst, _, begin), prior in deduped_map.items()
+                )
+            ):
+                raise QuantError(CFG_INVALID, "conflicting modern 600018 industry out_date")
+            deduped_map[dedup_key] = {
                 "instrument_id": instrument_id,
                 "industry_l1": industry_l1,
                 "effective_from": in_d,
@@ -1631,6 +1736,15 @@ class TushareSource:
             if is_b_share_code(_to_tushare_code(instrument_id)):
                 counts["b_share"] += 1
                 continue
+            mic, symbol = instrument_id.split(":")
+            if classify_stock_symbol(symbol, exchange=mic) is None:
+                validate_source_stock_codes(
+                    self._stock_identity_root,
+                    statement,
+                    pd.DataFrame({"ts_code": [_to_tushare_code(instrument_id)]}),
+                    token=self._resolved_token,
+                    page_offset=None,
+                )
 
             report_period_end = _parse_financial_date(rec.get("end_date"))
             if report_period_end is None:
@@ -1893,6 +2007,7 @@ class TushareSource:
             kind="mergesort",
         ).reset_index(drop=True)
 
+    @_validated_tushare_fields
     def fetch_financial_pit_by_symbol(
         self,
         instrument_id: str,
@@ -1932,9 +2047,11 @@ class TushareSource:
         )
         return self._normalize_financial_pit_rows(records, target_ann_date=target)
 
+    @_validated_tushare_fields
     def fetch_financial_pit_by_period(self, period: date) -> pd.DataFrame:
         return self._fetch_financial_pit_vip(date_field="period", target=period)
 
+    @_validated_tushare_fields
     def fetch_financial_pit_by_ann_date(self, ann_date: date) -> pd.DataFrame:
         return self._fetch_financial_pit_vip(date_field="ann_date", target=ann_date)
 

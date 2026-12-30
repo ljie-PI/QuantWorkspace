@@ -7,6 +7,7 @@ import importlib
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import Callable, Hashable, Sequence
 from datetime import date, datetime, timedelta
@@ -21,6 +22,7 @@ import pandas as pd
 from qw._phase1_identity import MODERN_START
 from qw.core.errors import (
     CFG_INVALID,
+    DATA_QUALITY_BLOCKER,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
     QuantError,
@@ -63,6 +65,7 @@ _KLINE_HOSTS = {
     _EM_INDEX: "push2his.eastmoney.com",
 }
 _KLINE_TIMEOUT_SEC = 10.0
+_MAX_KLINE_BYTES = 8 * 1024 * 1024
 _UNAVAILABLE_STATUS = {403, 404, 408, 410, 429, 500, 502, 503, 504}
 _OHLC = ("open", "high", "low", "close")
 _STOCK_OHLC = (("开盘", "open"), ("最高", "high"), ("最低", "low"), ("收盘", "close"))
@@ -80,6 +83,11 @@ _SCOPED_PUSH2 = {
 }
 
 
+def _snapshot_error(reason: str, *, truncated: bool = False) -> QuantError:
+    code = "snapshot_truncated" if truncated else "invalid_snapshot"
+    return QuantError(DATA_QUALITY_BLOCKER, f"Eastmoney {code}: {reason}", details={"reason": code})
+
+
 def _one_attempt_push2(fn: Any, kwargs: dict[str, Any]) -> Any:
     paginate = fn.__globals__.get("fetch_paginated_data")
     if not isinstance(paginate, FunctionType) or not isinstance(
@@ -87,13 +95,6 @@ def _one_attempt_push2(fn: Any, kwargs: dict[str, Any]) -> Any:
     ):
         raise QuantError(CFG_INVALID, "AKShare push2 pagination contract changed")
     http = paginate.__globals__["http"]
-
-    def page(url: str, params: dict[str, Any]) -> Any:
-        response = http.request_with_retry(
-            "get", url, params=params, fresh_session=True, max_retries=1, allow_redirects=False
-        )
-        response.raise_for_status()
-        return response
 
     def bind(function: FunctionType, **overrides: Any) -> FunctionType:
         clone = FunctionType(
@@ -106,7 +107,98 @@ def _one_attempt_push2(fn: Any, kwargs: dict[str, Any]) -> Any:
         clone.__kwdefaults__ = function.__kwdefaults__
         return clone
 
-    return bind(fn, fetch_paginated_data=bind(paginate, _get_page=page))(**kwargs)
+    def checked_paginate(url: str, base_params: dict[str, Any]) -> pd.DataFrame:
+        params = {**base_params, "fid": "f12", "po": "0"}
+        total: int | None = None
+        page_capacity: int | None = None
+        last_code: str | None = None
+        seen: set[tuple[str, int]] = set()
+        observed: list[dict[str, Any]] = []
+
+        def page(url: str, params: dict[str, Any]) -> Any:
+            nonlocal total, last_code, page_capacity
+            response = http.request_with_retry(
+                "get",
+                url,
+                params=params,
+                fresh_session=True,
+                max_retries=1,
+                allow_redirects=False,
+            )
+            if response.status_code == 429:
+                raise _Push2Stopped()
+            if response.status_code != 200:
+                raise _snapshot_error(f"unexpected HTTP {response.status_code}")
+            try:
+                payload = response.json()
+            except ValueError:
+                raise _snapshot_error("invalid JSON") from None
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if (
+                not isinstance(data, dict)
+                or type(data.get("total")) is not int
+                or data["total"] < 0
+            ):
+                raise _snapshot_error("missing or invalid data/total")
+            page_total = data["total"]
+            if total is not None and total != page_total:
+                raise _snapshot_error("page total changed", truncated=True)
+            total = page_total
+            rows = data.get("diff")
+            if not isinstance(rows, list) and not (total == 0 and rows is None):
+                raise _snapshot_error("missing or invalid diff")
+            if not rows and total:
+                raise _snapshot_error("empty required page", truncated=True)
+            if not rows:
+                raise _snapshot_error("no snapshot rows", truncated=True)
+            if page_capacity is None:
+                page_capacity = len(rows)
+            expected_rows = min(page_capacity, total - len(observed))
+            for row in rows or ():
+                code = row.get("f12") if isinstance(row, dict) else None
+                market = row.get("f13") if isinstance(row, dict) else None
+                if not isinstance(code, str) or not code.strip() or type(market) is not int:
+                    raise _snapshot_error("missing or invalid business key")
+                if (code, market) in seen:
+                    raise _snapshot_error("duplicate code and market")
+                if last_code is not None and code < last_code:
+                    raise _snapshot_error("rows violate stable code ordering")
+                required = (
+                    {"f3", "f14"}
+                    if fn.__name__ == "stock_board_industry_name_em"
+                    else {
+                        "f2",
+                        "f3",
+                        "f5",
+                        "f6",
+                    }
+                )
+                if not isinstance(row, dict) or not required.issubset(row):
+                    raise _snapshot_error("missing required row fields")
+                last_code = code
+                seen.add((code, market))
+                observed.append(row)
+            if len(observed) > total:
+                raise _snapshot_error("more raw rows than total")
+            if len(rows) != expected_rows:
+                raise _snapshot_error("raw page count differs from total", truncated=True)
+            return SimpleNamespace(json=lambda: payload)
+
+        result = bind(paginate, _get_page=page)(url, params, unique_field=None)
+        if not isinstance(result, pd.DataFrame):
+            raise _snapshot_error("expected a paginated data frame")
+        if total is None or len(observed) != total:
+            raise _snapshot_error("raw row count differs from total", truncated=True)
+        if not result.empty:
+            # The locked SDK sorts by f3 and retains raw f13 until its final column selection.
+            result.attrs["eastmoney_market"] = result["f13"].tolist()
+        return result
+
+    return bind(fn, fetch_paginated_data=checked_paginate)(**kwargs)
+
+
+class _Push2Stopped(RuntimeError):
+    pass
 
 
 def _push2_limited(exc: BaseException) -> bool:
@@ -124,6 +216,7 @@ def _push2_limited(exc: BaseException) -> bool:
                 "RemoteDisconnected",
                 "ConnectionResetError",
             }
+            or isinstance(error, _Push2Stopped)
             or getattr(getattr(error, "response", None), "status_code", None) == 429
         ):
             return True
@@ -174,6 +267,17 @@ def _bounded_kline_call(fn: object, endpoint: str, **kwargs: Any) -> Any:
         if used or parts.scheme != "https" or parts.netloc != _KLINE_HOSTS[endpoint]:
             raise _invalid_response(endpoint, "SDK changed its single-GET transport contract")
         used = True
+        content = bytearray()
+        over_limit = False
+
+        def receive(chunk: bytes) -> int:
+            nonlocal over_limit
+            if len(content) + len(chunk) > _MAX_KLINE_BYTES:
+                over_limit = True
+                raise _invalid_response(endpoint, "response body exceeds size limit")
+            content.extend(chunk)
+            return len(chunk)
+
         try:
             with transport.Session(trust_env=False, curl_infos=[os_errno]) as session:
                 response = session.get(
@@ -182,8 +286,11 @@ def _bounded_kline_call(fn: object, endpoint: str, **kwargs: Any) -> Any:
                     timeout=_KLINE_TIMEOUT_SEC,
                     allow_redirects=False,
                     http_version=curl.CurlHttpVersion.V1_1,
+                    content_callback=receive,
                 )
         except curl.CurlError as exc:
+            if over_limit:
+                raise _invalid_response(endpoint, "response body exceeds size limit") from None
             response = getattr(exc, "response", None)
             reset = (
                 exc.code in (ec.RECV_ERROR, ec.SEND_ERROR)
@@ -204,6 +311,7 @@ def _bounded_kline_call(fn: object, endpoint: str, **kwargs: Any) -> Any:
             )
         if response.status_code != 200:
             raise _invalid_response(endpoint, f"unexpected HTTP {response.status_code}")
+        response.content = bytes(content)
         if endpoint == _SINA_INDEX:
             return response
 
@@ -238,6 +346,24 @@ def _require_columns(raw: pd.DataFrame, endpoint: str, fields: Sequence[Sequence
         not any(col in raw.columns for col in aliases) for aliases in fields
     ):
         raise _invalid_response(endpoint, "missing or ambiguous required columns")
+
+
+def _industry_boards(boards: pd.DataFrame) -> list[tuple[str, str]]:
+    _require_columns(boards, "stock_board_industry_name_em", (("板块名称",), ("板块代码",)))
+    result: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for name, code in zip(boards["板块名称"], boards["板块代码"], strict=True):
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(code, str)
+            or re.fullmatch(r"BK[0-9]+", code) is None
+            or code in seen
+        ):
+            raise _snapshot_error("invalid industry board name or code")
+        seen.add(code)
+        result.append((name.strip(), code))
+    return result
 
 
 def _bar_date(value: Any, endpoint: str) -> date:
@@ -312,6 +438,7 @@ class AKShareSource:
         probe_sample_date: date | None = None,
         sdk_version: str | None = None,
         stock_identity_root: Path | None = None,
+        push2_run_root: Path | None = None,
     ) -> None:
         if retry_times < 0:
             raise QuantError(
@@ -326,6 +453,8 @@ class AKShareSource:
         self._sdk_version = sdk_version
         self._client: Any | None = client
         self._stock_identity_root = stock_identity_root
+        self._push2_run_root = push2_run_root
+        self._push2_stopped = False
         self._uses_sdk = client is None or (
             isinstance(client, ModuleType) and client.__name__ == "akshare"
         )
@@ -372,18 +501,22 @@ class AKShareSource:
                 details={"provider": self.name, "endpoint": endpoint},
             )
 
-        scope_root = self._stock_identity_root
-        scoped_stop = (
-            scope_root / "eastmoney-push2-stop.json"
-            if endpoint in _SCOPED_PUSH2 | _EM_KLINES
-            and scope_root is not None
-            and modern_scope(scope_root)
-            else None
-        )
-        if scoped_stop is not None:
-            if scoped_stop.exists():
+        scope_root = self._push2_run_root
+        if (
+            scope_root is None
+            and self._stock_identity_root is not None
+            and modern_scope(self._stock_identity_root)
+        ):
+            scope_root = self._stock_identity_root
+        scoped_stop = None
+        if endpoint in _SCOPED_PUSH2 | _EM_KLINES:
+            if scope_root is not None:
+                scoped_stop = scope_root / "eastmoney-push2-stop.json"
+            if self._push2_stopped or (scoped_stop is not None and scoped_stop.exists()):
                 raise QuantError(
-                    SOURCE_RATE_LIMITED, f"push2 halted in this scope; evidence={scoped_stop}"
+                    SOURCE_RATE_LIMITED,
+                    "push2 halted in this run",
+                    details={"stop_uri": str(scoped_stop) if scoped_stop is not None else None},
                 )
             if endpoint in _SCOPED_PUSH2:
                 return self._call_scoped_push2(scoped_stop, endpoint, fn, kwargs)
@@ -400,11 +533,10 @@ class AKShareSource:
             except _KlineUnavailable as exc:
                 if exc.stop_eastmoney:
                     self._em_kline_block = exc.message
-                    if scoped_stop is not None:
-                        self._record_push2_stop(scoped_stop, endpoint)
+                    self._record_push2_stop(scoped_stop, endpoint)
                 raise
             except (TimeoutError, ConnectionError) as exc:
-                if scoped_stop is not None and _push2_limited(exc):
+                if _push2_limited(exc):
                     self._record_push2_stop(scoped_stop, endpoint)
                 raise _KlineUnavailable(endpoint, type(exc).__name__) from exc
             except (IndexError, KeyError, TypeError, ValueError) as exc:
@@ -464,7 +596,7 @@ class AKShareSource:
         )
 
     def _call_scoped_push2(
-        self, stop: Path, endpoint: str, fn: Any, kwargs: dict[str, Any]
+        self, stop: Path | None, endpoint: str, fn: Any, kwargs: dict[str, Any]
     ) -> pd.DataFrame:
         try:
             raw = _one_attempt_push2(fn, kwargs) if self._uses_sdk else fn(**kwargs)
@@ -474,16 +606,21 @@ class AKShareSource:
             if _push2_limited(exc):
                 self._record_push2_stop(stop, endpoint)
                 raise QuantError(SOURCE_RATE_LIMITED, f"push2 halted; evidence={stop}") from None
-            raise QuantError(
-                SOURCE_RATE_LIMITED, f"akshare {endpoint} unavailable ({type(exc).__name__})"
+            if isinstance(exc, (TimeoutError, ConnectionError)):
+                raise QuantError(SOURCE_RATE_LIMITED, f"akshare {endpoint} disconnected") from None
+            raise _snapshot_error(
+                f"SDK rejected {endpoint} payload ({type(exc).__name__})"
             ) from None
         if not isinstance(raw, pd.DataFrame):
-            raise QuantError(CFG_INVALID, f"invalid AKShare response for {endpoint}")
+            raise _snapshot_error(f"expected a data frame for {endpoint}")
         return raw
 
-    @staticmethod
-    def _record_push2_stop(stop: Path, endpoint: str) -> None:
+    def _record_push2_stop(self, stop: Path | None, endpoint: str) -> None:
+        self._push2_stopped = True
+        if stop is None:
+            return
         try:
+            stop.parent.mkdir(parents=True, exist_ok=True)
             with stop.open("x", encoding="utf-8") as handle:
                 json.dump(
                     {
@@ -519,6 +656,7 @@ class AKShareSource:
             endpoint,
             [
                 {
+                    "raw_code": code,
                     "raw_row": {
                         key: None if pd.isna(value) else value for key, value in raw.items()
                     },
@@ -632,8 +770,18 @@ class AKShareSource:
 
         snap_date = self._today_fn()
         rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
-            instrument_id = infer_a_share_instrument_id(rec.get("代码"))
+        raw_markets = raw.attrs.get("eastmoney_market")
+        markets = raw_markets if raw_markets is not None else [None] * len(raw)
+        for rec, market in zip(raw.to_dict(orient="records"), markets, strict=True):
+            code = rec.get("代码")
+            instrument_id = infer_a_share_instrument_id(code)
+            if market is not None and instrument_id is not None:
+                expected_mic = {1: "XSHG", 0: "XSHE", 2: "XBSE"}.get(market)
+                if expected_mic is None or (
+                    not instrument_id.startswith(expected_mic + ":")
+                    and not (market == 0 and instrument_id.startswith("XBSE:"))
+                ):
+                    continue
             if instrument_id is None:
                 continue
 
@@ -668,7 +816,8 @@ class AKShareSource:
             return pd.DataFrame(columns=DAILY_COLS)
 
         df = pd.DataFrame(rows, columns=DAILY_COLS)
-        df = df.drop_duplicates(subset=["trade_date", "instrument_id"], keep="last")
+        if df.duplicated(subset=["trade_date", "instrument_id"]).any():
+            raise _snapshot_error("duplicate canonical snapshot instrument")
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
         )
@@ -882,6 +1031,19 @@ class AKShareSource:
             prices = _bar_prices(rec, aliases, endpoint)
             if bars.setdefault(td, prices) != prices:
                 raise _invalid_response(endpoint, f"conflicting K-lines for {td}")
+        if self._stock_identity_root is not None:
+            path = self._stock_identity_root / "canonical" / "trade_cal.parquet"
+            if path.is_file():
+                calendar = pd.read_parquet(path, columns=["trade_date", "is_open"])
+                expected = {
+                    day
+                    for row in calendar.to_dict("records")
+                    if row["is_open"]
+                    and (day := _bar_date(row["trade_date"], endpoint)) >= start
+                    and day <= end
+                }
+                if expected - bars.keys():
+                    raise _invalid_response(endpoint, "missing canonical open index sessions")
 
         rows = [
             {"trade_date": td, "index_id": canonical, **bars[td], "source": self.name}
@@ -895,13 +1057,9 @@ class AKShareSource:
         if boards.empty:
             return pd.DataFrame(columns=INDUSTRY_MAP_COLS)
 
-        name_col = "板块名称" if "板块名称" in boards.columns else boards.columns[0]
         rows: list[dict[str, Any]] = []
-        for board_name_raw in boards[name_col].tolist():
-            board_name = str(board_name_raw).strip()
-            if not board_name:
-                continue
-            cons = self._call_api("stock_board_industry_cons_em", symbol=board_name)
+        for board_name, board_code in _industry_boards(boards):
+            cons = self._call_api("stock_board_industry_cons_em", symbol=board_code)
             if cons.empty:
                 continue
             code_col = "代码" if "代码" in cons.columns else cons.columns[0]
@@ -988,9 +1146,8 @@ class AKShareSource:
             boards = self._call_api("stock_board_industry_name_em")
             if boards.empty:
                 return boards
-            name_col = "板块名称" if "板块名称" in boards.columns else boards.columns[0]
-            first_board = str(boards[name_col].iloc[0]).strip()
-            return self._call_api("stock_board_industry_cons_em", symbol=first_board)
+            _, code = _industry_boards(boards)[0]
+            return self._call_api("stock_board_industry_cons_em", symbol=code)
 
         results["trade_cal"] = self._probe_one(_probe_trade_cal, require_non_empty=True)
         results["daily"] = self._probe_one(

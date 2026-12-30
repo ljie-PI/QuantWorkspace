@@ -160,13 +160,22 @@ def build_default_sources(
     tushare_config = sources_config.tushare
     if modern_scope(runtime_paths.data_dir) is not None:
         tushare_config = tushare_config.model_copy(update={"financial_batch_mode": "by_symbol"})
+    isolated_run = os.environ.get("QUANT_PHASE1_RUN_DIR")
+    push2_root = (
+        runtime_paths.data_dir
+        if isolated_run and Path(isolated_run).resolve() == runtime_paths.data_dir.resolve()
+        else None
+    )
     return {
         "tushare": TushareSource(
             config=tushare_config,
             env_file=Path(".env"),
             stock_identity_root=runtime_paths.data_dir,
         ),
-        "akshare": AKShareSource(stock_identity_root=runtime_paths.data_dir),
+        "akshare": AKShareSource(
+            stock_identity_root=runtime_paths.data_dir,
+            push2_run_root=push2_root,
+        ),
     }
 
 
@@ -561,7 +570,7 @@ def _handle_check(
                 )
             ext_sources = _resolve_sources(
                 ext_cfg,
-                runtime_paths,
+                runtime_paths.model_copy(update={"data_dir": data_dir}),
                 source_factory=source_factory,
             )
             return ext_cfg, ext_sources

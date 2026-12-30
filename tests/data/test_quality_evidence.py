@@ -37,7 +37,7 @@ def _expected_market_fingerprint(adj_ratio_rel_tol: float, coverage_drop_thresho
         "coverage_drop_threshold": cov.hex(),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return f"market-layer1-v3:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
+    return f"market-layer1-v4:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
 
 
 class TestPolicyFingerprint:

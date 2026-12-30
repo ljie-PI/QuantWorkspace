@@ -10,7 +10,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -67,6 +67,7 @@ _LAYER1_VIEWS: tuple[str, ...] = (
     "trade_cal",
     "stk_limit",
     "suspend",
+    "stock_basic",
 )
 _FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
     {
@@ -78,6 +79,26 @@ _FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
 )
 
 CheckSeverity = Literal["blocker", "warning", "pass"]
+
+
+def market_adj_ratio_matches(rf: float, rpx: float, *, ordinary: bool = False) -> bool:
+    limit = _ADJ_REFERENCE_REL_TOL + _FLOAT_REL_EPS
+    return (
+        all(math.isfinite(r) and r > 0 for r in (rf, rpx))
+        and abs(rf - rpx) / rpx <= limit
+        and (not ordinary or abs(rf - 1) <= limit)
+    )
+
+
+def _xbse_normal_limits(reference: float) -> tuple[float, float]:
+    price = Decimal(str(reference))
+    tick = Decimal("0.01")
+    rounded = price.quantize(tick, rounding=ROUND_HALF_UP)
+    down = min(rounded - tick, (price * Decimal("0.7")).quantize(tick, rounding=ROUND_HALF_UP))
+    up = max(rounded + tick, (price * Decimal("1.3")).quantize(tick, rounding=ROUND_HALF_UP))
+    return float(max(tick, down)), float(up)
+
+
 Layer3CloseStatus = Literal["consistent", "mismatch", "fallback_unavailable"]
 Layer3AdjRatioStatus = Literal[
     "consistent",
@@ -391,6 +412,7 @@ class DataQualityChecker:
         scope: QualityScope = "market",
         data_generation: int | None = None,
         policy_fingerprint: str | None = None,
+        verified: bool | None = None,
     ) -> QualityReport:
         checked_at = self._now_fn()
         available_at, availability_basis = compute_availability(trade_date, checked_at)
@@ -409,6 +431,7 @@ class DataQualityChecker:
             blocker_count=blocker_count,
             warning_count=warning_count,
             report_uri=report_uri,
+            verified=verified,
         )
         if persist_log:
             log_record = QualityLogRecord(
@@ -461,7 +484,8 @@ class DataQualityChecker:
                     written_files[pending.sample_filename] = _atomic_write_csv(
                         tagged, self.artifacts_dir / pending.sample_filename
                     )
-                    tagged.insert(0, "check_id", pending.check_id)
+                    if "check_id" not in tagged:
+                        tagged.insert(0, "check_id", pending.check_id)
                     consolidated_frames.append(tagged)
                 sample_uri = str(written_files[pending.sample_filename])
 
@@ -690,14 +714,17 @@ class DataQualityChecker:
                 ):
                     reason = "unit_scale_mismatch"
                 elif row["market"] == "XBSE":
-                    if not (0 < down <= low <= high <= up < 99999.0 and down < up):
+                    ref = _to_finite_float(row["pre_close"])
+                    if ref is None or ref <= 0 or not (0 < down <= low <= high <= up < 99999.0):
                         reason = "invalid_or_missing_price_limits"
-                    elif not down < avg < up:
+                    elif (down, up) != _xbse_normal_limits(ref):
+                        reason = "invalid_or_missing_price_limits"
+                    elif not down <= avg <= up:
                         reason = "avg_price_outside_price_limits"
                     else:
                         severity = "WARN"
                         rule = "block_trade_avg_price_deviation"
-                        reason = "xbse_avg_price_outside_ohlc_but_strictly_inside_valid_limits"
+                        reason = "xbse_avg_price_outside_ohlc_within_valid_limits"
             rows.append({**row, "severity": severity, "rule": rule, "reason": reason})
 
         return self._market_row_checks(
@@ -719,6 +746,11 @@ class DataQualityChecker:
         if not rows:
             return [_PendingLayer1Check(check_id, "pass", pass_message)]
         sample = pd.DataFrame(rows)
+        sample["check_id"] = check_id
+        if boundary_check_id is not None:
+            sample.loc[
+                sample["reason"] == "missing_prior_day_history_for_ex_div_check", "check_id"
+            ] = boundary_check_id
         filename = f"{check_id}_{trade_date:%Y%m%d}.csv"
         result: list[_PendingLayer1Check] = []
         groups: tuple[tuple[CheckSeverity, str], ...] = (("blocker", "BLOCK"), ("warning", "WARN"))
@@ -972,35 +1004,52 @@ class DataQualityChecker:
         transitions = con.execute(
             f"""
             WITH params AS (SELECT CAST(? AS DATE) AS target, ? AS adj_tolerance),
-            events AS (
-                SELECT instrument_id, COUNT(*) AS event_count,
+            event_rows AS (
+                SELECT instrument_id, ex_date, COUNT(*) AS event_count,
                     STRING_AGG(CAST(end_date AS VARCHAR), ',' ORDER BY end_date) AS event_periods,
                     SUM(COALESCE(cash_div_per_share, 0)) AS cash_div_per_share,
                     SUM(COALESCE(bonus_ratio, 0)) AS bonus_ratio,
+                    BOOL_OR(physical_copies > 1) AS duplicate_dividend_key,
                     BOOL_OR(
                         (cash_div_per_share IS NOT NULL AND NOT isfinite(cash_div_per_share))
                         OR (bonus_ratio IS NOT NULL AND NOT isfinite(bonus_ratio))
                         OR COALESCE(cash_div_per_share, 0) < 0
                         OR COALESCE(bonus_ratio, 0) < 0
                     ) AS has_invalid_div
-                FROM dividend, params WHERE ex_date = target GROUP BY instrument_id
+                FROM (
+                    SELECT *, COUNT(*) OVER (PARTITION BY instrument_id, end_date, ex_date)
+                        AS physical_copies
+                    FROM dividend, params WHERE ex_date <= target
+                ) GROUP BY instrument_id, ex_date
             ),
-            traded_today AS (
-                SELECT instrument_id, pre_close FROM daily, params
-                WHERE trade_date = target AND volume_shares > 0
+            today_bars AS (
+                SELECT d.instrument_id, d.pre_close, d.volume_shares,
+                       d.volume_shares = 0 AND d.turnover_cny = 0 AND
+                       UPPER(s.suspend_type) IN
+                           ('S', 'SUSPEND', 'SUSPENDED', '停牌') AS suspended_ref
+                FROM daily d LEFT JOIN suspend s USING (instrument_id, trade_date)
+                CROSS JOIN params WHERE d.trade_date = target
             ),
-            factor_coverage AS (SELECT MIN(trade_date) AS first_factor_date FROM adj_factor),
             candidates AS (
                 SELECT target AS trade_date, instrument_id, t.pre_close,
                        COALESCE(e.event_count, 0) AS event_count, e.event_periods,
-                       e.cash_div_per_share, e.bonus_ratio, e.has_invalid_div
-                FROM traded_today t FULL JOIN events e USING (instrument_id)
-                CROSS JOIN params CROSS JOIN factor_coverage
-                WHERE e.event_count IS NOT NULL OR target >= first_factor_date
+                       COALESCE(t.volume_shares > 0 OR t.suspended_ref, false)
+                           AS has_event_reference,
+                       e.cash_div_per_share, e.bonus_ratio, e.has_invalid_div,
+                       e.duplicate_dividend_key
+                FROM today_bars t FULL JOIN (
+                    SELECT event_rows.* FROM event_rows, params WHERE ex_date = target
+                ) e USING (instrument_id)
+                CROSS JOIN params
+                WHERE e.event_count IS NOT NULL OR t.volume_shares > 0
+            ),
+            calendar_states AS (
+                SELECT trade_date, BOOL_OR(is_open) AS is_open FROM trade_cal GROUP BY trade_date
             ),
             prior_bars AS (
-                SELECT instrument_id, trade_date, close FROM daily, params
-                WHERE trade_date < target AND ({TRADED_DAILY_BAR_SQL})
+                SELECT d.instrument_id, d.trade_date, d.close
+                FROM daily d LEFT JOIN calendar_states c USING (trade_date) CROSS JOIN params
+                WHERE d.trade_date < target AND c.is_open IS NOT FALSE AND ({TRADED_DAILY_BAR_SQL})
             ),
             anchors AS (
                 SELECT t.*, p.trade_date AS prev_daily_date, p.close AS prev_close
@@ -1008,9 +1057,10 @@ class DataQualityChecker:
                   ON t.instrument_id = p.instrument_id AND t.trade_date > p.trade_date
             ),
             open_days AS (
-                SELECT DISTINCT trade_date FROM trade_cal, params
-                WHERE is_open AND trade_date < target
-                UNION SELECT DISTINCT trade_date FROM daily, params WHERE trade_date < target
+                SELECT trade_date FROM calendar_states, params WHERE is_open AND trade_date < target
+                UNION SELECT DISTINCT d.trade_date
+                FROM daily d LEFT JOIN calendar_states c USING (trade_date) CROSS JOIN params
+                WHERE d.trade_date < target AND c.is_open IS NOT FALSE
             ),
             gap_days AS (
                 SELECT p.instrument_id, o.trade_date
@@ -1028,6 +1078,8 @@ class DataQualityChecker:
             ),
             extra_gap_factors AS (
                 SELECT p.instrument_id,
+                       LIST(STRUCT_PACK(day := a.trade_date, factor := a.adj_factor)
+                            ORDER BY a.trade_date) AS gap_series,
                        COUNT(*) FILTER (
                            WHERE NOT isfinite(a.adj_factor) OR a.adj_factor IS NULL
                                  OR a.adj_factor <= 0
@@ -1039,21 +1091,46 @@ class DataQualityChecker:
                      AND a.trade_date > p.prev_daily_date AND a.trade_date < p.trade_date
                 LEFT JOIN adj_factor prev
                   ON prev.instrument_id = p.instrument_id AND prev.trade_date = p.prev_daily_date
+                LEFT JOIN calendar_states c ON a.trade_date = c.trade_date
                 CROSS JOIN params
+                WHERE c.is_open IS NOT FALSE
                 GROUP BY p.instrument_id
             ),
             gap_events AS (
-                SELECT p.instrument_id, MIN(e.ex_date) AS first_gap_ex_date
-                FROM anchors p JOIN dividend e
+                SELECT p.instrument_id, MIN(e.ex_date) AS first_gap_ex_date,
+                       LIST(STRUCT_PACK(
+                           trade_date := e.ex_date,
+                           pre_close := d.pre_close, adj_curr := a.adj_factor,
+                           event_count := e.event_count,
+                           cash_div_per_share := e.cash_div_per_share,
+                           bonus_ratio := e.bonus_ratio,
+                           duplicate_dividend_key := e.duplicate_dividend_key,
+                           has_invalid_div := e.has_invalid_div,
+                           has_event_reference := COALESCE(
+                               c.is_open IS NOT FALSE AND d.volume_shares = 0 AND d.turnover_cny = 0
+                               AND UPPER(s.suspend_type) IN ('S', 'SUSPEND', 'SUSPENDED', '停牌'),
+                               false
+                           )
+                       ) ORDER BY e.ex_date) AS suspended_events
+                FROM anchors p JOIN event_rows e
                   ON p.instrument_id = e.instrument_id
                  AND e.ex_date > p.prev_daily_date AND e.ex_date < p.trade_date
+                LEFT JOIN daily d
+                  ON d.instrument_id = e.instrument_id AND d.trade_date = e.ex_date
+                LEFT JOIN suspend s
+                  ON s.instrument_id = e.instrument_id AND s.trade_date = e.ex_date
+                LEFT JOIN adj_factor a
+                  ON a.instrument_id = e.instrument_id AND a.trade_date = e.ex_date
+                LEFT JOIN calendar_states c ON c.trade_date = e.ex_date
                 GROUP BY p.instrument_id
             )
-            SELECT d.*, p.trade_date AS prev_adj_date, p.adj_factor AS adj_prev,
+            SELECT d.*, s.list_date, p.trade_date AS prev_adj_date, p.adj_factor AS adj_prev,
                    a.adj_factor AS adj_curr, g.last_gap_factor_date, g.min_gap_factor,
                    g.max_gap_factor, COALESCE(g.invalid_gap_factors, 0) AS invalid_gap_factors,
-                   COALESCE(x.changed_gap_factors, 0) AS changed_gap_factors, e.first_gap_ex_date
+                   COALESCE(x.changed_gap_factors, 0) AS changed_gap_factors, x.gap_series,
+                   e.first_gap_ex_date, e.suspended_events
             FROM anchors d
+            LEFT JOIN stock_basic s ON s.instrument_id = d.instrument_id
             LEFT JOIN adj_factor p
               ON p.instrument_id = d.instrument_id AND p.trade_date = d.prev_daily_date
             LEFT JOIN adj_factor a
@@ -1077,6 +1154,8 @@ class DataQualityChecker:
                 row["rule"] = (
                     "non_standard_ex_dividend" if reason == "no_ex_right_adjustment" else reason
                 )
+                row.pop("gap_series", None)
+                row.pop("suspended_events", None)
                 rows.append(row)
         return self._market_row_checks(
             trade_date,
@@ -1096,10 +1175,21 @@ class DataQualityChecker:
         pre_close = _to_finite_float(row["pre_close"])
         close = _to_finite_float(row["prev_close"])
         prev_day = _coerce_row_date(row["prev_daily_date"])
+        if has_event and row["duplicate_dividend_key"]:
+            return "BLOCK", "duplicate_dividend_key"
         if cash is None or bonus is None or (has_event and row["has_invalid_div"]):
             return "BLOCK", "invalid_dividend_values"
+        if has_event and not row["has_event_reference"]:
+            return "BLOCK", "missing_or_invalid_pre_close"
         if ft is None or ft <= 0:
             return "BLOCK", "missing_or_invalid_ex_date_adj_factor"
+        if (
+            not has_event
+            and prev_day is None
+            and _coerce_row_date(row["list_date"]) == _coerce_row_date(row["trade_date"])
+            and pd.isna(row["pre_close"])
+        ):
+            return None
         if pre_close is None or pre_close <= 0:
             return "BLOCK", "missing_or_invalid_pre_close"
         if prev_day is None:
@@ -1110,9 +1200,46 @@ class DataQualityChecker:
             return "BLOCK", "missing_prev_day_adj_factor"
         if close is None or close <= 0:
             return "BLOCK", "invalid_prev_close"
+        if row["invalid_gap_factors"] > 0:
+            return "BLOCK", "missing_or_invalid_intervening_factor"
+        if _coerce_row_date(row["first_gap_ex_date"]) is not None:
+            events_by_date = {event["trade_date"]: event for event in row["suspended_events"]}
+            seen: set[date] = set()
+            for gap in row["gap_series"] if row["gap_series"] is not None else ():
+                gap_day = gap["day"]
+                factor = _to_finite_float(gap["factor"])
+                if factor is None or factor <= 0:
+                    return "BLOCK", "missing_or_invalid_intervening_factor"
+                if event := events_by_date.get(gap_day):
+                    event_result = DataQualityChecker._classify_adj_transition(
+                        {
+                            **row,
+                            **event,
+                            "adj_prev": fs,
+                            "prev_close": close,
+                            "first_gap_ex_date": None,
+                            "invalid_gap_factors": 0,
+                            "changed_gap_factors": 0,
+                        },
+                        tol,
+                    )
+                    reference = _to_finite_float(event["pre_close"])
+                    if reference is None or (
+                        event_result is not None and event_result[0] == "BLOCK"
+                    ):
+                        return "BLOCK", "intervening_ex_dividend_event"
+                    fs, close = factor, reference
+                    row["suspended_ex_reference_date"] = gap_day
+                    seen.add(gap_day)
+                elif not market_adj_ratio_matches(factor / fs, 1.0, ordinary=True):
+                    return "BLOCK", "intervening_factor_change"
+            if seen != events_by_date.keys():
+                return "BLOCK", "intervening_ex_dividend_event"
+        elif row["changed_gap_factors"] > 0:
+            return "BLOCK", "intervening_factor_change"
+
         if cash >= close:
             return "BLOCK", "prev_close_le_cash_div_per_share"
-
         rf = ft / fs
         rpx = close / pre_close
         rstd = ((1 + bonus) * close) / (close - cash)
@@ -1121,24 +1248,48 @@ class DataQualityChecker:
             return "BLOCK", "invalid_adjustment_ratio"
         row["rel_diff"] = abs(rf - rstd) / rstd
         row["reference_rel_diff"] = abs(rf - rpx) / rpx
-        if _coerce_row_date(row["first_gap_ex_date"]) is not None:
-            return "BLOCK", "intervening_ex_dividend_event"
-        if row["invalid_gap_factors"] > 0:
-            return "BLOCK", "missing_or_invalid_intervening_factor"
-        if row["changed_gap_factors"] > 0:
-            return "BLOCK", "intervening_factor_change"
 
         reference_tol = _ADJ_REFERENCE_REL_TOL + _FLOAT_REL_EPS
-        reference_agrees = row["reference_rel_diff"] <= reference_tol
+        reference_agrees = market_adj_ratio_matches(rf, rpx)
         factor_near_one = abs(rf - 1) <= reference_tol
         reference_near_one = abs(rpx - 1) <= reference_tol
-        in_dilution_range = 1 - _FLOAT_REL_EPS <= rf <= rstd * (1 + tol) + _FLOAT_REL_EPS
+        in_dilution_range = 1 - reference_tol <= rf <= rstd * (1 + tol) + _FLOAT_REL_EPS
 
         implied_ref = close / rf
-        tick_rounded = (
-            abs(pre_close - round(pre_close, 2)) <= _FLOAT_ABS_EPS
-            and abs(implied_ref - pre_close) <= _PRICE_TICK_CNY / 2 + _FLOAT_ABS_EPS
+        tick_rounded = math.isfinite(implied_ref) and (
+            (Decimal(str(close)) * Decimal(str(fs)) / Decimal(str(ft))).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            == Decimal(str(pre_close))
         )
+        if (
+            has_event
+            and rstd > 1 + _FLOAT_REL_EPS
+            and (
+                pre_close - close > _PRICE_TICK_CNY / 2 + _FLOAT_ABS_EPS
+                or (
+                    rf < 1 - _FLOAT_REL_EPS
+                    and implied_ref - close > _PRICE_TICK_CNY / 2 + _FLOAT_ABS_EPS
+                )
+            )
+        ):
+            return "BLOCK", "reverse_ex_dividend_adjustment"
+        if cash > 0:
+            price_dec = Decimal(str(close))
+            cash_dec = Decimal(str(cash))
+            cash_absorbed = (price_dec - cash_dec).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            ) == price_dec
+            if not cash_absorbed:
+                if not reference_agrees:
+                    return "BLOCK", "factor_reference_conflict"
+                cash_floor = close / (close - 0.85 * cash)
+                row["cash_ratio_floor"] = cash_floor
+                if (
+                    min(rf, rpx) <= 1 + _FLOAT_REL_EPS
+                    or min(rf, rpx) / cash_floor < 1 - reference_tol
+                ):
+                    return "BLOCK", "cash_adjustment_below_floor"
         if not reference_agrees and (
             not has_event or not tick_rounded or (factor_near_one and not reference_near_one)
         ):
@@ -1148,19 +1299,12 @@ class DataQualityChecker:
                 return "BLOCK", "unexplained_adjustment_without_event"
             return None
         both_near_one = factor_near_one and reference_near_one and reference_agrees
-        if bonus > 0 and both_near_one:
+        if bonus > 0 and cash == 0 and both_near_one:
             if in_dilution_range:
                 return "WARN", "no_ex_right_adjustment"
             return "BLOCK", "adj_ratio_outside_dilution_range"
-        if rstd > 1 + _FLOAT_REL_EPS and (
-            abs(rf - 1) <= _FLOAT_REL_EPS
-            or (cash > 0 and bonus == 0 and factor_near_one and pre_close == close)
-        ):
-            # At a half-tick tie the positive reference price rounds up to the old close.
-            b = Decimal(str(bonus))
-            theoretical_drop = (Decimal(str(cash)) + Decimal(str(close)) * b) / (1 + b)
-            if not (pre_close == close == round(close, 2) and theoretical_drop <= Decimal("0.005")):
-                return "BLOCK", "missing_ex_dividend_adjustment"
+        if cash > 0 and bonus > 0 and both_near_one:
+            return "BLOCK", "missing_ex_dividend_adjustment"
         if row["rel_diff"] <= tol + _FLOAT_REL_EPS:
             return None
         if in_dilution_range and reference_agrees:
@@ -1869,6 +2013,8 @@ class DataQualityChecker:
             try:
                 snap_df = adapter.fetch_market_spot_snapshot()
             except QuantError as exc:
+                if exc.details.get("reason") == "snapshot_truncated":
+                    raise
                 if exc.code not in _FALLBACK_ELIGIBLE_ERROR_CODES:
                     raise
                 notes.append(f"{provider_name}: [{exc.code}] {exc.message}")
@@ -1881,7 +2027,13 @@ class DataQualityChecker:
                 )
                 continue
 
-            if snap_df is None or snap_df.empty:
+            if not isinstance(snap_df, pd.DataFrame):
+                raise QuantError(
+                    DATA_QUALITY_BLOCKER,
+                    "invalid market snapshot data frame",
+                    details={"reason": "invalid_snapshot"},
+                )
+            if snap_df.empty:
                 notes.append(f"{provider_name}: empty snapshot")
                 logger.warning(
                     "Layer 2 verify source %r returned empty snapshot on %s; trying next source",
@@ -1890,15 +2042,14 @@ class DataQualityChecker:
                 )
                 continue
 
-            if "instrument_id" not in snap_df.columns or "close" not in snap_df.columns:
-                notes.append(f"{provider_name}: missing instrument_id/close columns")
-                logger.warning(
-                    "Layer 2 verify source %r missing required instrument_id/close columns "
-                    "on %s; trying next source",
-                    provider_name,
-                    trade_date.isoformat(),
+            if not snap_df.columns.is_unique or not {"instrument_id", "close"}.issubset(
+                snap_df.columns
+            ):
+                raise QuantError(
+                    DATA_QUALITY_BLOCKER,
+                    "invalid market snapshot columns",
+                    details={"reason": "invalid_snapshot"},
                 )
-                continue
 
             has_trade_date_col = "trade_date" in snap_df.columns
             working = (
@@ -1914,7 +2065,12 @@ class DataQualityChecker:
                 continue
 
             working, _dropped = _normalize_df_instrument_ids(working, provider_name=provider_name)
-            working = working.drop_duplicates(subset=["instrument_id"], keep="last")
+            if working["instrument_id"].duplicated().any():
+                raise QuantError(
+                    DATA_QUALITY_BLOCKER,
+                    "duplicate market snapshot instrument",
+                    details={"reason": "invalid_snapshot"},
+                )
             if working.empty:
                 notes.append(f"{provider_name}: no valid instrument_id rows")
                 logger.warning(
@@ -1973,9 +2129,37 @@ class DataQualityChecker:
             )
 
         canonical_df = canonical_df.drop_duplicates(subset=["instrument_id"], keep="last")
-        verify_source, spot_df, fallback_notes, has_trade_date_col = self._fetch_layer2_snapshot(
-            trade_date
-        )
+        try:
+            verify_source, spot_df, fallback_notes, has_trade_date_col = (
+                self._fetch_layer2_snapshot(trade_date)
+            )
+        except QuantError as exc:
+            cause = exc.details.get("reason")
+            if cause not in {"snapshot_truncated", "invalid_snapshot"}:
+                raise
+            truncated = cause == "snapshot_truncated"
+            report = self._build_report_and_persist(
+                trade_date=trade_date,
+                layer="layer2",
+                checks=[
+                    QualityCheckItem(
+                        check_id=cause,
+                        layer="layer2",
+                        severity="warning" if truncated else "blocker",
+                        message=f"{exc.message}; snapshot not reconciled",
+                    )
+                ],
+                report_uri=None,
+                persist_log=persist_log,
+                verified=False,
+            )
+            if not truncated:
+                raise QuantError(
+                    DATA_QUALITY_BLOCKER,
+                    exc.message,
+                    details={"reason": "invalid_snapshot"},
+                ) from None
+            return report
 
         if verify_source is None or spot_df.empty:
             detail = "; ".join(fallback_notes) if fallback_notes else "no sources configured"
@@ -1997,6 +2181,7 @@ class DataQualityChecker:
                 checks=checks,
                 report_uri=None,
                 persist_log=persist_log,
+                verified=False,
             )
 
         source_msg = f"verified against {verify_source} snapshot ({len(spot_df)} rows)"
@@ -2251,6 +2436,7 @@ class DataQualityChecker:
             checks=checks,
             report_uri=report_uri,
             persist_log=persist_log,
+            verified=all(c.severity == "pass" for c in checks),
         )
 
         if raise_on_mismatch and diff_rows:

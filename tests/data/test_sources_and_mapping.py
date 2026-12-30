@@ -7,7 +7,9 @@ import logging
 import os
 from datetime import date
 from errno import ECONNRESET
+from http.client import RemoteDisconnected
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
@@ -1526,6 +1528,7 @@ def test_akshare_index_fallback_uses_locked_sdk_with_strict_http_fake(
         timeout: float,
         allow_redirects: bool,
         http_version: Any,
+        content_callback: Any,
     ) -> Any:
         calls.append((url, params))
         response = transport.Response()
@@ -1536,7 +1539,7 @@ def test_akshare_index_fallback_uses_locked_sdk_with_strict_http_fake(
             assert len(calls) == 2
             assert url == "https://push2his.eastmoney.com/api/qt/stock/kline/get"
             response.status_code = 200
-            response.content = json.dumps({"data": data}).encode()
+            content_callback(json.dumps({"data": data}).encode())
         return response
 
     monkeypatch.setattr(transport.Session, "get", get)
@@ -1585,6 +1588,7 @@ def test_akshare_stock_distinguishes_empty_k_lines_from_bad_em_responses(
         timeout: float,
         allow_redirects: bool,
         http_version: Any,
+        content_callback: Any,
     ) -> Any:
         nonlocal calls
         calls += 1
@@ -1592,7 +1596,7 @@ def test_akshare_stock_distinguishes_empty_k_lines_from_bad_em_responses(
         assert params["secid"] == "1.600000"
         response = transport.Response()
         response.status_code = status
-        response.content = json.dumps({"rc": 0, "data": data}).encode()
+        content_callback(json.dumps({"rc": 0, "data": data}).encode())
         return response
 
     monkeypatch.setattr(transport.Session, "get", get)
@@ -1605,7 +1609,7 @@ def test_akshare_stock_distinguishes_empty_k_lines_from_bad_em_responses(
             src.fetch_daily_by_symbol("XSHG:600000", sample, sample)
         assert failure.value.code == error
         if status == 429:
-            with pytest.raises(errors.QuantError, match="Eastmoney K-lines stopped"):
+            with pytest.raises(errors.QuantError, match="push2 halted"):
                 src.fetch_daily_by_symbol("XSHG:600000", sample, sample)
     assert calls == 1
 
@@ -1622,41 +1626,27 @@ def test_akshare_kline_disconnect_stops_after_one_bounded_em_get(
 ) -> None:
     pytest.importorskip("akshare")
     curl = pytest.importorskip("curl_cffi")
+    transport = pytest.importorskip("curl_cffi.requests")
     from qw.data.sources.akshare import AKShareSource
 
-    orig_setopt = curl.Curl.setopt
-    orig_getinfo = curl.Curl.getinfo
-    options: dict[Any, Any] = {}
     calls: list[bytes] = []
 
-    def setopt(handle: Any, option: Any, value: Any) -> Any:
-        options[option] = value
-        return orig_setopt(handle, option, value)
-
-    def getinfo(handle: Any, info: Any) -> Any:
-        if info == curl.CurlInfo.OS_ERRNO and entrypoint == "stock":
-            return ECONNRESET
-        return orig_getinfo(handle, info)
-
-    def perform(_handle: Any) -> None:
-        url = options[curl.CurlOpt.URL]
-        assert options[curl.CurlOpt.TIMEOUT_MS] == 10_000
-        assert options[curl.CurlOpt.FOLLOWLOCATION] == 0
-        assert options[curl.CurlOpt.PROXY] == ""
-        assert options[curl.CurlOpt.HTTP_VERSION] == curl.CurlHttpVersion.V1_1
-        assert curl.CurlOpt.CUSTOMREQUEST not in options
-        assert curl.CurlOpt.POST not in options
-        calls.append(url)
-        options.clear()
-        if url.startswith(b"https://finance.sina.com.cn/"):
+    def get(session: Any, url: str, **options: Any) -> Any:
+        assert options["timeout"] == 10.0
+        assert options["allow_redirects"] is False
+        assert callable(options["content_callback"])
+        assert session.trust_env is False
+        assert options["http_version"] == curl.CurlHttpVersion.V1_1
+        calls.append(url.encode())
+        if url.startswith("https://finance.sina.com.cn/"):
             raise curl.CurlError("timed out", curl.CurlECode.OPERATION_TIMEDOUT)
         if entrypoint == "stock":
-            raise curl.CurlError("receive failed", curl.CurlECode.RECV_ERROR)
+            exc = curl.CurlError("receive failed", curl.CurlECode.RECV_ERROR)
+            exc.response = SimpleNamespace(infos={curl.CurlInfo.OS_ERRNO: ECONNRESET})
+            raise exc
         raise curl.CurlError("server disconnected without response", curl.CurlECode.GOT_NOTHING)
 
-    monkeypatch.setattr(curl.Curl, "setopt", setopt)
-    monkeypatch.setattr(curl.Curl, "getinfo", getinfo)
-    monkeypatch.setattr(curl.Curl, "perform", perform)
+    monkeypatch.setattr(transport.Session, "get", get)
     sample = date(2026, 7, 6)
     src = AKShareSource(sleep_fn=lambda _: pytest.fail("K-lines must not back off and retry"))
     with pytest.raises(errors.QuantError, match="upstream disconnect") as failure:
@@ -1665,7 +1655,7 @@ def test_akshare_kline_disconnect_stops_after_one_bounded_em_get(
         else:
             src.fetch_daily_by_date(sample, symbols=["XSHG:600000", "XSHE:000001"])
     assert failure.value.code == errors.SOURCE_RATE_LIMITED
-    with pytest.raises(errors.QuantError, match="Eastmoney K-lines stopped"):
+    with pytest.raises(errors.QuantError, match="push2 halted"):
         src.fetch_daily_by_symbol("XSHE:000001", sample, sample)
     assert [url.split(b"/")[2] for url in calls] == hosts
 
@@ -1759,7 +1749,7 @@ def test_stock_basic_probe_and_sync_keep_ldp_or_reject_the_whole_batch(
     )
     store = DataStore(data)
     if unknown_code:
-        assert stock.status == "unavailable" and "XSHE:309800" in stock.note
+        assert stock.status == "unavailable" and "unapproved stock code" in stock.note
         assert rc == 1
         assert not store.canonical_path("stock_basic").exists()
         assert not (data / "raw/tushare/stock_basic").exists()
@@ -1930,7 +1920,7 @@ def test_namechange_exact_exclusion_uses_real_announcement_and_raw_page_size(
                 ][offset : offset + limit]
             )
 
-    with pytest.raises(ValueError, match="X19363.SH"):
+    with pytest.raises(errors.QuantError, match="unapproved stock code"):
         TushareSource(client=Client(), namechange_page_size=2).fetch_namechange()
 
     client = Client()
@@ -2068,8 +2058,16 @@ def test_tushare_limit_and_dividend_filter_only_confirmed_b_shares(
 
     source = TushareSource(client=Client(), stock_identity_root=tmp_path)
     day = date(2026, 12, 29)
+    for read in (source.fetch_stk_limit_by_date, lambda td: source.fetch_dividends(td, td)):
+        with pytest.raises(errors.QuantError, match="unapproved stock code") as blocked:
+            read(day)
+        evidence = json.loads(Path(blocked.value.details["report_uri"]).read_text())
+        assert {x["raw_code"] for x in evidence["samples"]} == {"201873.SZ", "900901.SZ"}
+    code = codes.pop(3)
+    assert code == "201873.SZ"
+    codes.remove("900901.SZ")
     for frame in (source.fetch_stk_limit_by_date(day), source.fetch_dividends(day, day)):
-        assert set(frame["instrument_id"]) == {"XSHE:201873", "XSHE:900901", "XSHG:600000"}
+        assert set(frame["instrument_id"]) == {"XSHG:600000"}
     assert set(
         source.fetch_index_daily("XSHG:000300", date(2026, 7, 6), date(2026, 7, 7))["index_id"]
     ) == {"XSHG:000300"}
@@ -2102,33 +2100,334 @@ def test_modern_mode_keeps_current_l_and_archives_old_d_instead_of_merging(tmp_p
     assert audit["status"] == "ready" and audit["quarantine"][0]["raw_row"] == client.old
 
 
-def test_modern_eastmoney_sdk_nested_paginator_forces_one_attempt() -> None:
-    from types import SimpleNamespace
+@pytest.mark.parametrize("out", ["not-a-date", "20261229"])
+def test_modern_industry_rejects_malformed_or_conflicting_exit_after_clipping(
+    tmp_path: Path,
+    out: str,
+) -> None:
+    from qw.data.sources.tushare import TushareSource
 
-    from qw.data.sources.akshare import _one_attempt_push2
+    _write_modern_scope(tmp_path)
 
-    requests = []
+    def industry(*, is_new: str, **_kwargs: Any) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "ts_code": "600018.SH",
+                    "name": "上港集团",
+                    "l1_name": "交通运输",
+                    "in_date": "20000719" if is_new == "N" else "20061026",
+                    "out_date": None if is_new == "N" else out,
+                }
+            ]
+        )
 
-    def request(method: str, url: str, **kwargs: Any) -> SimpleNamespace:
-        requests.append((method, url, kwargs))
-        return SimpleNamespace(raise_for_status=lambda: None)
-
-    sdk: dict[str, Any] = {"http": SimpleNamespace(request_with_retry=request)}
-    exec(
-        "def _get_page(url, params):\n"
-        "    raise AssertionError('would permit the default SDK retries')\n"
-        "def fetch_paginated_data(url, params):\n"
-        "    def read_page():\n"
-        "        return _get_page(url, params)\n"
-        "    return read_page()\n"
-        "def endpoint():\n"
-        "    return fetch_paginated_data('https://82.push2.eastmoney.com/', {})\n",
-        sdk,
+    src = TushareSource(
+        client=SimpleNamespace(index_member_all=industry),
+        stock_identity_root=tmp_path,
     )
-    _one_attempt_push2(sdk["endpoint"], {})
-    assert len(requests) == 1
-    assert requests[0][2]["max_retries"] == 1
-    assert requests[0][2]["allow_redirects"] is False
+    with pytest.raises(errors.QuantError, match="industry out_date"):
+        src.fetch_industry_map()
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("short", "snapshot_truncated"),
+        ("drift", "snapshot_truncated"),
+        ("repeat", "invalid_snapshot"),
+        ("bad_schema", "invalid_snapshot"),
+        ("redirect", "invalid_snapshot"),
+        ("429", "stopped"),
+        ("disconnect", "stopped"),
+        ("market", "ok"),
+        ("mismatch", "spot_mismatch"),
+    ],
+)
+def test_locked_sdk_snapshot_raw_page_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+    reason: str,
+) -> None:
+    import akshare
+
+    from qw.core.errors import QuantError
+    from qw.data.quality import run_layer2
+    from qw.data.sources.akshare import AKShareSource
+    from qw.data.store import DataStore
+
+    assert akshare.__version__ == "1.20.98"
+    spot = akshare.stock_zh_a_spot_em
+    sdk_fetch = spot.__globals__["fetch_paginated_data"]
+    http = sdk_fetch.__globals__["http"]
+    calls: list[int] = []
+    today = date(2026, 12, 30)
+
+    def row(code: str, market: int = 1) -> dict[str, Any]:
+        keys = [*range(1, 19), *range(20, 26), 62, 115, 128, 136, 152, 1000, 1001]
+        result = {f"f{k}": 0 for k in keys}
+        result.update(
+            f12=code,
+            f13=market,
+            f14="fixture",
+            f2=11.0 if failure == "mismatch" else 10.0,
+            f5=10,
+            f6=10_000.0,
+            f15=10.1,
+            f16=9.9,
+            f17=10.0,
+            f18=10.0,
+        )
+        return result
+
+    def http_page(_method: str, _url: str, *, params: dict[str, Any], **kwargs: Any) -> Any:
+        page = int(params["pn"])
+        calls.append(page)
+        assert params["fid"] == "f12" and params["po"] == "0"
+        assert kwargs["max_retries"] == 1
+        if page == 1:
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"data": {"total": 4, "diff": [row("600000"), row("600001")]}},
+            )
+        if failure == "disconnect":
+            raise RemoteDisconnected("fixture")
+        status = {"redirect": 302, "429": 429}.get(failure, 200)
+        second = [row("600002"), row("600003")]
+        if failure == "short":
+            second.pop()
+        if failure == "repeat":
+            second = [row("600001"), row("600003")]
+        if failure == "market":
+            second = [row("600001", 0), row("600003")]
+        payload = (
+            {}
+            if failure == "bad_schema"
+            else {"data": {"total": 5 if failure == "drift" else 4, "diff": second}}
+        )
+        return SimpleNamespace(status_code=status, json=lambda: payload)
+
+    monkeypatch.setattr(http, "request_with_retry", http_page)
+    adapter = AKShareSource(client=akshare, today_fn=lambda: today, push2_run_root=tmp_path)
+    store = DataStore(tmp_path / "store")
+    store.write_canonical(
+        "daily",
+        pd.DataFrame(
+            [
+                {
+                    "trade_date": today,
+                    "instrument_id": "XSHG:600000",
+                    "open": 10.0,
+                    "high": 10.1,
+                    "low": 9.9,
+                    "close": 10.0,
+                    "pre_close": 10.0,
+                    "volume_shares": 1000,
+                    "turnover_cny": 10_000.0,
+                    "source": "fixture",
+                }
+            ]
+        ),
+    )
+    if reason in {"invalid_snapshot", "spot_mismatch"}:
+        with pytest.raises(QuantError) as raised:
+            run_layer2(store, today, sources={"akshare": adapter}, raise_on_mismatch=True)
+        code = (
+            errors.DATA_QUALITY_BLOCKER
+            if reason == "invalid_snapshot"
+            else errors.DATA_SPOT_MISMATCH
+        )
+        assert raised.value.code == code
+    else:
+        report = run_layer2(store, today, sources={"akshare": adapter})
+        if reason == "ok":
+            assert report.status == "pass" and report.verified
+        else:
+            assert report.status == "warning" and report.verified is False
+            if reason == "snapshot_truncated":
+                assert [c.check_id for c in report.checks] == ["snapshot_truncated"]
+    assert calls == [1, 2]
+    assert spot.__globals__["fetch_paginated_data"] is sdk_fetch
+    if reason == "stopped":
+        restarted = AKShareSource(client=akshare, push2_run_root=tmp_path)
+        with pytest.raises(QuantError, match="halted"):
+            restarted.fetch_market_spot_snapshot()
+        assert calls == [1, 2]
+        independent = AKShareSource(client=akshare, push2_run_root=tmp_path / "second-run")
+        with pytest.raises(QuantError, match="halted"):
+            independent.fetch_market_spot_snapshot()
+        assert calls == [1, 2, 1, 2]
+    if reason in {"snapshot_truncated", "invalid_snapshot"}:
+        from qw.core.config import DatasetRouteConfig, SourcesConfig
+        from qw.data.sync import DataSyncer
+
+        class DeniedDaily:
+            name = "tushare"
+
+            def fetch_daily_by_date(self, _day: date) -> pd.DataFrame:
+                raise QuantError(errors.SOURCE_AUTH_FAILED, "fixture primary denial")
+
+        calls.clear()
+        backup_store = DataStore(tmp_path / "backup")
+        backup_store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": today,
+                        "exchange": "XSHG",
+                        "is_open": True,
+                    }
+                ]
+            ),
+        )
+        config = SourcesConfig(
+            datasets={"daily": DatasetRouteConfig(primary="tushare", fallback=["akshare"])}
+        )
+        with pytest.raises(QuantError) as backup_error:
+            DataSyncer(
+                backup_store,
+                {"tushare": DeniedDaily(), "akshare": adapter},
+                config,
+            ).sync(today, today, datasets=["daily"])
+        assert backup_error.value.code == errors.DATA_QUALITY_BLOCKER
+        assert backup_store.read_canonical("daily").empty
+        checkpoint = backup_store.get_checkpoint("daily", today.isoformat())
+        assert checkpoint is not None and checkpoint.status == "failed"
+        assert calls == [1, 2]
+
+
+@pytest.mark.parametrize("bad_code", ["309800.SZ", "900901.SZ", "990018.SH"])
+def test_tushare_stock_ranges_reject_market_batch_with_bounded_evidence(
+    tmp_path: Path,
+    bad_code: str,
+) -> None:
+    from qw.core.errors import QuantError
+    from qw.data.sources.tushare import TushareSource
+
+    def stk_limit(**_kwargs: Any) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {"ts_code": code, "trade_date": "20261229", "up_limit": 11.0, "down_limit": 9.0}
+                for code in ("600000.SH", "900901.SH", bad_code)
+            ]
+        )
+
+    src = TushareSource(client=SimpleNamespace(stk_limit=stk_limit), stock_identity_root=tmp_path)
+    with pytest.raises(QuantError) as raised:
+        src.fetch_stk_limit_by_date(date(2026, 12, 29))
+    assert raised.value.code == errors.CFG_INVALID
+    evidence = json.loads(Path(raised.value.details["report_uri"]).read_text())
+    assert evidence["total_rejected"] == 1
+    assert evidence["samples"][0]["raw_code"] == bad_code
+
+
+def test_akshare_sina_missing_known_open_session_never_uses_eastmoney(tmp_path: Path) -> None:
+    from qw.core.errors import QuantError
+    from qw.data.sources.akshare import AKShareSource
+    from qw.data.store import DataStore
+
+    first, missing, last = date(2026, 7, 6), date(2026, 7, 7), date(2026, 7, 8)
+    store = DataStore(tmp_path)
+    store.write_canonical(
+        "trade_cal",
+        pd.DataFrame(
+            {
+                "trade_date": [first, missing, last],
+                "exchange": "XSHG",
+                "is_open": True,
+            }
+        ),
+    )
+
+    def sina(**_kwargs: Any) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "date": [first, last],
+                "open": 20.0,
+                "high": 21.0,
+                "low": 19.0,
+                "close": 20.0,
+            }
+        )
+
+    def fallback(**_kwargs: Any) -> pd.DataFrame:
+        pytest.fail("A structural calendar gap must not invoke Eastmoney")
+
+    src = AKShareSource(
+        stock_identity_root=tmp_path,
+        client=SimpleNamespace(
+            index_zh_daily_sina=sina,
+            index_zh_daily_em=fallback,
+        ),
+    )
+    with pytest.raises(QuantError, match="missing canonical open index sessions"):
+        src.fetch_index_daily("XSHG:000300", first, last)
+
+
+@pytest.mark.parametrize("rate_limited", [False, True])
+def test_locked_sdk_industry_uses_validated_codes_without_cold_name_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rate_limited: bool,
+) -> None:
+    import akshare
+
+    from qw.data.sources.akshare import AKShareSource
+
+    sdk_fetch = akshare.stock_board_industry_name_em.__globals__["fetch_paginated_data"]
+    http = sdk_fetch.__globals__["http"]
+    calls = []
+
+    def request(_method: str, _url: str, *, params: dict[str, Any], **kwargs: Any) -> Any:
+        calls.append(params["fs"])
+        assert kwargs["max_retries"] == 1
+        if rate_limited:
+            return SimpleNamespace(status_code=429)
+        if len(calls) == 1:
+            row = {f"f{n}": 1 for n in (2, 3, 4, 8, 12, 13, 14, 20, 104, 105, 128, 136, 140)}
+            row.update(f12="BK1001", f13=90, f14="板块夹具")
+        else:
+            assert "b:BK1001" in params["fs"]
+            keys = [*range(1, 19), *range(20, 26), 45, 62, 115, 128, 136, 152, 1000, 1001]
+            row = {f"f{n}": 1 for n in keys}
+            row.update(f12="600000", f13=1, f14="股票夹具")
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"data": {"total": 1, "diff": [row]}},
+        )
+
+    monkeypatch.setattr(http, "request_with_retry", request)
+    adapter = AKShareSource(client=akshare, push2_run_root=tmp_path)
+    if rate_limited:
+        with pytest.raises(errors.QuantError, match="halted"):
+            adapter.fetch_industry_map()
+        assert len(calls) == 1
+    else:
+        assert adapter.fetch_industry_map()["industry_l1"].tolist() == ["板块夹具"]
+        assert len(calls) == 2
+
+
+def test_akshare_curl_limits_body_after_stream_decoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("akshare")
+    transport = pytest.importorskip("curl_cffi.requests")
+    from qw.data.sources.akshare import AKShareSource
+
+    calls = []
+
+    def get(_session: Any, _url: str, **opts: Any) -> Any:
+        calls.append(1)
+        chunk = b"x" * (5 * 1024 * 1024)
+        receive = opts["content_callback"]
+        assert receive(chunk) == len(chunk)
+        receive(chunk)
+        pytest.fail("The decoded body limit must terminate the callback")
+
+    monkeypatch.setattr(transport.Session, "get", get)
+    with pytest.raises(errors.QuantError, match="response body exceeds size limit"):
+        AKShareSource().fetch_daily_by_symbol("XSHG:600000", date(2026, 7, 6), date(2026, 7, 6))
+    assert calls == [1]
 
 
 def test_modern_eastmoney_stop_survives_a_new_adapter(tmp_path: Path) -> None:
