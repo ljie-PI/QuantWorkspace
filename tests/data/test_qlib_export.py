@@ -1464,12 +1464,20 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                 {"trade_date": td, "instrument_id": cid, "adj_factor": 1.0, "source": "tushare"}
             )
 
+    factors = pd.DataFrame(adj_rows)
+    daily = pd.DataFrame(daily_rows).merge(
+        factors[["trade_date", "instrument_id", "adj_factor"]],
+        on=["trade_date", "instrument_id"],
+        validate="one_to_one",
+    )
+    prior_adjusted = (daily["close"] * daily["adj_factor"]).groupby(daily["instrument_id"]).shift()
+    daily["pre_close"] = (prior_adjusted / daily.pop("adj_factor")).fillna(daily["pre_close"])
     return cal_dates, {
         "trade_cal": trade_cal,
         "stock_basic": stock_basic,
         "namechange": namechange,
-        "daily": pd.DataFrame(daily_rows),
-        "adj_factor": pd.DataFrame(adj_rows),
+        "daily": daily,
+        "adj_factor": factors,
         "daily_basic": pd.DataFrame(basic_rows),
         "stk_limit": pd.DataFrame(limit_rows),
         "suspend": pd.DataFrame(suspend_rows),
@@ -3644,12 +3652,13 @@ def test_export_qlib_benchmarks_export_exclusion_and_pruning(tmp_path: Path) -> 
     assert float(f300[0]) == 1.0
     assert math.isnan(float(chg300[0]))
     assert abs(float(chg300[1]) - (3525.0 / 3500.0 - 1.0)) < 1e-6
-    # Gap at idx 3 is NaN across all fields; idx 4 change uses idx 2 (previous valid close!)
+    # No single-session return across the gap; the next consecutive pair resumes change.
     assert math.isnan(float(c300[3]))
     assert math.isnan(float(f300[3]))
     assert math.isnan(float(chg300[3]))
     assert float(f300[4]) == 1.0
-    assert abs(float(chg300[4]) - (3600.0 / 3550.0 - 1.0)) < 1e-6
+    assert math.isnan(float(chg300[4]))
+    assert float(chg300[5]) == pytest.approx(3625.0 / 3600.0 - 1.0)
 
     # Pure NumPy readback on SZ399001 (start_idx == 5)
     s399, c399 = read_qlib_bin(out_dir / "features" / "sz399001" / "close.day.bin")
@@ -5523,6 +5532,28 @@ def test_cli_closed_end_cutoff_exit_codes_and_run_meta(
 # ---------------------------------------------------------------------------
 # Phase 1.6 / T1.6.6 (#85) — Enabled Gate Registry Preflight & Future Partition Isolation
 # ---------------------------------------------------------------------------
+
+
+def test_export_qlib_stale_v1_policy_preserves_existing_output(tmp_path: Path) -> None:
+    from qw.data.quality_evidence import policy_fingerprint
+
+    store = DataStore(tmp_path / "store")
+    _seed_qlib_export_store(store)
+    out_dir = tmp_path / "out"
+    day = _CAL_DATES[0]
+    export_qlib(store, out_dir, start=day, end=day)
+    before = {p.relative_to(out_dir): p.read_bytes() for p in out_dir.rglob("*") if p.is_file()}
+
+    legacy = policy_fingerprint("market").replace("market-layer1-v2:", "market-layer1-v1:")
+    seed_layer1_qa_records(store, [day], scope="market", policy_fingerprint=legacy)
+    with pytest.raises(QuantError) as err:
+        export_qlib(store, out_dir, start=day, end=day)
+    assert err.value.code == DATA_QUALITY_BLOCKER
+    assert err.value.details["stale_count"] == 1
+    assert err.value.details["expected_policy_fingerprint"].startswith("market-layer1-v2:")
+    assert {
+        p.relative_to(out_dir): p.read_bytes() for p in out_dir.rglob("*") if p.is_file()
+    } == before
 
 
 def test_export_qlib_enabled_gate_rejects_corrupt_or_missing_registry_no_cleanup(

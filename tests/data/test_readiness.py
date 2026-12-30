@@ -1498,12 +1498,16 @@ def test_cli_policy_symmetry_custom_cwd_yaml_builtin_layer1_vs_custom_external_r
     # d_clean: all 10 instruments, with SSE:600000 jumping +30% to trigger Layer 3 fallback check
     store.write_canonical(
         "daily",
-        _make_daily_df(d_clean, instruments, close=10.0, close_by_inst={"XSHG:600000": 13.0}),
+        _make_daily_df(
+            d_clean, instruments, close=10.0, close_by_inst={"XSHG:600000": 13.0}
+        ).assign(pre_close=10.0),
     )
     store.write_canonical("adj_factor", _make_adj_df(d_clean, instruments, factor=1.0))
 
     # d_drop: 9 of 10 instruments -> 10% drop vs prior 5 sessions
-    store.write_canonical("daily", _make_daily_df(d_drop, instruments[:9], close=10.0))
+    drop_bars = _make_daily_df(d_drop, instruments[:9], close=10.0)
+    drop_bars.loc[drop_bars["instrument_id"] == instruments[0], "pre_close"] = 13.0
+    store.write_canonical("daily", drop_bars)
     store.write_canonical("adj_factor", _make_adj_df(d_drop, instruments[:9], factor=1.0))
 
     # Custom cwd config/sources.yaml with:
@@ -1898,8 +1902,7 @@ def test_lazy_external_context_skipped_when_unneeded_and_preserves_l1_artifacts_
 ) -> None:
     d1 = date(2026, 6, 1)
     instruments = ("XSHG:600000", "XSHE:000001")
-    # Seed store where d1 has a real Layer 1 warning WITH a real sample CSV
-    # (ex-dividend on d1 without prior-day history -> layer1_ex_dividend_missing_history warning).
+    # Seed a real average-price warning with a CSV, without changing the close.
     store = _seed_minimal_store(
         tmp_path / "store",
         [d1],
@@ -1908,7 +1911,7 @@ def test_lazy_external_context_skipped_when_unneeded_and_preserves_l1_artifacts_
             ("XSHG:600000", date(2026, 3, 31), date(2026, 4, 20), "revenue", 100.0, 0),
         ],
     )
-    store.write_canonical("dividend", _make_dividend_df("XSHG:600000", d1))
+    store.write_canonical("daily", _make_daily_df(d1, instruments, turnover_cny=1_050_000))
 
     # Plant a pre-existing stale CSV in quality_reports/ that must NEVER be registered!
     stale_csv = store.root / "quality_reports" / "stale_unrelated_20260601.csv"
@@ -1977,7 +1980,7 @@ def test_lazy_external_context_skipped_when_unneeded_and_preserves_l1_artifacts_
         assert meta["status"] == "failed"
         arts = meta["artifacts"]
         assert str(store.canonical_path("quality_log")) in arts
-        assert any("layer1_ex_dividend_consistency_" in u and u.endswith(".csv") for u in arts)
+        assert any("layer1_avg_price_unit_warning_" in u and u.endswith(".csv") for u in arts)
         assert str(stale_csv) not in arts
         assert len(arts) == len(set(arts))
 
@@ -2018,7 +2021,7 @@ def test_lazy_external_context_skipped_when_unneeded_and_preserves_l1_artifacts_
     assert meta_l2["status"] == "blocked"
     arts_l2 = meta_l2["artifacts"]
     assert str(store.canonical_path("quality_log")) in arts_l2
-    assert any("layer1_ex_dividend_consistency_" in u for u in arts_l2)
+    assert any("layer1_avg_price_unit_warning_" in u for u in arts_l2)
     assert any("diff_report_20260601.csv" in u for u in arts_l2)
     assert str(stale_csv) not in arts_l2
     assert len(arts_l2) == len(set(arts_l2))
@@ -2055,7 +2058,7 @@ def test_lazy_external_context_skipped_when_unneeded_and_preserves_l1_artifacts_
     assert meta_l2_int["error_code"] == DATA_QUALITY_BLOCKER
     arts_l2_int = meta_l2_int["artifacts"]
     assert str(store.canonical_path("quality_log")) in arts_l2_int
-    assert any("layer1_ex_dividend_consistency_" in u for u in arts_l2_int)
+    assert any("layer1_avg_price_unit_warning_" in u for u in arts_l2_int)
     assert str(stale_csv) not in arts_l2_int
     assert len(arts_l2_int) == len(set(arts_l2_int))
 
@@ -2080,7 +2083,7 @@ def test_on_artifacts_written_stage_order_single_uri_registrar_and_dedup(
             ("XSHG:600000", date(2026, 3, 31), date(2026, 4, 20), "revenue", 100.0, 1),
         ],
     )
-    store.write_canonical("dividend", _make_dividend_df("XSHG:600000", d1))
+    store.write_canonical("daily", _make_daily_df(d1, instruments, turnover_cny=1_050_000))
 
     # Direct DataReadiness.check callback receives newly persisted non-empty URIs per stage
     batches: list[tuple[str, ...]] = []
@@ -2090,7 +2093,7 @@ def test_on_artifacts_written_stage_order_single_uri_registrar_and_dedup(
                 "instrument_id": inst,
                 "trade_date": d1,
                 "close": 10.0,
-                "turnover_cny": 1_000_000.0,
+                "turnover_cny": 1_050_000.0,
             }
             for inst in instruments
         ]
@@ -2115,7 +2118,7 @@ def test_on_artifacts_written_stage_order_single_uri_registrar_and_dedup(
     # financial CSV (qlog already seen, never duplicated!).
     assert len(batches) >= 2
     assert batches[0][0] == str(store.canonical_path("quality_log"))
-    assert any("layer1_ex_dividend_consistency_" in u for u in batches[0])
+    assert any("layer1_avg_price_unit_warning_" in u for u in batches[0])
     assert str(store.canonical_path("quality_log")) not in batches[1]
     assert any("orphan_restatement" in u for u in batches[1])
     flattened = [u for b in batches for u in b]
@@ -2257,8 +2260,8 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
     assert cold_store.read_quality_log().empty
 
     # 2. stock_basic-only update when local trade_cal is MISSING target date T triggers
-    #    update()'s implicit trade_cal refresh -> returns 0, ZERO QA, and does NOT trigger
-    #    Class 4 recovery on existing stale observed dates!
+    #    update()'s implicit trade_cal refresh rechecks the affected open neighbor,
+    #    but does NOT trigger Class 4 recovery on unrelated stale observed dates.
     obs_dates = [date(2026, 6, 1), date(2026, 6, 2), date(2026, 6, 3)]
     imp_store = _seed_minimal_store(
         tmp_path / "imp_store",
@@ -2293,9 +2296,8 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
     assert sb_rep.explicit_market_resumed_or_unchanged is False
     sb_res = imp_readiness.after_sync(sb_rep)
     sb_res.require_ready()
-    assert sb_res.reports == ()
-    assert sb_res.market_skip_reason == "no_market_candidates"
-    assert len(imp_store.read_quality_log(layer="layer1", latest_only=False)) == rows_before_sb
+    assert [report.trade_date for report in sb_res.reports] == [obs_dates[2]]
+    assert len(imp_store.read_quality_log(layer="layer1", latest_only=False)) == rows_before_sb + 1
 
     # Verify the same missing-target-date implicit refresh through CLI `qw data update`
     t_missing_2 = date(2026, 6, 5)
@@ -2324,7 +2326,7 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
     )
     assert rc_sb_cli == EXIT_OK
     assert ("fetch_trade_cal", (t_missing_2, t_missing_2)) in sb_cli_src.calls
-    assert len(imp_store.read_quality_log(layer="layer1", latest_only=False)) == rows_before_sb
+    assert len(imp_store.read_quality_log(layer="layer1", latest_only=False)) == rows_before_sb + 1
     meta_sb = _latest_run_meta(runs_sb_cli)
     assert meta_sb["status"] == "success"
     assert meta_sb["params"]["layer1_quality"] == {}
@@ -2445,7 +2447,11 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
 
     # 5. Explicit dividend-only interrupted before QA (--skip-quality) -> resumed recovery
     #    Use a cash dividend matching adj_factor ratio cleanly so L1 passes.
-    store.write_canonical("adj_factor", _make_adj_df(obs_dates[1], instruments, factor=1.05263158))
+    ex_bars = _make_daily_df(obs_dates[1], instruments)
+    ex_bars.loc[ex_bars["instrument_id"] == instruments[0], "pre_close"] = 9.5
+    store.write_canonical("daily", ex_bars)
+    for td in obs_dates[1:]:
+        store.write_canonical("adj_factor", _make_adj_df(td, instruments[:1], factor=1.05263158))
     div_src = _FakeSource(
         "tushare",
         trade_cal=flip_back_cal,
@@ -2475,7 +2481,9 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
         "tushare",
         trade_cal=flip_back_cal,
         stock_basic=_make_stock_basic_df(instruments),
-        daily_by_date={obs_dates[0]: _make_daily_df(obs_dates[0], instruments, close=10.2)},
+        daily_by_date={
+            obs_dates[0]: _make_daily_df(obs_dates[0], instruments, turnover_cny=1_005_000)
+        },
     )
     rw_rep = DataSyncer(store, {"tushare": rewrite_src}, cfg).sync(
         obs_dates[0], obs_dates[0], datasets=["daily"], resume=False
