@@ -67,7 +67,7 @@ def run_command(command: list[str], env: dict[str, str]) -> int:
 
 def offline(benchmark: bool) -> int:
     env = os.environ.copy()
-    for key in (TOKEN, "QW_RUN_ONLINE_TESTS", *STORAGE_ENV):
+    for key in (TOKEN, "UV_ENV_FILE", "QW_RUN_ONLINE_TESTS", *STORAGE_ENV):
         env.pop(key, None)
 
     dev = [*UV_RUN, "--offline", "--extra", "dev"]
@@ -269,18 +269,16 @@ def online(args: argparse.Namespace) -> int:
     if not config.is_file():
         raise ValueError(f"--sources-config not found: {config}")
 
+    env = {} if args.dry_run else os.environ.copy()
     if not args.dry_run:
-        if not os.environ.get(TOKEN, "").strip():
-            raise ValueError(
-                f"set {TOKEN} in the shell environment before running online "
-                f"(e.g. export {TOKEN}='your-token'; .env is not loaded)"
-            )
+        from qw._tushare_token import resolve_tushare_token
+
+        env[TOKEN] = resolve_tushare_token(env, env_file=ROOT / ".env")
         require_post_close_today(trade_date)
 
     output = plan_output_path(args.output_dir, dry_run=args.dry_run)
     result = 1
     try:
-        env = os.environ.copy()
         env.update({key: str(output / name) for key, name in STORAGE_ENV.items()})
         if args.dry_run:
             print("Dry-run only: no uv or qw commands will run; no output directory is created.")
@@ -321,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         "--benchmark", action="store_true", help="also run the opt-in p95 benchmark"
     )
     real = modes.add_parser("online", help="validate Tushare + AKShare in a fresh directory")
+    real.description = f"{TOKEN} comes from the process environment or the repository root .env."
     real.add_argument("--start", required=True, type=iso_date, help="first historical market date")
     real.add_argument(
         "--date", type=iso_date, help="post-close open session (default: today in Shanghai)"
@@ -366,4 +365,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Keep the no-project entry point usable with the shared standard-library resolver.
+    sys.path.insert(0, str(ROOT / "src"))
     raise SystemExit(main())

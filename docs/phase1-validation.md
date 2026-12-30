@@ -26,18 +26,18 @@ uv run --offline --no-project --no-env-file python scripts/validate_phase1.py on
 
 真源在**当天确认开市且北京时间 15:30 后**运行，等两家数据实际到齐。AKShare Layer 2 使用当前快照，部分行没有上游日期时会填当天；不能拿它来验历史或闭市日。实跑不带 `--date` 就取上海当天；`--start` 选最近数个已开市日作为历史窗口起点。脚本将历史终点设为目标前一自然日，由 `qw` 依日历只拉开市日：例如周一验证时自动覆盖周末日历且不漏掉上一个开市日。节假日即使是工作日也不要实跑。
 
+首次设置：`cp .env.example .env`（已有 `.env` 就不要覆盖），到 [Tushare Pro 官网](https://tushare.pro/) 的个人主页复制 token，在 `.env` 中替换 `TUSHARE_TOKEN=your_tushare_token_here` 的等号右侧。**绝不提交 `.env`**，也不要把 token 放进命令参数或日志。
+
 ```bash
 uv sync --locked --extra sources
-read -r -s -p 'Tushare Pro token: ' TUSHARE_TOKEN; printf '\n'
-export TUSHARE_TOKEN
-
-# 将 MARKET_START 设置为实际历史窗口的首个开市日，例如 MARKET_START=2026-03-19。
+read -r -p '历史市场回补起始日 (YYYY-MM-DD，建议最近数日): ' MARKET_START
 uv run --offline --no-project --no-env-file python scripts/validate_phase1.py online \
   --start "$MARKET_START" --instruments XSHG:600000
-unset TUSHARE_TOKEN
 ```
 
-凭据变量是 **`TUSHARE_TOKEN`**，不要放进命令参数、日志或 Git；脚本不读取/执行 `.env`（仓库按 `.env*` 忽略它）。外层 `--offline --no-project` 只运行标准库入口；**不限制真源子命令的网络**。真源总是使用新建临时目录或 `--output-dir /path/to/new-validation-dir`（父目录须已存在、目标不能存在）。脚本覆盖子进程的 `QUANT_DATA_DIR`、`QUANT_RUNS_DIR`，并显式传存储、运行日志和导出路径；不要把新目录放进正式数据树。dry-run 不解析凭据、不创建目录、不启动 `uv` 或 `qw` 子进程。
+非空进程环境 `TUSHARE_TOKEN` 优先于 `.env`；要改用文件可先运行 `unset TUSHARE_TOKEN`。脚本的 `online` 模式只读仓库根 `.env` 的 `TUSHARE_TOKEN`，支持单行值、单双引号、空行、注释和 `export`，不执行或展开文件内容，不加载其他键，也不修改当前 shell。直接运行 `uv run --no-env-file --extra sources qw data …` 时，默认 Tushare 适配器只在真正需要凭据时回退读取**当前目录**的 `.env`，不会向上找。空值、模板占位符和无效写法不会用于认证；直接 `qw data probe` 仍会写能力清单，Tushare 拒绝的原因见其探针记录。
+
+`--no-env-file` 禁止 **uv** 批量加载 dotenv（包括 `UV_ENV_FILE` 指定的文件）；不禁用脚本或 Tushare 在真源路径中对单个变量的读取。外层 `--offline --no-project` 只运行标准库入口；**不限制真源子命令的网络**。真源总是使用新建临时目录或 `--output-dir /path/to/new-validation-dir`（父目录须已存在、目标不能存在）。脚本覆盖子进程的 `QUANT_DATA_DIR`、`QUANT_RUNS_DIR`，并显式传存储、运行日志和导出路径；不要把新目录放进正式数据树。dry-run 和离线模式不读 `.env`；dry-run 也不创建目录或启动 `uv` / `qw` 子进程。
 
 流程是 `probe → 历史 sync → 当日 update → financial_pit sync → market check(all) → financial_pit check(1) → export-qlib`。市场 sync/update 均带 `--index-ids XSHG:000300`；财报 Layer 1 用与统一导出相同的目标截止日。产物保留：`capabilities.yaml`、`data_store/canonical`（含 `quality_log.parquet`）、`data_store/quality_reports`（触发时）、`runs/*/run_meta.json`、`qlib_data`（成功导出时）。真源第一处失败即停止：`0` 为正常或告警，`2` 为质量阻断或对账差异，`1` 为执行/参数错误。`0` **不等于**对账通过：打开探针核实 `verified/denied/unavailable`，确认 Layer 2 正常取到 AKShare，并抽查 `adj_factor`/财报没有跨源混写。不要用 `--skip-quality` 或 `--allow-unverified` 绕过门禁。
 
@@ -51,8 +51,8 @@ unset TUSHARE_TOKEN
 export QUANT_DATA_DIR=/path/to/validation-dir/data_store
 uv run --offline --no-project --no-env-file python scripts/validate_phase1.py viz \
   --data-dir "$QUANT_DATA_DIR" --port 2718
-uv run --extra viz qw viz data --data-dir "$QUANT_DATA_DIR" --port 2718
-uv run --extra viz marimo run src/qw/viz/data_app.py --host 127.0.0.1 --port 2718 \
+uv run --no-env-file --extra viz qw viz data --data-dir "$QUANT_DATA_DIR" --port 2718
+uv run --no-env-file --extra viz marimo run src/qw/viz/data_app.py --host 127.0.0.1 --port 2718 \
   -- --data-dir "$QUANT_DATA_DIR"
 ```
 

@@ -196,7 +196,7 @@ Phase 1.6 的 library 基础卡 T1.6.1/T1.6.6 不要求独立 CLI 或 `run_meta.
 
 | 变量名 | 用途 | 离线测试要求 |
 |---|---|---|
-| `TUSHARE_TOKEN` | Tushare Pro 2,000 积分接口凭据（仅 `data probe/sync/update` 使用） | 离线测试禁止读取或依赖 |
+| `TUSHARE_TOKEN` | Tushare Pro 接口凭据：非空进程环境优先；真源 CLI 回退当前目录 `.env`，验证脚本回退仓库根 `.env`（见[验证手册](../phase1-validation.md)） | 离线测试禁止读取或依赖 |
 | `QUANT_QMT_EXPORT_DIR` | 已不再参与行情采集（QMT 行情采集已移除；若存在会在加载运行时路径时告警并忽略）；仅作为 Phase 4 QMT 目标文件跟随后续配置的独立目录语义保留 | 离线迁移测试验证告警与忽略语义 |
 | `QUANT_DATA_DIR` | 覆盖默认本地数据目录 `./data_store` | 离线测试使用 `tmp_path` |
 | `QUANT_RUNS_DIR` | 覆盖默认运行输出目录 `./runs` | 离线测试使用 `tmp_path` |

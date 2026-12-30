@@ -13,11 +13,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
 
+from qw._tushare_token import TushareTokenError, resolve_tushare_token
 from qw.core.config import FinancialBatchMode, TushareSourceConfig
 from qw.core.errors import (
     CFG_INVALID,
@@ -412,6 +414,7 @@ class TushareSource:
         *,
         token: str | None = None,
         client: Any | None = None,
+        env_file: Path | None = None,
         config: TushareSourceConfig | None = None,
         max_calls_per_min: int | None = None,
         retry_times: int | None = None,
@@ -485,7 +488,7 @@ class TushareSource:
         self._today_fn = today_fn
         self._probe_sample_date = probe_sample_date
         self._sdk_version = sdk_version
-        # Never read TUSHARE_TOKEN from os.environ in __init__ (lazy env lookup in _get_client)
+        self._env_file = env_file
         self._explicit_token: str | None = (
             token.strip() or None if token is not None else None
         )
@@ -515,13 +518,14 @@ class TushareSource:
         if self._client is not None:
             return self._client
         if self._resolved_token is None:
-            self._resolved_token = os.environ.get("TUSHARE_TOKEN", "").strip() or None
-        if not self._resolved_token:
-            raise QuantError(
-                code=SOURCE_AUTH_FAILED,
-                message="TUSHARE_TOKEN environment variable is not set",
-                details={"provider": self.name, "reason": "auth_failed"},
-            )
+            try:
+                self._resolved_token = resolve_tushare_token(os.environ, env_file=self._env_file)
+            except TushareTokenError as exc:
+                raise QuantError(
+                    code=SOURCE_AUTH_FAILED,
+                    message=str(exc),
+                    details={"provider": self.name, "reason": "auth_failed"},
+                ) from None
         try:
             ts = importlib.import_module("tushare")
         except ImportError as exc:

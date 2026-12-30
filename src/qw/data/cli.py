@@ -13,6 +13,7 @@ from typing import Any, Final, cast, get_args
 
 from pydantic import ValidationError
 
+from qw._tushare_token import TOKEN_ENV
 from qw.core.config import (
     RuntimePathsConfig,
     SourcesConfig,
@@ -58,7 +59,7 @@ EXIT_BLOCKED: Final[int] = 2
 
 
 def _redact_message(text: str) -> str:
-    env_token = os.environ.get("TUSHARE_TOKEN", "").strip() or None
+    env_token = os.environ.get(TOKEN_ENV, "").strip() or None
     return redact_token(text, token=env_token)
 
 
@@ -150,11 +151,11 @@ def build_default_sources(
     """Instantiate default production DataSource adapters (tushare, akshare).
 
     ``runtime_paths`` is accepted only to match the public ``SourceFactory`` signature;
-    built-in network adapters no longer read local runtime directories.
+    the CLI's dotenv fallback is read lazily from the current directory by Tushare.
     """
     del runtime_paths
     return {
-        "tushare": TushareSource(config=sources_config.tushare),
+        "tushare": TushareSource(config=sources_config.tushare, env_file=Path(".env")),
         "akshare": AKShareSource(),
     }
 
