@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections import Counter
 from collections.abc import Hashable, Mapping, Sequence
 from datetime import date, datetime
 from pathlib import Path
@@ -16,6 +18,7 @@ import pandas as pd
 from qw._phase1_identity import MODERN_POLICY, MODERN_START, SCOPE_FILE, scope_intent
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data.sources._common import B_SHARE_CODE_RE
 
 if TYPE_CHECKING:
     from qw.data.store import DataStore
@@ -24,6 +27,8 @@ LEGACY_CODE = "T600018.SH"
 CURRENT_CODE = "600018.SH"
 CURRENT_ID = "XSHG:600018"
 EVENT_LEGACY_CODE = "T00018.SH"
+UNLISTED_NAMECHANGE_CODE = "X19363.SH"
+_REJECTION_SAMPLE_LIMIT = 12
 AUDIT_DIR = "stock_identity_audit"
 CURRENT_OFFICIAL_LISTING_DATE = "2006-10-26"
 _COUNTERS = (
@@ -231,6 +236,7 @@ def record_modern_rows(
     *,
     provider: str = "tushare",
     token: str | None = None,
+    page_offset: int | None = None,
 ) -> None:
     if not events:
         return
@@ -244,6 +250,7 @@ def record_modern_rows(
             "provider": provider,
             "endpoint": endpoint,
             "captured_at": datetime.now(SHANGHAI_TZ).isoformat(),
+            "page_offset": page_offset,
             "events": events,
         },
     )
@@ -254,6 +261,7 @@ def manifest_identity_evidence(root: Path) -> dict[str, Any] | None:
     if scope is None:
         return None
     counts: dict[str, int] = {}
+    excluded_b_shares: Counter[str] = Counter()
     audit_paths = (root / AUDIT_DIR).glob("*.json")
     row_paths = (root / AUDIT_DIR / "rows").glob("*.json")
     for path in (*audit_paths, *row_paths):
@@ -264,18 +272,84 @@ def manifest_identity_evidence(root: Path) -> dict[str, Any] | None:
                 counts[code] = counts.get(code, 0) + 1
             for entry in report.get("events", ()):
                 if entry["disposition"] == "quarantined":
-                    counts[EVENT_LEGACY_CODE] = counts.get(EVENT_LEGACY_CODE, 0) + 1
+                    code = entry["raw_row"]["ts_code"]
+                    counts[code] = counts.get(code, 0) + 1
+                elif entry["disposition"] == "excluded_b_share":
+                    excluded_b_shares[report["endpoint"]] += 1
         except (OSError, KeyError, TypeError, ValueError):
             raise _blocked("unreadable modern identity audit", path) from None
     return {
         **scope,
         "audit_directory": AUDIT_DIR,
         "quarantine_observations_including_replays": counts,
+        "b_share_exclusions_including_replays_by_endpoint": dict(excluded_b_shares),
     }
 
 
+def _safe_rejected_code(value: Any, token: str | None) -> tuple[str, str]:
+    if not isinstance(value, str):
+        if pd.api.types.is_scalar(value) and pd.isna(value):
+            return "<missing>", "missing_code"
+        return "<non-string>", "non_string_code"
+    if not value:
+        return "<empty>", "missing_code"
+    if token and (token in value or (len(value) >= 6 and value in token)):
+        return "<redacted>", "unsafe_code"
+    if not re.fullmatch(r"[A-Za-z0-9]{1,10}(?:\.[A-Za-z0-9]{1,6})?", value):
+        return "<redacted>", "unsafe_code"
+    return value, "unapproved_code"
+
+
+def _reject_stock_codes(
+    root: Path,
+    endpoint: str,
+    values: Sequence[Any],
+    *,
+    token: str | None,
+    page_offset: int | None,
+) -> NoReturn:
+    counts = Counter(_safe_rejected_code(value, token) for value in values)
+    samples = [
+        {"raw_code": code, "reason": reason, "count": count}
+        for (code, reason), count in list(counts.items())[:_REJECTION_SAMPLE_LIMIT]
+    ]
+    path = root / AUDIT_DIR / "rejections" / f"{uuid4().hex}.json"
+    _persist_json(
+        path,
+        {
+            "scope": modern_scope(root),
+            "provider": "tushare",
+            "endpoint": endpoint,
+            "captured_at": datetime.now(SHANGHAI_TZ).isoformat(),
+            "page_offset": page_offset,
+            "total_rejected": len(values),
+            "groups": len(counts),
+            "samples": samples,
+            "truncated": len(counts) > _REJECTION_SAMPLE_LIMIT,
+        },
+    )
+    example = next((str(s["raw_code"]) for s in samples if s["reason"] == "unapproved_code"), None)
+    hint = f", e.g. {example}" if example is not None else ""
+    raise QuantError(
+        CFG_INVALID,
+        f"unapproved stock code returned by {endpoint}: {len(values)} row(s){hint}; "
+        f"evidence={path}",
+        details={
+            "endpoint": endpoint,
+            "page_offset": page_offset,
+            "total_rejected": len(values),
+            "report_uri": str(path),
+        },
+    )
+
+
 def modern_source_rows(
-    root: Path, endpoint: str, frame: pd.DataFrame, *, token: str | None = None
+    root: Path,
+    endpoint: str,
+    frame: pd.DataFrame,
+    *,
+    token: str | None = None,
+    page_offset: int | None = None,
 ) -> pd.DataFrame:
     base = endpoint.removesuffix("_vip")
     if frame.empty or base not in _SOURCE_AXES or modern_scope(root) is None:
@@ -283,20 +357,26 @@ def modern_source_rows(
     if "ts_code" not in frame.columns:
         block_identity_coverage(root, reason=f"{endpoint} omitted its security identifiers")
     codes = frame["ts_code"].astype("string")
-    allow_legacy = base in {"dividend", "index_member_all"}
+    allowed_alias = (
+        EVENT_LEGACY_CODE
+        if base in {"dividend", "index_member_all"}
+        else UNLISTED_NAMECHANGE_CODE
+        if base == "namechange"
+        else None
+    )
     native = codes.str.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", na=False)
-    if allow_legacy:
-        native |= codes.eq(EVENT_LEGACY_CODE).fillna(False)
-    unapproved = not native.all()
-    offsets = [
-        i
-        for i, code in enumerate(codes.tolist())
-        if isinstance(code, str)
-        and (code == CURRENT_CODE or (allow_legacy and code == EVENT_LEGACY_CODE))
-    ]
+    review = codes.eq(CURRENT_CODE).fillna(False)
+    if allowed_alias is not None:
+        alias = codes.eq(allowed_alias).fillna(False)
+        native |= alias
+        review |= alias
+    if base in {"stk_limit", "dividend"}:
+        review |= codes.str.fullmatch(B_SHARE_CODE_RE, na=False)
+    rejected = frame.loc[~native, "ts_code"].tolist()
+    offsets = [i for i, selected in enumerate(review) if selected]
     if not offsets:
-        if unapproved:
-            raise QuantError(CFG_INVALID, f"unapproved stock code returned by {endpoint}")
+        if rejected:
+            _reject_stock_codes(root, endpoint, rejected, token=token, page_offset=page_offset)
         return frame
     result = frame.copy().reset_index(drop=True)
     drop: list[int] = []
@@ -312,7 +392,17 @@ def modern_source_rows(
             if key in _EVIDENCE_FIELDS
         }
         code = row["ts_code"]
-        if code == EVENT_LEGACY_CODE:
+        if B_SHARE_CODE_RE.fullmatch(str(code)):
+            drop.append(offset)
+            disposition, reason = "excluded_b_share", "confirmed B share outside A-share scope"
+        elif code == UNLISTED_NAMECHANGE_CODE:
+            if _date(row.get("ann_date")) is None:
+                block_identity_coverage(
+                    root, reason="missing X19363.SH namechange announcement date"
+                )
+            drop.append(offset)
+            disposition, reason = "quarantined", "approved exact unlisted IPO applicant"
+        elif code == EVENT_LEGACY_CODE:
             if base == "dividend" and (effective is None or effective >= MODERN_START):
                 block_identity_coverage(
                     root, reason="unproven modern dividend under historical alias"
@@ -343,9 +433,9 @@ def modern_source_rows(
         else:
             continue
         events.append({"disposition": disposition, "reason": reason, "raw_row": raw})
-    record_modern_rows(root, endpoint, events, token=token)
-    if unapproved:
-        raise QuantError(CFG_INVALID, f"unapproved stock code returned by {endpoint}")
+    record_modern_rows(root, endpoint, events, token=token, page_offset=page_offset)
+    if rejected:
+        _reject_stock_codes(root, endpoint, rejected, token=token, page_offset=page_offset)
     return result.drop(index=drop)
 
 

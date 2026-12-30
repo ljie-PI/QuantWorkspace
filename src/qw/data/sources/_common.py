@@ -14,7 +14,7 @@ from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import classify_stock_symbol, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
 
-B_SHARE_PREFIX3: tuple[str, ...] = ("900", "200")
+B_SHARE_CODE_RE = re.compile(r"(?:900[0-9]{3}\.SH|200[0-9]{3}\.SZ|201872\.SZ)")
 
 _TOKEN_ASSIGN_RE = re.compile(
     r"""(token\s*[=:]\s*)(?:(["'])([^"']*)\2|([^\s,;'"\)\]]+))""",
@@ -184,9 +184,9 @@ def first_present(rec: Mapping[Hashable, Any], keys: Sequence[str]) -> Any:
     return None
 
 
-def is_b_share_symbol(symbol: str) -> bool:
-    """Return True if a 6-digit symbol has a Shanghai/Shenzhen B-share prefix."""
-    return symbol.strip().startswith(B_SHARE_PREFIX3)
+def is_b_share_code(code: str) -> bool:
+    """Recognize B-share ranges only at the correct MIC, plus Shenzhen's 招港B."""
+    return B_SHARE_CODE_RE.fullmatch(code) is not None
 
 
 def infer_a_share_instrument_id(raw_code: Any) -> str | None:

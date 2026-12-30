@@ -41,6 +41,7 @@ from qw.data._stock_identity import (
     CURRENT_ID,
     StockBasicIdentityAudit,
     load_identity_scope,
+    modern_scope,
     modern_source_rows,
 )
 from qw.data.financial_pit_policy import (
@@ -63,7 +64,7 @@ from qw.data.sources._common import (
     TRADE_CAL_COLS,
     first_present,
     fmt_date,
-    is_b_share_symbol,
+    is_b_share_code,
     normalize_closed_intervals_to_half_open,
     parse_optional_date,
     parse_required_date,
@@ -659,7 +660,27 @@ class TushareSource:
                     self._call_timestamps.popleft()
         self._call_timestamps.append(now)
 
-    def _call_api(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
+    def _filter_source_rows(
+        self, endpoint: str, frame: pd.DataFrame, *, page_offset: int | None = None
+    ) -> pd.DataFrame:
+        if self._stock_identity_root is not None:
+            frame = modern_source_rows(
+                self._stock_identity_root,
+                endpoint,
+                frame,
+                token=self._resolved_token,
+                page_offset=page_offset,
+            )
+        if endpoint in {"stk_limit", "dividend"} and "ts_code" in frame.columns:
+            excluded = frame["ts_code"].map(
+                lambda code: isinstance(code, str) and is_b_share_code(code)
+            )
+            if excluded.any():
+                logger.info("tushare %s excluded %d B-share row(s)", endpoint, excluded.sum())
+                return frame.loc[~excluded]
+        return frame
+
+    def _call_api(self, endpoint: str, *, _filter_rows: bool = True, **kwargs: Any) -> pd.DataFrame:
         client = self._get_client()
         fn = getattr(client, endpoint, None)
         if fn is None:
@@ -678,11 +699,7 @@ class TushareSource:
                 if raw is None:
                     return pd.DataFrame()
                 frame = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
-                if self._stock_identity_root is not None:
-                    return modern_source_rows(
-                        self._stock_identity_root, endpoint, frame, token=self._resolved_token
-                    )
-                return frame
+                return self._filter_source_rows(endpoint, frame) if _filter_rows else frame
             except QuantError:
                 raise
             except Exception as exc:
@@ -793,7 +810,9 @@ class TushareSource:
         prev_page: pd.DataFrame | None = None
         pages: list[pd.DataFrame] = []
         while True:
-            page = self._call_api(endpoint, limit=page_size, offset=offset, **kwargs)
+            page = self._call_api(
+                endpoint, _filter_rows=False, limit=page_size, offset=offset, **kwargs
+            )
             page_num += 1
             if prev_page is not None and not page.empty and _pages_equal(page, prev_page):
                 raise QuantError(
@@ -811,7 +830,9 @@ class TushareSource:
                     ),
                 )
             if not page.empty:
-                pages.append(page)
+                filtered = self._filter_source_rows(endpoint, page, page_offset=offset)
+                if not filtered.empty:
+                    pages.append(filtered)
             prev_page = page
             if len(page) < page_size:
                 break
@@ -910,15 +931,12 @@ class TushareSource:
         rec: Mapping[Hashable, Any], *, inspect_identity: bool = False
     ) -> dict[str, Any] | None:
         ts_code = str(rec.get("ts_code", "")).strip()
-        raw_symbol = str(rec.get("symbol", "")).strip()
-        if not raw_symbol and "." in ts_code:
-            raw_symbol = ts_code.split(".")[0]
         curr_raw = rec.get("curr_type")
         currency = (
             str(curr_raw).strip().upper() if curr_raw is not None and not pd.isna(curr_raw) else ""
         )
         instrument_id = normalize_instrument_id(ts_code) if inspect_identity else None
-        if (currency and currency != "CNY") or is_b_share_symbol(raw_symbol):
+        if (currency and currency != "CNY") or is_b_share_code(ts_code):
             return None
 
         instrument_id = instrument_id or normalize_instrument_id(ts_code)
@@ -1018,10 +1036,13 @@ class TushareSource:
         raise audit.blocked()
 
     def fetch_namechange(self) -> pd.DataFrame:
+        fields = _NAMECHANGE_FIELDS
+        if self._stock_identity_root is not None and modern_scope(self._stock_identity_root):
+            fields += ",ann_date"
         raw = self._fetch_paginated(
             "namechange",
             page_size=self.namechange_page_size,
-            fields=_NAMECHANGE_FIELDS,
+            fields=fields,
         )
         if raw.empty:
             return pd.DataFrame(columns=NAMECHANGE_COLS)
@@ -1607,8 +1628,7 @@ class TushareSource:
                 and instrument_id != expected_instrument_id
             ):
                 continue
-            _, symbol = instrument_id.split(":", 1)
-            if is_b_share_symbol(symbol):
+            if is_b_share_code(_to_tushare_code(instrument_id)):
                 counts["b_share"] += 1
                 continue
 

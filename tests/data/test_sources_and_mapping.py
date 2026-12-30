@@ -1893,6 +1893,197 @@ def test_modern_identity_filters_by_endpoint_axis_and_preserves_audit(tmp_path: 
     }
 
 
+def _write_modern_scope(root: Path) -> None:
+    from qw._phase1_identity import SCOPE_FILE, scope_intent
+
+    marker = scope_intent(date(2026, 12, 16), date(2026, 12, 30), warmup_start=date(2026, 9, 11))
+    (root / SCOPE_FILE).write_text(json.dumps(marker), encoding="utf-8")
+
+
+def test_namechange_exact_exclusion_uses_real_announcement_and_raw_page_size(
+    tmp_path: Path,
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    _write_modern_scope(tmp_path)
+    observed = {
+        "ts_code": "X19363.SH",
+        "name": "万联证券",
+        "ann_date": "20190820",
+        "start_date": "20190821",
+        "end_date": None,
+    }
+
+    class Client:
+        def __init__(self) -> None:
+            self.offsets: list[int] = []
+            self.fields: list[str] = []
+
+        def namechange(self, *, limit: int, offset: int, fields: str) -> pd.DataFrame:
+            self.offsets.append(offset)
+            self.fields.append(fields)
+            return pd.DataFrame(
+                [
+                    observed,
+                    {**observed, "ts_code": "600000.SH", "name": "浦发银行"},
+                    {**observed, "ts_code": "302132.SZ", "name": "中航成飞"},
+                ][offset : offset + limit]
+            )
+
+    with pytest.raises(ValueError, match="X19363.SH"):
+        TushareSource(client=Client(), namechange_page_size=2).fetch_namechange()
+
+    client = Client()
+    result = TushareSource(
+        client=client, namechange_page_size=2, stock_identity_root=tmp_path
+    ).fetch_namechange()
+    assert client.offsets == [0, 2]
+    assert all("ann_date" in fields.split(",") for fields in client.fields)
+    assert set(result["instrument_id"]) == {"XSHG:600000", "XSHE:302132"}
+    (path,) = (tmp_path / "stock_identity_audit" / "rows").glob("*.json")
+    audit = json.loads(path.read_text(encoding="utf-8"))
+    assert audit["endpoint"] == "namechange" and audit["page_offset"] == 0
+    assert audit["events"][0]["raw_row"] == observed
+
+
+def test_modern_namechange_blocker_links_bounded_sanitized_evidence_without_partial_writes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from qw.__main__ import main
+    from qw.data.sources.tushare import TushareSource
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _write_modern_scope(data)
+    token = "synthetic-token-must-not-leak"
+    bad_codes: list[str | None] = [
+        "X19364.SH",
+        None,
+        "control\ncode",
+        token,
+        "A" * 100,
+        *(f"X{i:05}.SH" for i in range(20)),
+    ]
+
+    class Client(IdentityStockClient):
+        def namechange(self, *, limit: int, offset: int, fields: str) -> pd.DataFrame:
+            codes = ["600000.SH", *bad_codes]
+            return pd.DataFrame(
+                [
+                    {"ts_code": code, "name": "样本", "start_date": "20190821"}
+                    for code in codes[offset : offset + limit]
+                ]
+            )
+
+    src = TushareSource(client=Client(), token=token, stock_identity_root=data)
+    runs = tmp_path / "runs"
+    rc = main(
+        [
+            "data",
+            "sync",
+            "--start",
+            "2026-09-11",
+            "--end",
+            "2026-12-29",
+            "--index-ids",
+            "XSHG:000300",
+            "--data-dir",
+            str(data),
+            "--runs-dir",
+            str(runs),
+        ],
+        source_factory=lambda *_: {"tushare": src},
+    )
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "[CFG_INVALID]" in err and "X19364.SH" in err
+    (meta_path,) = runs.glob("*/run_meta.json")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    evidence_path = next(Path(uri) for uri in meta["artifacts"] if "/rejections/" in uri)
+    assert str(evidence_path) in err
+    text = evidence_path.read_text(encoding="utf-8")
+    evidence = json.loads(text)
+    assert evidence["page_offset"] == 0 and evidence["total_rejected"] == len(bad_codes)
+    assert evidence["truncated"] and len(evidence["samples"]) < len(bad_codes)
+    assert any(sample["raw_code"] == "X19364.SH" for sample in evidence["samples"])
+    assert token not in err + text and "control\\ncode" not in text and "A" * 100 not in text
+    assert not (data / "canonical/namechange.parquet").exists()
+    assert not (data / "raw/tushare/namechange").exists()
+    from qw.data.store import DataStore
+
+    checkpoint = DataStore(data).get_checkpoint("namechange", "2026-09-11_2026-12-29")
+    assert checkpoint is not None and str(evidence_path) in (checkpoint.note or "")
+
+
+def test_namechange_exception_requires_announcement_and_cannot_escape_endpoint(
+    tmp_path: Path,
+) -> None:
+    from qw.data._stock_identity import modern_source_rows
+
+    _write_modern_scope(tmp_path)
+    sample = pd.DataFrame([{"ts_code": "X19363.SH", "name": "万联证券", "start_date": "20190821"}])
+    with pytest.raises(errors.QuantError, match="missing X19363.SH namechange announcement") as exc:
+        modern_source_rows(tmp_path, "namechange", sample)
+    assert exc.value.code == errors.DATA_QUALITY_BLOCKER
+    with pytest.raises(errors.QuantError, match="unapproved stock code") as off_endpoint:
+        modern_source_rows(tmp_path, "daily", sample)
+    assert off_endpoint.value.code == errors.CFG_INVALID
+    (tmp_path / "stock_identity_audit" / "rows").touch()
+    with pytest.raises(errors.QuantError, match="cannot persist required") as no_archive:
+        modern_source_rows(tmp_path, "namechange", sample.assign(ann_date="20190821"))
+    assert no_archive.value.code == errors.DATA_QUALITY_BLOCKER
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_tushare_limit_and_dividend_filter_only_confirmed_b_shares(
+    tmp_path: Path, scoped: bool
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    if scoped:
+        _write_modern_scope(tmp_path)
+    codes = ["900901.SH", "200581.SZ", "201872.SZ", "201873.SZ", "900901.SZ", "600000.SH"]
+
+    class Client(FakeTushareClient):
+        def stk_limit(self, **kwargs: Any) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {"ts_code": c, "trade_date": "20261229", "up_limit": 11.0, "down_limit": 9.0}
+                    for c in codes
+                ]
+            )
+
+        def dividend(self, **kwargs: Any) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {
+                        "ts_code": c,
+                        "div_proc": "实施",
+                        "ex_date": "20261229",
+                        "end_date": "20260930",
+                    }
+                    for c in codes
+                ]
+            )
+
+    source = TushareSource(client=Client(), stock_identity_root=tmp_path)
+    day = date(2026, 12, 29)
+    for frame in (source.fetch_stk_limit_by_date(day), source.fetch_dividends(day, day)):
+        assert set(frame["instrument_id"]) == {"XSHE:201873", "XSHE:900901", "XSHG:600000"}
+    assert set(
+        source.fetch_index_daily("XSHG:000300", date(2026, 7, 6), date(2026, 7, 7))["index_id"]
+    ) == {"XSHG:000300"}
+    if scoped:
+        reports = [
+            json.loads(p.read_text(encoding="utf-8"))
+            for p in (tmp_path / "stock_identity_audit" / "rows").glob("*.json")
+        ]
+        assert {r["endpoint"] for r in reports} == {"stk_limit", "dividend"}
+        for report in reports:
+            assert {event["raw_row"]["ts_code"] for event in report["events"]} == set(codes[:3])
+            assert {event["disposition"] for event in report["events"]} == {"excluded_b_share"}
+
+
 def test_modern_mode_keeps_current_l_and_archives_old_d_instead_of_merging(tmp_path: Path) -> None:
     from qw._phase1_identity import SCOPE_FILE, scope_intent
     from qw.data.sources.tushare import TushareSource
