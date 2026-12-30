@@ -1217,7 +1217,8 @@ def _export_qlib_unlocked(
     manifest_path = _atomic_write_text(
         manifest.model_dump_json(
             indent=2, exclude={"identity_scope"} if manifest.identity_scope is None else None
-        ) + "\n",
+        )
+        + "\n",
         out_root / "export_manifest.json",
     )
 

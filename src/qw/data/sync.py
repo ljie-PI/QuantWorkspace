@@ -1061,10 +1061,14 @@ class DataSyncer:
             self._validated_sources_config()
             identity_scope = load_identity_scope(self.store.root)
             modern = identity_scope is not None and identity_scope["policy"] == MODERN_POLICY
-            if identity_scope is not None and not modern and (
-                datasets is not None
-                or start.isoformat() != identity_scope["market_start"]
-                or (end + timedelta(days=1)).isoformat() != identity_scope["market_target"]
+            if (
+                identity_scope is not None
+                and not modern
+                and (
+                    datasets is not None
+                    or start.isoformat() != identity_scope["market_start"]
+                    or (end + timedelta(days=1)).isoformat() != identity_scope["market_target"]
+                )
             ):
                 block_identity_coverage(
                     self.store.root, reason="sync outside the approved stock identity audit scope"

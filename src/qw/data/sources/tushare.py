@@ -991,22 +991,29 @@ class TushareSource:
                 details={"report_uri": str(audit.path)},
             ) from None
         if scope["policy"] == MODERN_POLICY:
-            if not audit.quarantine or not audit.current or any(
-                item["raw_row"]["name"] != "上港集团"
-                or item["request_status"] != "L"
-                or item["raw_row"]["exchange"] != "SSE"
-                or item["raw_row"]["list_date"] != MODERN_START.strftime("%Y%m%d")
-                for item in audit.current
-            ) or not any(row["instrument_id"] == CURRENT_ID for row in canonical):
+            if (
+                not audit.quarantine
+                or not audit.current
+                or any(
+                    item["raw_row"]["name"] != "上港集团"
+                    or item["request_status"] != "L"
+                    or item["raw_row"]["exchange"] != "SSE"
+                    or item["raw_row"]["list_date"] != MODERN_START.strftime("%Y%m%d")
+                    for item in audit.current
+                )
+                or not any(row["instrument_id"] == CURRENT_ID for row in canonical)
+            ):
                 audit.reason = "missing exact current L identity and old D isolation evidence"
                 audit.write(finalized=True)
                 raise audit.blocked()
             audit.status = "ready"
             audit.reason = "current L identity matches listing; old D isolated"
             audit.write(finalized=True)
-            return pd.DataFrame(canonical, columns=STOCK_BASIC_COLS).sort_values(
-                "instrument_id", kind="mergesort"
-            ).reset_index(drop=True)
+            return (
+                pd.DataFrame(canonical, columns=STOCK_BASIC_COLS)
+                .sort_values("instrument_id", kind="mergesort")
+                .reset_index(drop=True)
+            )
         audit.write(finalized=True)
         raise audit.blocked()
 

@@ -74,13 +74,17 @@ _REPORT_QUARTER_ENDS: tuple[tuple[int, int], ...] = (
     (12, 31),
 )
 _SCOPED_PUSH2 = {
-    "stock_zh_a_spot_em", "stock_board_industry_name_em", "stock_board_industry_cons_em",
+    "stock_zh_a_spot_em",
+    "stock_board_industry_name_em",
+    "stock_board_industry_cons_em",
 }
 
 
 def _one_attempt_push2(fn: Any, kwargs: dict[str, Any]) -> Any:
     paginate = fn.__globals__.get("fetch_paginated_data")
-    if not isinstance(paginate, FunctionType) or "_get_page" not in paginate.__code__.co_names:
+    if not isinstance(paginate, FunctionType) or not isinstance(
+        paginate.__globals__.get("_get_page"), FunctionType
+    ):
         raise QuantError(CFG_INVALID, "AKShare push2 pagination contract changed")
     http = paginate.__globals__["http"]
 
@@ -93,8 +97,11 @@ def _one_attempt_push2(fn: Any, kwargs: dict[str, Any]) -> Any:
 
     def bind(function: FunctionType, **overrides: Any) -> FunctionType:
         clone = FunctionType(
-            function.__code__, {**function.__globals__, **overrides},
-            function.__name__, function.__defaults__, function.__closure__,
+            function.__code__,
+            {**function.__globals__, **overrides},
+            function.__name__,
+            function.__defaults__,
+            function.__closure__,
         )
         clone.__kwdefaults__ = function.__kwdefaults__
         return clone
@@ -110,12 +117,21 @@ def _push2_limited(exc: BaseException) -> bool:
         if id(error) in seen:
             continue
         seen.add(id(error))
-        if type(error).__name__ in {
-            "Push2RateLimitError", "RemoteDisconnected", "ConnectionResetError",
-        } or getattr(getattr(error, "response", None), "status_code", None) == 429:
+        if (
+            type(error).__name__
+            in {
+                "Push2RateLimitError",
+                "RemoteDisconnected",
+                "ConnectionResetError",
+            }
+            or getattr(getattr(error, "response", None), "status_code", None) == 429
+        ):
             return True
-        pending.extend(e for e in (*error.args, error.__cause__, error.__context__)
-                       if isinstance(e, BaseException))
+        pending.extend(
+            e
+            for e in (*error.args, error.__cause__, error.__context__)
+            if isinstance(e, BaseException)
+        )
     return False
 
 
@@ -485,7 +501,9 @@ class AKShareSource:
     def _exclude_legacy_event(self, endpoint: str, code: Any, raw: dict[Hashable, Any]) -> bool:
         root = self._stock_identity_root
         if (
-            root is None or not isinstance(code, str) or not code.startswith("T")
+            root is None
+            or not isinstance(code, str)
+            or not code.startswith("T")
             or not modern_scope(root)
         ):
             return False
@@ -496,10 +514,20 @@ class AKShareSource:
             (day := parse_optional_date(event)) is None or day >= MODERN_START
         ):
             block_identity_coverage(root, reason="unproven AKShare historical dividend")
-        record_modern_rows(root, endpoint, [{
-            "raw_row": {key: None if pd.isna(value) else value for key, value in raw.items()},
-            "disposition": "quarantined", "reason": "exact endpoint alias; never normalized",
-        }], provider="akshare")
+        record_modern_rows(
+            root,
+            endpoint,
+            [
+                {
+                    "raw_row": {
+                        key: None if pd.isna(value) else value for key, value in raw.items()
+                    },
+                    "disposition": "quarantined",
+                    "reason": "exact endpoint alias; never normalized",
+                }
+            ],
+            provider="akshare",
+        )
         return True
 
     def _unsupported(self, dataset: str, reason: str) -> QuantError:

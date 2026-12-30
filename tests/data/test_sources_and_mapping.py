@@ -1853,17 +1853,26 @@ def test_modern_identity_filters_by_endpoint_axis_and_preserves_audit(tmp_path: 
     )
     assert modern_source_rows(tmp_path, "daily", bars)["close"].tolist() == [3.79]
 
-    factors = pd.DataFrame([{"ts_code": "600018.SH", "end_date": "20060930",
-                             "ann_date": "20061030"}])
+    factors = pd.DataFrame(
+        [{"ts_code": "600018.SH", "end_date": "20060930", "ann_date": "20061030"}]
+    )
     assert modern_source_rows(tmp_path, "income", factors).empty
 
     memberships = pd.DataFrame(
         [
             {"ts_code": "600018.SH", "name": "上港集团", "in_date": "20000719", "out_date": None},
-            {"ts_code": "600018.SH", "name": "上港集箱", "in_date": "20000719",
-             "out_date": "20061025"},
-            {"ts_code": "T00018.SH", "name": "上港集箱(退市)", "in_date": "20000719",
-             "out_date": None},
+            {
+                "ts_code": "600018.SH",
+                "name": "上港集箱",
+                "in_date": "20000719",
+                "out_date": "20061025",
+            },
+            {
+                "ts_code": "T00018.SH",
+                "name": "上港集箱(退市)",
+                "in_date": "20000719",
+                "out_date": None,
+            },
         ]
     )
     result = modern_source_rows(tmp_path, "index_member_all", memberships)
@@ -1878,7 +1887,9 @@ def test_modern_identity_filters_by_endpoint_axis_and_preserves_audit(tmp_path: 
     assert by_endpoint["daily"][0]["raw_row"] == bars.iloc[0].to_dict()
     assert by_endpoint["income"][0]["raw_row"]["ann_date"] == "20061030"
     assert {e["disposition"] for e in by_endpoint["index_member_all"]} == {
-        "clipped", "excluded", "quarantined",
+        "clipped",
+        "excluded",
+        "quarantined",
     }
 
 
@@ -1895,9 +1906,38 @@ def test_modern_mode_keeps_current_l_and_archives_old_d_instead_of_merging(tmp_p
         {"list_status": "L", "list_date": date(2006, 10, 26)}
     ]
     assert not result["instrument_id"].str.contains("T600018").any()
-    path, = (tmp_path / "stock_identity_audit").glob("*.json")
+    (path,) = (tmp_path / "stock_identity_audit").glob("*.json")
     audit = json.loads(path.read_text(encoding="utf-8"))
     assert audit["status"] == "ready" and audit["quarantine"][0]["raw_row"] == client.old
+
+
+def test_modern_eastmoney_sdk_nested_paginator_forces_one_attempt() -> None:
+    from types import SimpleNamespace
+
+    from qw.data.sources.akshare import _one_attempt_push2
+
+    requests = []
+
+    def request(method: str, url: str, **kwargs: Any) -> SimpleNamespace:
+        requests.append((method, url, kwargs))
+        return SimpleNamespace(raise_for_status=lambda: None)
+
+    sdk: dict[str, Any] = {"http": SimpleNamespace(request_with_retry=request)}
+    exec(
+        "def _get_page(url, params):\n"
+        "    raise AssertionError('would permit the default SDK retries')\n"
+        "def fetch_paginated_data(url, params):\n"
+        "    def read_page():\n"
+        "        return _get_page(url, params)\n"
+        "    return read_page()\n"
+        "def endpoint():\n"
+        "    return fetch_paginated_data('https://82.push2.eastmoney.com/', {})\n",
+        sdk,
+    )
+    _one_attempt_push2(sdk["endpoint"], {})
+    assert len(requests) == 1
+    assert requests[0][2]["max_retries"] == 1
+    assert requests[0][2]["allow_redirects"] is False
 
 
 def test_modern_eastmoney_stop_survives_a_new_adapter(tmp_path: Path) -> None:

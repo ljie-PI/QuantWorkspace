@@ -597,14 +597,20 @@ def test_modern_identity_keeps_old_windows_and_pre_policy_qa_blocked(
     (audit / "fixture.json").write_text(
         json.dumps(
             {
-                "scope": scope, "finalized": True, "status": "ready",
+                "scope": scope,
+                "finalized": True,
+                "status": "ready",
                 "quarantine": [
                     {"request_status": "D", "returned_status": "D", "raw_code": "T600018.SH"}
                 ],
-                "current": [{
-                    "request_status": "L", "returned_status": "L", "raw_code": "600018.SH",
-                    "raw_row": {"name": "上港集团", "exchange": "SSE", "list_date": "20061026"},
-                }],
+                "current": [
+                    {
+                        "request_status": "L",
+                        "returned_status": "L",
+                        "raw_code": "600018.SH",
+                        "raw_row": {"name": "上港集团", "exchange": "SSE", "list_date": "20061026"},
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -622,16 +628,21 @@ def test_modern_identity_keeps_old_windows_and_pre_policy_qa_blocked(
     warmup = date(2026, 9, 14)
     weekdays = list(pd.bdate_range(warmup, start).date)
     store.write_canonical(
-        "trade_cal", _make_trade_cal_df(warmup, start, closed_dates={
-            day.date() for day in pd.date_range(warmup, start) if day.weekday() >= 5
-        }),
+        "trade_cal",
+        _make_trade_cal_df(
+            warmup,
+            start,
+            closed_dates={day.date() for day in pd.date_range(warmup, start) if day.weekday() >= 5},
+        ),
     )
     store.write_canonical(
-        "daily", pd.concat([_make_daily_df(day, ["XSHG:600018"]) for day in weekdays[-21:]]),
+        "daily",
+        pd.concat([_make_daily_df(day, ["XSHG:600018"]) for day in weekdays[-21:]]),
         source="tushare",
     )
     store.write_canonical(
-        "adj_factor", pd.concat([_make_adj_df(day, ["XSHG:600018"]) for day in weekdays[-21:]]),
+        "adj_factor",
+        pd.concat([_make_adj_df(day, ["XSHG:600018"]) for day in weekdays[-21:]]),
         source="tushare",
     )
     assert build_universe(store, start)["instrument_id"].tolist() == ["XSHG:600018"]
