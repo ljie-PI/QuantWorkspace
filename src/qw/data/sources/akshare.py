@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import errno
 import importlib
 import json
 import logging
+import math
 import time
 from collections.abc import Callable, Hashable, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from types import FunctionType
+from types import FunctionType, ModuleType, SimpleNamespace
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import pandas as pd
 
@@ -48,6 +51,21 @@ from qw.data.sources._common import (
 
 logger = logging.getLogger(__name__)
 
+_CALENDAR = "calendar_trade_date_hist_sina"
+_STOCK_KLINE = "stock_zh_a_hist_em"
+_SINA_INDEX = "index_zh_daily_sina"
+_EM_INDEX = "index_zh_daily_em"
+_EM_INDEX_SYMBOLS = {"XSHG:000300": "sh000300"}
+_EM_KLINES = frozenset({_STOCK_KLINE, _EM_INDEX})
+_KLINE_HOSTS = {
+    _STOCK_KLINE: "push2his.eastmoney.com",
+    _SINA_INDEX: "finance.sina.com.cn",
+    _EM_INDEX: "push2his.eastmoney.com",
+}
+_KLINE_TIMEOUT_SEC = 10.0
+_UNAVAILABLE_STATUS = {403, 404, 408, 410, 429, 500, 502, 503, 504}
+_OHLC = ("open", "high", "low", "close")
+_STOCK_OHLC = (("开盘", "open"), ("最高", "high"), ("最低", "low"), ("收盘", "close"))
 _TEN = Decimal("10")
 _REPORT_QUARTER_ENDS: tuple[tuple[int, int], ...] = (
     (3, 31),
@@ -99,6 +117,144 @@ def _push2_limited(exc: BaseException) -> bool:
         pending.extend(e for e in (*error.args, error.__cause__, error.__context__)
                        if isinstance(e, BaseException))
     return False
+
+
+class _KlineUnavailable(QuantError):
+    def __init__(self, endpoint: str, reason: str, *, stop_eastmoney: bool = False) -> None:
+        self.stop_eastmoney = stop_eastmoney and endpoint in _EM_KLINES
+        super().__init__(
+            code=SOURCE_RATE_LIMITED,
+            message=f"akshare {endpoint} unavailable: {reason}",
+            details={"provider": "akshare", "endpoint": endpoint, "reason": reason},
+        )
+
+
+def _invalid_response(endpoint: str, reason: str) -> QuantError:
+    return QuantError(
+        code=CFG_INVALID,
+        message=f"invalid akshare {endpoint} response: {reason}",
+        details={"provider": "akshare", "endpoint": endpoint},
+    )
+
+
+def _bounded_kline_call(fn: object, endpoint: str, **kwargs: Any) -> Any:
+    curl = importlib.import_module("curl_cffi")
+    transport = importlib.import_module("curl_cffi.requests")
+    ec = curl.CurlECode
+    os_errno = curl.CurlInfo.OS_ERRNO
+    network_codes = {
+        ec.COULDNT_RESOLVE_HOST,
+        ec.COULDNT_CONNECT,
+        ec.OPERATION_TIMEDOUT,
+        ec.SEND_ERROR,
+        ec.RECV_ERROR,
+        ec.PARTIAL_FILE,
+    }
+    used = False
+
+    def get(url: str, *, params: dict[str, Any]) -> Any:
+        nonlocal used
+        parts = urlsplit(url)
+        if used or parts.scheme != "https" or parts.netloc != _KLINE_HOSTS[endpoint]:
+            raise _invalid_response(endpoint, "SDK changed its single-GET transport contract")
+        used = True
+        try:
+            with transport.Session(trust_env=False, curl_infos=[os_errno]) as session:
+                response = session.get(
+                    url,
+                    params=params,
+                    timeout=_KLINE_TIMEOUT_SEC,
+                    allow_redirects=False,
+                    http_version=curl.CurlHttpVersion.V1_1,
+                )
+        except curl.CurlError as exc:
+            response = getattr(exc, "response", None)
+            reset = (
+                exc.code in (ec.RECV_ERROR, ec.SEND_ERROR)
+                and response is not None
+                and response.infos.get(os_errno)
+                in (errno.ECONNRESET, getattr(errno, "WSAECONNRESET", errno.ECONNRESET))
+            )
+            if exc.code == ec.GOT_NOTHING or reset:
+                raise _KlineUnavailable(
+                    endpoint, "upstream disconnected", stop_eastmoney=True
+                ) from exc
+            if exc.code in network_codes:
+                raise _KlineUnavailable(endpoint, f"transport error (curl {exc.code})") from exc
+            raise
+        if response.status_code in _UNAVAILABLE_STATUS:
+            raise _KlineUnavailable(
+                endpoint, f"HTTP {response.status_code}", stop_eastmoney=response.status_code == 429
+            )
+        if response.status_code != 200:
+            raise _invalid_response(endpoint, f"unexpected HTTP {response.status_code}")
+        if endpoint == _SINA_INDEX:
+            return response
+
+        payload = response.json()
+        if not isinstance(payload, dict) or "data" not in payload or payload.get("rc", 0) != 0:
+            raise _invalid_response(endpoint, "invalid Eastmoney K-line envelope")
+        data = payload["data"]
+        empty_stock = data is None and endpoint == _STOCK_KLINE
+        if not empty_stock and not (
+            isinstance(data, dict) and isinstance(data.get("klines"), list)
+        ):
+            raise _invalid_response(endpoint, "missing or invalid Eastmoney K-lines")
+        return SimpleNamespace(json=lambda: payload)
+
+    # Each locked SDK function loads `http.get` from its globals. Rebind only this
+    # invocation so redirects, deadlines and retries cannot affect other SDK calls.
+    if not isinstance(fn, FunctionType) or "http" not in fn.__code__.co_names:
+        raise _invalid_response(endpoint, "SDK no longer exposes the HTTP transport seam")
+    bounded = FunctionType(
+        fn.__code__,
+        dict(fn.__globals__, http=SimpleNamespace(get=get)),
+        argdefs=fn.__defaults__,
+        closure=fn.__closure__,
+    )
+    return bounded(**kwargs)
+
+
+def _require_columns(raw: pd.DataFrame, endpoint: str, fields: Sequence[Sequence[str]]) -> None:
+    if len(raw.index) == len(raw.columns) == 0:
+        return
+    if not raw.columns.is_unique or any(
+        not any(col in raw.columns for col in aliases) for aliases in fields
+    ):
+        raise _invalid_response(endpoint, "missing or ambiguous required columns")
+
+
+def _bar_date(value: Any, endpoint: str) -> date:
+    try:
+        parsed = date.fromisoformat(value) if isinstance(value, str) else parse_optional_date(value)
+    except (TypeError, ValueError) as exc:
+        raise _invalid_response(endpoint, "invalid K-line date") from exc
+    if parsed is None:
+        raise _invalid_response(endpoint, "missing K-line date")
+    return parsed
+
+
+def _bar_number(value: Any, *, field: str, endpoint: str) -> float:
+    try:
+        number = require_float(value, field=field)
+    except (QuantError, TypeError, ValueError, OverflowError) as exc:
+        raise _invalid_response(endpoint, f"invalid {field}") from exc
+    if isinstance(value, bool) or not math.isfinite(number):
+        raise _invalid_response(endpoint, f"invalid {field}")
+    return number
+
+
+def _bar_prices(
+    rec: dict[Any, Any], aliases: Sequence[Sequence[str]], endpoint: str
+) -> dict[str, float]:
+    prices = {
+        field: _bar_number(first_present(rec, keys), field=field, endpoint=endpoint)
+        for field, keys in zip(_OHLC, aliases, strict=True)
+    }
+    open_, high, low, close = (prices[field] for field in _OHLC)
+    if not 0 < low <= min(open_, close) <= max(open_, close) <= high:
+        raise _invalid_response(endpoint, "invalid OHLC relationship")
+    return prices
 
 
 def _dividend_report_periods(
@@ -154,7 +310,10 @@ class AKShareSource:
         self._sdk_version = sdk_version
         self._client: Any | None = client
         self._stock_identity_root = stock_identity_root
-        self._injected = client is not None
+        self._uses_sdk = client is None or (
+            isinstance(client, ModuleType) and client.__name__ == "akshare"
+        )
+        self._em_kline_block: str | None = None
 
     def __repr__(self) -> str:
         return f"AKShareSource(retry_times={self.retry_times})"
@@ -198,14 +357,53 @@ class AKShareSource:
             )
 
         scope_root = self._stock_identity_root
-        if endpoint in _SCOPED_PUSH2 and scope_root is not None and modern_scope(scope_root):
-            return self._call_scoped_push2(scope_root, endpoint, fn, kwargs)
+        scoped_stop = (
+            scope_root / "eastmoney-push2-stop.json"
+            if endpoint in _SCOPED_PUSH2 | _EM_KLINES
+            and scope_root is not None
+            and modern_scope(scope_root)
+            else None
+        )
+        if scoped_stop is not None:
+            if scoped_stop.exists():
+                raise QuantError(
+                    SOURCE_RATE_LIMITED, f"push2 halted in this scope; evidence={scoped_stop}"
+                )
+            if endpoint in _SCOPED_PUSH2:
+                return self._call_scoped_push2(scoped_stop, endpoint, fn, kwargs)
+        if endpoint in _KLINE_HOSTS:
+            if endpoint in _EM_KLINES and self._em_kline_block is not None:
+                raise _KlineUnavailable(
+                    endpoint,
+                    f"Eastmoney K-lines stopped for this adapter after {self._em_kline_block}",
+                )
+            try:
+                raw = (
+                    _bounded_kline_call(fn, endpoint, **kwargs) if self._uses_sdk else fn(**kwargs)
+                )
+            except _KlineUnavailable as exc:
+                if exc.stop_eastmoney:
+                    self._em_kline_block = exc.message
+                    if scoped_stop is not None:
+                        self._record_push2_stop(scoped_stop, endpoint)
+                raise
+            except (TimeoutError, ConnectionError) as exc:
+                if scoped_stop is not None and _push2_limited(exc):
+                    self._record_push2_stop(scoped_stop, endpoint)
+                raise _KlineUnavailable(endpoint, type(exc).__name__) from exc
+            except (IndexError, KeyError, TypeError, ValueError) as exc:
+                raise _invalid_response(endpoint, "SDK could not parse K-lines") from exc
+            if not isinstance(raw, pd.DataFrame):
+                raise _invalid_response(endpoint, "expected a DataFrame")
+            return raw
 
         attempts = self.retry_times + 1
         last_exc: Exception | None = None
         for attempt in range(attempts):
             try:
                 raw = fn(**kwargs)
+                if endpoint == _CALENDAR and not isinstance(raw, pd.DataFrame):
+                    raise _invalid_response(endpoint, "expected a DataFrame")
                 if raw is None:
                     return pd.DataFrame()
                 if not isinstance(raw, pd.DataFrame):
@@ -250,28 +448,15 @@ class AKShareSource:
         )
 
     def _call_scoped_push2(
-        self, root: Path, endpoint: str, fn: Any, kwargs: dict[str, Any]
+        self, stop: Path, endpoint: str, fn: Any, kwargs: dict[str, Any]
     ) -> pd.DataFrame:
-        stop = root / "eastmoney-push2-stop.json"
-        if stop.exists():
-            raise QuantError(SOURCE_RATE_LIMITED, f"push2 halted in this scope; evidence={stop}")
         try:
-            raw = fn(**kwargs) if self._injected else _one_attempt_push2(fn, kwargs)
+            raw = _one_attempt_push2(fn, kwargs) if self._uses_sdk else fn(**kwargs)
         except QuantError:
             raise
         except Exception as exc:
             if _push2_limited(exc):
-                try:
-                    with stop.open("x", encoding="utf-8") as handle:
-                        json.dump({
-                            "endpoint": endpoint,
-                            "stopped_at": datetime.now(SHANGHAI_TZ).isoformat(),
-                            "reason": "429 or upstream disconnected; no further push2 request",
-                        }, handle)
-                except FileExistsError:
-                    pass
-                except OSError:
-                    block_identity_coverage(root, reason="cannot persist push2 stop evidence")
+                self._record_push2_stop(stop, endpoint)
                 raise QuantError(SOURCE_RATE_LIMITED, f"push2 halted; evidence={stop}") from None
             raise QuantError(
                 SOURCE_RATE_LIMITED, f"akshare {endpoint} unavailable ({type(exc).__name__})"
@@ -279,6 +464,23 @@ class AKShareSource:
         if not isinstance(raw, pd.DataFrame):
             raise QuantError(CFG_INVALID, f"invalid AKShare response for {endpoint}")
         return raw
+
+    @staticmethod
+    def _record_push2_stop(stop: Path, endpoint: str) -> None:
+        try:
+            with stop.open("x", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "endpoint": endpoint,
+                        "stopped_at": datetime.now(SHANGHAI_TZ).isoformat(),
+                        "reason": "429 or upstream disconnected; no further push2 request",
+                    },
+                    handle,
+                )
+        except FileExistsError:
+            pass
+        except OSError:
+            block_identity_coverage(stop.parent, reason="cannot persist push2 stop evidence")
 
     def _exclude_legacy_event(self, endpoint: str, code: Any, raw: dict[Hashable, Any]) -> bool:
         root = self._stock_identity_root
@@ -366,23 +568,19 @@ class AKShareSource:
     def fetch_trade_cal(self, start: date, end: date) -> pd.DataFrame:
         if start > end:
             return pd.DataFrame(columns=TRADE_CAL_COLS)
-        raw = self._call_api("tool_trade_date_hist_sina")
+        raw = self._call_api(_CALENDAR)
+        _require_columns(raw, _CALENDAR, (("trade_date",),))
         if raw.empty:
             return pd.DataFrame(columns=TRADE_CAL_COLS)
 
-        col = "trade_date" if "trade_date" in raw.columns else raw.columns[0]
-        all_parsed: set[date] = set()
         open_dates: set[date] = set()
-        for val in raw[col].tolist():
-            parsed = parse_optional_date(val)
-            if parsed is not None:
-                all_parsed.add(parsed)
-                if start <= parsed <= end:
-                    open_dates.add(parsed)
+        for value in raw["trade_date"].tolist():
+            if type(value) is not date:
+                raise _invalid_response(_CALENDAR, "expected Python date in trade_date")
+            open_dates.add(value)
 
-        if not all_parsed:
-            return pd.DataFrame(columns=TRADE_CAL_COLS)
-
+        # Dates outside the published opening-day span are unknown, not closed.
+        start, end = max(start, min(open_dates)), min(end, max(open_dates))
         rows: list[dict[str, Any]] = []
         cursor = start
         while cursor <= end:
@@ -393,6 +591,8 @@ class AKShareSource:
                     "is_open": cursor in open_dates,
                 }
             )
+            if cursor == end:
+                break
             cursor += timedelta(days=1)
 
         return pd.DataFrame(rows, columns=TRADE_CAL_COLS)
@@ -459,33 +659,38 @@ class AKShareSource:
             return pd.DataFrame(columns=DAILY_COLS)
         canonical = normalize_instrument_id(instrument_id)
         _, code = canonical.split(":")
+        date_keys = ("日期", "date")
+        volume_keys = ("成交量", "volume")
+        amount_keys = ("成交额", "amount")
         raw = self._call_api(
-            "stock_zh_a_hist",
+            _STOCK_KLINE,
             symbol=code,
             period="daily",
             start_date=fmt_date(start),
             end_date=fmt_date(end),
             adjust="",  # Hard prohibition: NEVER "qfq" or "hfq"
         )
-        if raw.empty:
-            return pd.DataFrame(columns=DAILY_COLS)
+        _require_columns(raw, _STOCK_KLINE, (date_keys, *_STOCK_OHLC, volume_keys, amount_keys))
 
         rows: list[dict[str, Any]] = []
         for rec in raw.to_dict(orient="records"):
-            td = parse_optional_date(first_present(rec, ("日期", "date")))
-            if td is None or td < start or td > end:
+            td = _bar_date(first_present(rec, date_keys), _STOCK_KLINE)
+            if not start <= td <= end:
                 continue
-            vol_lots = to_optional_float(first_present(rec, ("成交量", "volume"))) or 0.0
-            turnover = to_optional_float(first_present(rec, ("成交额", "amount"))) or 0.0
+            vol_lots = _bar_number(
+                first_present(rec, volume_keys), field="volume", endpoint=_STOCK_KLINE
+            )
+            turnover = _bar_number(
+                first_present(rec, amount_keys), field="amount", endpoint=_STOCK_KLINE
+            )
+            if vol_lots < 0 or turnover < 0:
+                raise _invalid_response(_STOCK_KLINE, "negative volume or amount")
             rows.append(
                 {
                     "trade_date": td,
                     "instrument_id": canonical,
-                    "open": require_float(first_present(rec, ("开盘", "open")), field="open"),
-                    "high": require_float(first_present(rec, ("最高", "high")), field="high"),
-                    "low": require_float(first_present(rec, ("最低", "low")), field="low"),
-                    "close": require_float(first_present(rec, ("收盘", "close")), field="close"),
-                    "pre_close": to_optional_float(first_present(rec, ("昨收", "pre_close"))),
+                    **_bar_prices(rec, _STOCK_OHLC, _STOCK_KLINE),
+                    "pre_close": None,
                     "volume_shares": int(round(vol_lots * 100.0)),
                     "turnover_cny": turnover,
                     "source": self.name,
@@ -618,40 +823,44 @@ class AKShareSource:
         return df.sort_values(["ex_date", "instrument_id"], kind="mergesort").reset_index(drop=True)
 
     def fetch_index_daily(self, index_id: str, start: date, end: date) -> pd.DataFrame:
+        return self._fetch_index_daily(index_id, start, end, allow_fallback=True)
+
+    def _fetch_index_daily(
+        self, index_id: str, start: date, end: date, *, allow_fallback: bool
+    ) -> pd.DataFrame:
         if start > end:
             return pd.DataFrame(columns=INDEX_DAILY_COLS)
         canonical = normalize_instrument_id(index_id)
         _, lower_sym = to_qlib_symbol(canonical)
-        client = self._get_client()
-        endpoint = (
-            "stock_zh_index_daily_em"
-            if hasattr(client, "stock_zh_index_daily_em")
-            else "stock_zh_index_daily"
-        )
-        raw = self._call_api(endpoint, symbol=lower_sym)
-        if raw.empty:
-            return pd.DataFrame(columns=INDEX_DAILY_COLS)
-
-        rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
-            td = parse_optional_date(first_present(rec, ("date", "日期")))
-            if td is None or td < start or td > end:
-                continue
-            rows.append(
-                {
-                    "trade_date": td,
-                    "index_id": canonical,
-                    "open": require_float(first_present(rec, ("open", "开盘")), field="open"),
-                    "high": require_float(first_present(rec, ("high", "最高")), field="high"),
-                    "low": require_float(first_present(rec, ("low", "最低")), field="low"),
-                    "close": require_float(first_present(rec, ("close", "收盘")), field="close"),
-                    "source": self.name,
-                }
+        endpoint = _SINA_INDEX
+        try:
+            raw = self._call_api(endpoint, symbol=lower_sym)
+        except _KlineUnavailable as exc:
+            em_symbol = _EM_INDEX_SYMBOLS.get(canonical) if allow_fallback else None
+            if em_symbol is None:
+                raise
+            if self._em_kline_block is None:
+                logger.warning("%s; trying Eastmoney once for %s", exc.message, canonical)
+            endpoint = _EM_INDEX
+            raw = self._call_api(
+                endpoint, symbol=em_symbol, start_date=fmt_date(start), end_date=fmt_date(end)
             )
-        if not rows:
-            return pd.DataFrame(columns=INDEX_DAILY_COLS)
-        df = pd.DataFrame(rows, columns=INDEX_DAILY_COLS)
-        return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
+
+        aliases = tuple((field,) for field in _OHLC)
+        _require_columns(raw, endpoint, (("date",), *aliases))
+        bars: dict[date, dict[str, float]] = {}
+        for rec in raw.to_dict(orient="records"):
+            td = _bar_date(rec["date"], endpoint)
+            prices = _bar_prices(rec, aliases, endpoint)
+            if bars.setdefault(td, prices) != prices:
+                raise _invalid_response(endpoint, f"conflicting K-lines for {td}")
+
+        rows = [
+            {"trade_date": td, "index_id": canonical, **bars[td], "source": self.name}
+            for td in sorted(bars)
+            if start <= td <= end
+        ]
+        return pd.DataFrame(rows, columns=INDEX_DAILY_COLS)
 
     def fetch_industry_map(self) -> pd.DataFrame:
         boards = self._call_api("stock_board_industry_name_em")
@@ -757,13 +966,17 @@ class AKShareSource:
 
         results["trade_cal"] = self._probe_one(_probe_trade_cal, require_non_empty=True)
         results["daily"] = self._probe_one(
-            lambda: self.fetch_daily_by_symbol("XSHG:600000", sample_date, sample_date)
+            lambda: self.fetch_daily_by_symbol("XSHG:600000", sample_date, sample_date),
+            require_non_empty=True,
         )
         results["dividend"] = self._probe_one(
             lambda: self._call_api("stock_fhps_em", date=f"{sample_date.year - 1}1231")
         )
         results["index_daily"] = self._probe_one(
-            lambda: self.fetch_index_daily("XSHG:000300", sample_start, sample_date)
+            lambda: self._fetch_index_daily(
+                "XSHG:000300", sample_start, sample_date, allow_fallback=False
+            ),
+            require_non_empty=True,
         )
         results["industry_map"] = self._probe_one(_probe_industry_minimal)
         results["market_spot"] = self._probe_one(self.fetch_market_spot_snapshot)

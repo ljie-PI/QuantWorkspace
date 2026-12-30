@@ -29,7 +29,7 @@ dev = [
     "types-PyYAML",
 ]
 sources = [
-    "akshare",
+    "akshare>=1.20.98,<1.21",
     "tushare",
 ]
 research = [

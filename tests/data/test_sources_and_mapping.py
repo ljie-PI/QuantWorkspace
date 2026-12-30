@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from datetime import date
+from errno import ECONNRESET
 from pathlib import Path
 from typing import Any
 
@@ -1052,9 +1053,20 @@ class FakeAKShareClient:
         self._record_and_check("stock_zh_a_spot_em", {})
         return pd.DataFrame(_load_fixture("akshare_market_spot.json"))
 
-    def stock_zh_a_hist(self, **kwargs: Any) -> pd.DataFrame:
-        self._record_and_check("stock_zh_a_hist", kwargs)
-        return pd.DataFrame(_load_fixture("akshare_stock_hist.json"))
+    def stock_zh_a_hist_em(
+        self, *, symbol: str, period: str, start_date: str, end_date: str, adjust: str
+    ) -> pd.DataFrame:
+        self._record_and_check(
+            "stock_zh_a_hist_em",
+            dict(
+                symbol=symbol,
+                period=period,
+                start_date=start_date,
+                end_date=end_date,
+                adjust=adjust,
+            ),
+        )
+        return pd.DataFrame(_load_fixture("akshare_stock_hist.json")).iloc[::-1]
 
     def stock_fhps_em(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("stock_fhps_em", kwargs)
@@ -1062,15 +1074,19 @@ class FakeAKShareClient:
             return pd.DataFrame(_load_fixture("akshare_dividend.json"))
         return pd.DataFrame()
 
-    def tool_trade_date_hist_sina(self) -> pd.DataFrame:
-        self._record_and_check("tool_trade_date_hist_sina", {})
+    def calendar_trade_date_hist_sina(self) -> pd.DataFrame:
+        self._record_and_check("calendar_trade_date_hist_sina", {})
         if self.empty_trade_cal:
             return pd.DataFrame()
-        return pd.DataFrame(_load_fixture("akshare_trade_cal.json"))
+        raw = _load_fixture("akshare_trade_cal.json")
+        return pd.DataFrame({"trade_date": [date.fromisoformat(row["trade_date"]) for row in raw]})
 
-    def stock_zh_index_daily_em(self, **kwargs: Any) -> pd.DataFrame:
-        self._record_and_check("stock_zh_index_daily_em", kwargs)
-        return pd.DataFrame(_load_fixture("akshare_index_daily.json"))
+    def index_zh_daily_sina(self, *, symbol: str) -> pd.DataFrame:
+        self._record_and_check("index_zh_daily_sina", {"symbol": symbol})
+        raw = pd.DataFrame(_load_fixture("akshare_index_daily.json")).iloc[::-1]
+        raw["date"] = pd.to_datetime(raw["date"]).dt.date
+        raw["open"] = raw["open"].astype(str)
+        return raw
 
     def stock_board_industry_name_em(self) -> pd.DataFrame:
         self._record_and_check("stock_board_industry_name_em", {})
@@ -1149,16 +1165,22 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
 
     # 2. Targeted single-stock raw daily verification (MUST pass adjust="")
     hist_df = source.fetch_daily_by_symbol("XSHG:600000", date(2026, 7, 6), date(2026, 7, 7))
-    hist_call = [kw for name, kw in client.calls if name == "stock_zh_a_hist"][-1]
-    assert hist_call["adjust"] == ""
-    assert hist_call["symbol"] == "600000"
+    hist_call = [kw for name, kw in client.calls if name == "stock_zh_a_hist_em"][-1]
+    assert hist_call == {
+        "symbol": "600000",
+        "period": "daily",
+        "start_date": "20260706",
+        "end_date": "20260707",
+        "adjust": "",
+    }
     assert len(hist_df) == 2
     assert hist_df.iloc[0]["instrument_id"] == "XSHG:600000"
     assert hist_df.iloc[0]["volume_shares"] == 1_234_500
     assert hist_df.iloc[0]["turnover_cny"] == pytest.approx(12_530_175.0)
+    assert hist_df["pre_close"].isna().all()
 
     # fetch_daily_by_date: today uses spot snapshot; historical without symbols -> UNSUPPORTED;
-    # targeted historical with explicit symbols uses stock_zh_a_hist(..., adjust="")
+    # targeted historical with explicit symbols also uses raw daily bars
     today_df = source.fetch_daily_by_date(date(2026, 7, 6))
     assert len(today_df) == 3
     targeted_df = source.fetch_daily_by_date(date(2026, 7, 7), symbols=["XSHG:600000"])
@@ -1214,13 +1236,14 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
     assert d_000001["bonus_ratio"] == pytest.approx(0.5)
 
     # 4. Trade calendar
-    cal_df = source.fetch_trade_cal(date(2026, 7, 3), date(2026, 7, 7))
+    cal_df = source.fetch_trade_cal(date(2026, 7, 2), date(2026, 7, 8))
     assert list(cal_df.columns) == ["exchange", "trade_date", "is_open"]
+    assert cal_df["trade_date"].tolist() == [date(2026, 7, day) for day in range(3, 8)]
     assert list(cal_df["is_open"]) == [True, False, False, True, True]
 
     # 5. Index daily
     idx_df = source.fetch_index_daily("XSHG:000300", date(2026, 7, 6), date(2026, 7, 7))
-    idx_call = [kw for name, kw in client.calls if name == "stock_zh_index_daily_em"][-1]
+    idx_call = [kw for name, kw in client.calls if name == "index_zh_daily_sina"][-1]
     assert idx_call["symbol"] == "sh000300"
     assert list(idx_df.columns) == [
         "trade_date",
@@ -1233,6 +1256,11 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
     ]
     assert idx_df.iloc[0]["index_id"] == "XSHG:000300"
     assert idx_df.iloc[0]["source"] == "akshare"
+    assert idx_df["trade_date"].tolist() == [date(2026, 7, 6), date(2026, 7, 7)]
+    assert idx_df["open"].tolist() == [3800.0, 3845.0]
+    assert source.fetch_index_daily("XSHG:000300", date(2026, 7, 7), date(2026, 7, 7))[
+        "close"
+    ].tolist() == [3855.0]
 
     # 6. Industry map with pit_quality == "current_snapshot_approx"
     ind_df = source.fetch_industry_map()
@@ -1296,7 +1324,9 @@ def test_akshare_empty_trade_cal_and_incomplete_ohlc_and_nan_fallback() -> None:
                 ]
             )
 
-        def stock_zh_a_hist(self, **kwargs: Any) -> pd.DataFrame:
+        def stock_zh_a_hist_em(
+            self, *, symbol: str, period: str, start_date: str, end_date: str, adjust: str
+        ) -> pd.DataFrame:
             return pd.DataFrame(
                 [
                     {
@@ -1335,6 +1365,309 @@ def test_akshare_empty_trade_cal_and_incomplete_ohlc_and_nan_fallback() -> None:
     assert hist.iloc[0]["open"] == pytest.approx(10.0)
     assert hist.iloc[0]["volume_shares"] == 20_000
     assert hist.iloc[0]["turnover_cny"] == pytest.approx(204_000.0)
+
+
+@pytest.mark.parametrize(
+    ("calendar", "index"),
+    [
+        (pd.DataFrame({"trade_date": [date(2025, 1, 1)]}), pd.DataFrame()),
+        (pd.DataFrame({"trade_date": [date(2026, 7, 7), None]}), TimeoutError()),
+    ],
+)
+def test_akshare_probe_needs_covered_samples_and_never_uses_em_index(
+    calendar: pd.DataFrame, index: pd.DataFrame | TimeoutError
+) -> None:
+    from qw.data.sources.akshare import AKShareSource
+
+    class Client(FakeAKShareClient):
+        def calendar_trade_date_hist_sina(self) -> pd.DataFrame:
+            return calendar
+
+        def stock_zh_a_hist_em(
+            self, *, symbol: str, period: str, start_date: str, end_date: str, adjust: str
+        ) -> pd.DataFrame:
+            self.calls.append(("stock", {}))
+            return pd.DataFrame()
+
+        def index_zh_daily_sina(self, *, symbol: str) -> pd.DataFrame:
+            self.calls.append(("sina", {"symbol": symbol}))
+            if isinstance(index, TimeoutError):
+                raise index
+            return index
+
+        def index_zh_daily_em(self, *, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
+            pytest.fail("A probe must not call Eastmoney index daily")
+
+    client = Client()
+    src = AKShareSource(client=client, probe_sample_date=date(2026, 7, 7))
+    result = src.probe()
+    assert [result[ds].status for ds in ("trade_cal", "daily", "index_daily")] == [
+        "unavailable",
+        "unavailable",
+        "unavailable",
+    ]
+    assert [name for name, _ in client.calls if name in {"stock", "sina"}] == ["stock", "sina"]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        pd.DataFrame({"unexpected": []}),
+        pd.DataFrame(_load_fixture("akshare_stock_hist.json")).assign(日期="2026-07-06-invalid"),
+    ],
+    ids=["not-a-table", "invalid-empty-schema", "invalid-date"],
+)
+def test_akshare_stock_rejects_malformed_kline_samples(raw: Any) -> None:
+    from qw.data.sources.akshare import AKShareSource
+
+    class Client:
+        def stock_zh_a_hist_em(
+            self, *, symbol: str, period: str, start_date: str, end_date: str, adjust: str
+        ) -> pd.DataFrame:
+            return raw
+
+    with pytest.raises(errors.QuantError, match="invalid akshare stock_zh_a_hist_em"):
+        AKShareSource(client=Client()).fetch_daily_by_symbol(
+            "XSHG:600000", date(2026, 7, 6), date(2026, 7, 6)
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("empty", None),
+        ("gap", None),
+        ("columns", errors.QuantError),
+        ("date", errors.QuantError),
+        ("prices", errors.QuantError),
+        ("conflict", errors.QuantError),
+        ("runtime", RuntimeError),
+        ("unmapped", errors.QuantError),
+        ("bad-id", ValueError),
+    ],
+)
+def test_akshare_index_only_falls_back_on_confirmed_endpoint_failure(
+    case: str, error: type[Exception] | None
+) -> None:
+    from qw.data.sources.akshare import AKShareSource
+
+    class Client(FakeAKShareClient):
+        def index_zh_daily_sina(self, *, symbol: str) -> pd.DataFrame:
+            raw = super().index_zh_daily_sina(symbol=symbol)
+            if case == "empty":
+                return pd.DataFrame()
+            if case == "gap":
+                return raw.iloc[:1]
+            if case == "columns":
+                return raw.drop(columns=["date"])
+            if case == "date":
+                return raw.assign(date="bad date")
+            if case == "prices":
+                return raw.assign(high=0)
+            if case == "conflict":
+                return pd.concat([raw, raw.assign(high=9999)])
+            if case == "unmapped":
+                raise TimeoutError("Sina unavailable")
+            raise RuntimeError("unclassified SDK failure")
+
+        def index_zh_daily_em(self, *, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
+            pytest.fail(f"{case} must not use Eastmoney")
+
+    client = Client()
+    src = AKShareSource(client=client)
+    index = {"bad-id": "not-an-index", "unmapped": "XSHE:399001"}.get(case, "XSHG:000300")
+    start, end = date(2026, 7, 6), date(2026, 7, 7)
+    if error is not None:
+        with pytest.raises(error):
+            src.fetch_index_daily(index, start, end)
+    else:
+        assert src.fetch_index_daily(index, start, end)["trade_date"].tolist() == (
+            [end] if case == "gap" else []
+        )
+    assert [name for name, _ in client.calls] == (
+        [] if case == "bad-id" else ["index_zh_daily_sina"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (
+            {
+                "klines": [
+                    "2026-07-08,3800,3840,3850,3790,200,60000,0",
+                    "2026-07-07,3840,3850,3900,3800,100,31000,0",
+                    "2026-07-06,3800,3840,3850,3790,200,60000,0",
+                ]
+            },
+            [3840.0, 3850.0],
+        ),
+        ({"klines": []}, []),
+        ({"wrong": []}, None),
+        (None, None),
+    ],
+    ids=["sorted-and-cropped", "no-bars", "malformed", "ambiguous-null-data"],
+)
+def test_akshare_index_fallback_uses_locked_sdk_with_strict_http_fake(
+    monkeypatch: pytest.MonkeyPatch, data: Any, expected: list[float] | None
+) -> None:
+    pytest.importorskip("akshare")
+    transport = pytest.importorskip("curl_cffi.requests")
+    from qw.data.sources.akshare import AKShareSource
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def get(
+        _session: Any,
+        url: str,
+        *,
+        params: dict[str, Any],
+        timeout: float,
+        allow_redirects: bool,
+        http_version: Any,
+    ) -> Any:
+        calls.append((url, params))
+        response = transport.Response()
+        if len(calls) == 1:
+            assert url == "https://finance.sina.com.cn/realstock/company/sh000300/hisdata/klc_kl.js"
+            response.status_code = 429
+        else:
+            assert len(calls) == 2
+            assert url == "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+            response.status_code = 200
+            response.content = json.dumps({"data": data}).encode()
+        return response
+
+    monkeypatch.setattr(transport.Session, "get", get)
+    src = AKShareSource(sleep_fn=lambda _: pytest.fail("K-lines must not back off and retry"))
+    if expected is None:
+        with pytest.raises(errors.QuantError, match="invalid akshare index_zh_daily_em"):
+            src.fetch_index_daily("XSHG:000300", date(2026, 7, 6), date(2026, 7, 7))
+    else:
+        result = src.fetch_index_daily("XSHG:000300", date(2026, 7, 6), date(2026, 7, 7))
+        assert result["close"].tolist() == expected
+
+    assert len(calls) == 2
+    _, params = calls[-1]
+    assert {key: params[key] for key in ("secid", "klt", "fqt", "beg", "end")} == {
+        "secid": "1.000300",
+        "klt": "101",
+        "fqt": "0",
+        "beg": "20260706",
+        "end": "20260707",
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "data", "error"),
+    [
+        (200, None, None),
+        (200, {"klines": ""}, errors.CFG_INVALID),
+        (429, None, errors.SOURCE_RATE_LIMITED),
+    ],
+    ids=["sdk-empty", "malformed", "rate-limited"],
+)
+def test_akshare_stock_distinguishes_empty_k_lines_from_bad_em_responses(
+    monkeypatch: pytest.MonkeyPatch, status: int, data: Any, error: str | None
+) -> None:
+    pytest.importorskip("akshare")
+    transport = pytest.importorskip("curl_cffi.requests")
+    from qw.data.sources.akshare import AKShareSource
+
+    calls = 0
+
+    def get(
+        _session: Any,
+        url: str,
+        *,
+        params: dict[str, Any],
+        timeout: float,
+        allow_redirects: bool,
+        http_version: Any,
+    ) -> Any:
+        nonlocal calls
+        calls += 1
+        assert url == "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+        assert params["secid"] == "1.600000"
+        response = transport.Response()
+        response.status_code = status
+        response.content = json.dumps({"rc": 0, "data": data}).encode()
+        return response
+
+    monkeypatch.setattr(transport.Session, "get", get)
+    src = AKShareSource(sleep_fn=lambda _: pytest.fail("K-lines must not back off and retry"))
+    sample = date(2026, 7, 6)
+    if error is None:
+        assert src.fetch_daily_by_symbol("XSHG:600000", sample, sample).empty
+    else:
+        with pytest.raises(errors.QuantError) as failure:
+            src.fetch_daily_by_symbol("XSHG:600000", sample, sample)
+        assert failure.value.code == error
+        if status == 429:
+            with pytest.raises(errors.QuantError, match="Eastmoney K-lines stopped"):
+                src.fetch_daily_by_symbol("XSHG:600000", sample, sample)
+    assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "hosts"),
+    [
+        ("index", [b"finance.sina.com.cn", b"push2his.eastmoney.com"]),
+        ("stock", [b"push2his.eastmoney.com"]),
+    ],
+)
+def test_akshare_kline_disconnect_stops_after_one_bounded_em_get(
+    monkeypatch: pytest.MonkeyPatch, entrypoint: str, hosts: list[bytes]
+) -> None:
+    pytest.importorskip("akshare")
+    curl = pytest.importorskip("curl_cffi")
+    from qw.data.sources.akshare import AKShareSource
+
+    orig_setopt = curl.Curl.setopt
+    orig_getinfo = curl.Curl.getinfo
+    options: dict[Any, Any] = {}
+    calls: list[bytes] = []
+
+    def setopt(handle: Any, option: Any, value: Any) -> Any:
+        options[option] = value
+        return orig_setopt(handle, option, value)
+
+    def getinfo(handle: Any, info: Any) -> Any:
+        if info == curl.CurlInfo.OS_ERRNO and entrypoint == "stock":
+            return ECONNRESET
+        return orig_getinfo(handle, info)
+
+    def perform(_handle: Any) -> None:
+        url = options[curl.CurlOpt.URL]
+        assert options[curl.CurlOpt.TIMEOUT_MS] == 10_000
+        assert options[curl.CurlOpt.FOLLOWLOCATION] == 0
+        assert options[curl.CurlOpt.PROXY] == ""
+        assert options[curl.CurlOpt.HTTP_VERSION] == curl.CurlHttpVersion.V1_1
+        assert curl.CurlOpt.CUSTOMREQUEST not in options
+        assert curl.CurlOpt.POST not in options
+        calls.append(url)
+        options.clear()
+        if url.startswith(b"https://finance.sina.com.cn/"):
+            raise curl.CurlError("timed out", curl.CurlECode.OPERATION_TIMEDOUT)
+        if entrypoint == "stock":
+            raise curl.CurlError("receive failed", curl.CurlECode.RECV_ERROR)
+        raise curl.CurlError("server disconnected without response", curl.CurlECode.GOT_NOTHING)
+
+    monkeypatch.setattr(curl.Curl, "setopt", setopt)
+    monkeypatch.setattr(curl.Curl, "getinfo", getinfo)
+    monkeypatch.setattr(curl.Curl, "perform", perform)
+    sample = date(2026, 7, 6)
+    src = AKShareSource(sleep_fn=lambda _: pytest.fail("K-lines must not back off and retry"))
+    with pytest.raises(errors.QuantError, match="upstream disconnect") as failure:
+        if entrypoint == "index":
+            src.fetch_index_daily("XSHG:000300", sample, sample)
+        else:
+            src.fetch_daily_by_date(sample, symbols=["XSHG:600000", "XSHE:000001"])
+    assert failure.value.code == errors.SOURCE_RATE_LIMITED
+    with pytest.raises(errors.QuantError, match="Eastmoney K-lines stopped"):
+        src.fetch_daily_by_symbol("XSHE:000001", sample, sample)
+    assert [url.split(b"/")[2] for url in calls] == hosts
 
 
 @pytest.mark.parametrize(
