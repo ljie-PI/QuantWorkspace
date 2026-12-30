@@ -8,7 +8,7 @@ import math
 import re
 import ssl
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
@@ -44,6 +44,7 @@ from qw.data.sources._common import (
     DAILY_BASIC_COLS,
     DAILY_COLS,
     DIVIDEND_COLS,
+    EXCHANGE_TO_MIC,
     FINANCIAL_PIT_COLS,
     INDEX_DAILY_COLS,
     INDUSTRY_MAP_COLS,
@@ -52,31 +53,23 @@ from qw.data.sources._common import (
     STOCK_BASIC_COLS,
     SUSPEND_COLS,
     TRADE_CAL_COLS,
+    admit_stock_code,
     first_present,
     fmt_date,
-    is_b_share_symbol,
     normalize_closed_intervals_to_half_open,
     parse_optional_date,
     parse_required_date,
     redact_token,
+    require_stock_code,
+    stock_code_sample,
+    stock_rows,
     to_decimal,
     to_optional_float,
     today_shanghai,
+    warn_excluded_stock_rows,
 )
 
 logger = logging.getLogger(__name__)
-
-_EXCHANGE_TO_MIC: dict[str, str] = {
-    "SSE": "XSHG",
-    "SH": "XSHG",
-    "XSHG": "XSHG",
-    "SZSE": "XSHE",
-    "SZ": "XSHE",
-    "XSHE": "XSHE",
-    "BSE": "XBSE",
-    "BJ": "XBSE",
-    "XBSE": "XBSE",
-}
 
 _MIC_TO_TS_SUFFIX: dict[str, str] = {
     "XSHG": "SH",
@@ -289,6 +282,10 @@ class _TushareApiError(RuntimeError):
         super().__init__(f"Tushare API code {code}")
 
 
+class _TushareTableError(RuntimeError):
+    pass
+
+
 class _TushareHttpsClient:
     def __init__(self, token: str) -> None:
         self._token = token
@@ -317,15 +314,15 @@ class _TushareHttpsClient:
         except (OSError, HTTPException):
             raise ConnectionError("Tushare HTTPS transport failed") from None
         except (ValueError, RecursionError):
-            raise RuntimeError("Tushare returned invalid JSON") from None
+            raise _TushareTableError("Tushare returned invalid JSON") from None
 
         if not isinstance(payload, dict) or type(code := payload.get("code")) is not int:
-            raise RuntimeError("Tushare returned an invalid API envelope")
+            raise _TushareTableError("Tushare returned an invalid API envelope")
         if code != 0:
             raise _TushareApiError(code, payload.get("msg"))
         data = payload.get("data")
         if not isinstance(data, dict):
-            raise RuntimeError("Tushare returned invalid tabular data")
+            raise _TushareTableError("Tushare returned invalid tabular data")
         columns, rows = data.get("fields"), data.get("items")
         if (
             not isinstance(columns, list)
@@ -339,11 +336,11 @@ class _TushareHttpsClient:
                 for row in rows
             )
         ):
-            raise RuntimeError("Tushare returned invalid fields or items")
+            raise _TushareTableError("Tushare returned invalid fields or items")
         try:
             return pd.DataFrame(rows, columns=columns)
         except (ValueError, TypeError, OverflowError):
-            raise RuntimeError("Tushare returned invalid tabular data") from None
+            raise _TushareTableError("Tushare returned invalid tabular data") from None
 
 
 def _validate_fields[**P, T](
@@ -654,7 +651,7 @@ class TushareSource:
                     self._call_timestamps.popleft()
         self._call_timestamps.append(now)
 
-    def _call_api(self, endpoint: str, **kwargs: Any) -> pd.DataFrame:
+    def _call_api(self, endpoint: str, *, stock: bool = False, **kwargs: Any) -> pd.DataFrame:
         client = self._get_client()
         fn = (
             partial(client.query, endpoint)
@@ -674,6 +671,11 @@ class TushareSource:
             self._throttle()
             try:
                 raw = fn(**kwargs)
+                if stock:
+                    if not isinstance(raw, pd.DataFrame):
+                        raise _TushareTableError("Tushare returned non-tabular data")
+                    require_stock_code(raw, self.name, endpoint, "ts_code")
+                    return raw
                 if raw is None:
                     return pd.DataFrame()
                 if not isinstance(raw, pd.DataFrame):
@@ -682,6 +684,8 @@ class TushareSource:
             except QuantError:
                 raise
             except Exception as exc:
+                if stock and isinstance(exc, _TushareTableError):
+                    raise QuantError(CFG_INVALID, f"invalid Tushare table for {endpoint}") from None
                 last_exc = exc
                 message = str(exc).lower()
                 redacted = self.redact_error(str(exc))
@@ -794,7 +798,7 @@ class TushareSource:
         prev_page: pd.DataFrame | None = None
         pages: list[pd.DataFrame] = []
         while True:
-            page = self._call_api(endpoint, limit=page_size, offset=offset, **kwargs)
+            page = self._call_api(endpoint, stock=True, limit=page_size, offset=offset, **kwargs)
             page_num += 1
             if prev_page is not None and not page.empty and _pages_equal(page, prev_page):
                 raise QuantError(
@@ -853,7 +857,7 @@ class TushareSource:
         rows: list[dict[str, Any]] = []
         for rec in raw.to_dict(orient="records"):
             ex_raw = str(rec.get("exchange", "SSE")).strip().upper()
-            exchange = _EXCHANGE_TO_MIC.get(ex_raw, ex_raw)
+            exchange = EXCHANGE_TO_MIC.get(ex_raw, ex_raw)
             trade_d = parse_required_date(rec.get("cal_date"), field="cal_date")
             is_open_val = rec.get("is_open", 0)
             is_open = bool(int(is_open_val)) if not isinstance(is_open_val, bool) else is_open_val
@@ -865,10 +869,12 @@ class TushareSource:
 
     @_validate_fields
     def fetch_stock_basic(self) -> pd.DataFrame:
+        self.last_stock_basic_filtered_b_shares = 0
         frames: list[pd.DataFrame] = []
         for list_status in ("L", "D", "P"):
             part = self._call_api(
                 "stock_basic",
+                stock=True,
                 list_status=list_status,
                 fields=_STOCK_BASIC_FIELDS,
             )
@@ -876,32 +882,14 @@ class TushareSource:
                 frames.append(part)
 
         if not frames:
-            self.last_stock_basic_filtered_b_shares = 0
             return pd.DataFrame(columns=STOCK_BASIC_COLS)
 
         combined = pd.concat(frames, ignore_index=True)
         rows: list[dict[str, Any]] = []
-        filtered_b_shares = 0
-
-        for rec in combined.to_dict(orient="records"):
-            ts_code = str(rec.get("ts_code", "")).strip()
-            raw_symbol = str(rec.get("symbol", "")).strip()
-            if not raw_symbol and "." in ts_code:
-                raw_symbol = ts_code.split(".")[0]
-
-            curr_raw = rec.get("curr_type")
-            curr_type = (
-                str(curr_raw).strip().upper()
-                if curr_raw is not None and not pd.isna(curr_raw)
-                else ""
-            )
-
-            # Filter non-CNY and B-share prefixes (900xxx / 200xxx) BEFORE derive_board
-            if (curr_type and curr_type != "CNY") or is_b_share_symbol(raw_symbol):
-                filtered_b_shares += 1
-                continue
-
-            instrument_id = normalize_instrument_id(ts_code)
+        counts: Counter[str] = Counter()
+        for instrument_id, rec in stock_rows(
+            combined, self.name, "stock_basic", "ts_code", counts=counts
+        ):
             exchange, symbol = instrument_id.split(":")
             market_raw = rec.get("market")
             market = (
@@ -923,18 +911,15 @@ class TushareSource:
                 }
             )
 
-        self.last_stock_basic_filtered_b_shares = filtered_b_shares
-        logger.info(
-            "tushare fetch_stock_basic: kept=%d filtered_non_cny_or_b_shares=%d",
-            len(rows),
-            filtered_b_shares,
-        )
-
-        if not rows:
-            return pd.DataFrame(columns=STOCK_BASIC_COLS)
-
-        df = pd.DataFrame(rows, columns=STOCK_BASIC_COLS)
-        df = df.drop_duplicates(subset=["instrument_id"], keep="first")
+        self.last_stock_basic_filtered_b_shares = counts["b_share"] + counts["non_cny"]
+        df = pd.DataFrame(rows, columns=STOCK_BASIC_COLS).drop_duplicates()
+        conflicts = df.loc[df["instrument_id"].duplicated(keep=False), "instrument_id"].unique()
+        if len(conflicts):
+            raise QuantError(
+                CFG_INVALID,
+                "conflicting stock_basic identity fields",
+                details={"conflict_count": len(conflicts), "samples": conflicts[:5].tolist()},
+            )
         return df.sort_values("instrument_id", kind="mergesort").reset_index(drop=True)
 
     @_validate_fields
@@ -948,8 +933,7 @@ class TushareSource:
             return pd.DataFrame(columns=NAMECHANGE_COLS)
 
         deduped_map: dict[tuple[str, date | None, str], dict[str, Any]] = {}
-        for rec in raw.to_dict(orient="records"):
-            instrument_id = normalize_instrument_id(str(rec["ts_code"]))
+        for instrument_id, rec in stock_rows(raw, self.name, "namechange", "ts_code"):
             name_text = str(rec.get("name", "")).strip()
             start_d = parse_optional_date(rec.get("start_date"))
             end_d = parse_optional_date(rec.get("end_date"))
@@ -976,13 +960,12 @@ class TushareSource:
 
     @_validate_fields
     def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api("daily", trade_date=fmt_date(trade_date))
+        raw = self._call_api("daily", stock=True, trade_date=fmt_date(trade_date))
         if raw.empty:
             return pd.DataFrame(columns=DAILY_COLS)
 
         rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
-            instrument_id = normalize_instrument_id(str(rec["ts_code"]))
+        for instrument_id, rec in stock_rows(raw, self.name, "daily", "ts_code"):
             td = parse_required_date(rec.get("trade_date"), field="trade_date")
             vol_lots = to_optional_float(rec.get("vol")) or 0.0
             amount_k = to_optional_float(rec.get("amount")) or 0.0
@@ -1007,16 +990,16 @@ class TushareSource:
 
     @_validate_fields
     def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api("adj_factor", trade_date=fmt_date(trade_date))
+        raw = self._call_api("adj_factor", stock=True, trade_date=fmt_date(trade_date))
         if raw.empty:
             return pd.DataFrame(columns=ADJ_FACTOR_COLS)
 
         rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
+        for instrument_id, rec in stock_rows(raw, self.name, "adj_factor", "ts_code"):
             rows.append(
                 {
                     "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
-                    "instrument_id": normalize_instrument_id(str(rec["ts_code"])),
+                    "instrument_id": instrument_id,
                     "adj_factor": float(rec["adj_factor"]),
                     "source": self.name,
                 }
@@ -1030,6 +1013,7 @@ class TushareSource:
     def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame:
         raw = self._call_api(
             "daily_basic",
+            stock=True,
             trade_date=fmt_date(trade_date),
             fields=_DAILY_BASIC_FIELDS,
         )
@@ -1037,14 +1021,14 @@ class TushareSource:
             return pd.DataFrame(columns=DAILY_BASIC_COLS)
 
         rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
+        for instrument_id, rec in stock_rows(raw, self.name, "daily_basic", "ts_code"):
             tr_pct = to_optional_float(rec.get("turnover_rate"))
             circ_wan = to_optional_float(rec.get("circ_mv"))
             total_wan = to_optional_float(rec.get("total_mv"))
             rows.append(
                 {
                     "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
-                    "instrument_id": normalize_instrument_id(str(rec["ts_code"])),
+                    "instrument_id": instrument_id,
                     "turnover_rate": tr_pct / 100.0 if tr_pct is not None else None,
                     "circ_mv_cny": circ_wan * 10000.0 if circ_wan is not None else None,
                     "total_mv_cny": total_wan * 10000.0 if total_wan is not None else None,
@@ -1060,16 +1044,16 @@ class TushareSource:
 
     @_validate_fields
     def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api("stk_limit", trade_date=fmt_date(trade_date))
+        raw = self._call_api("stk_limit", stock=True, trade_date=fmt_date(trade_date))
         if raw.empty:
             return pd.DataFrame(columns=STK_LIMIT_COLS)
 
         rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
+        for instrument_id, rec in stock_rows(raw, self.name, "stk_limit", "ts_code"):
             rows.append(
                 {
                     "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
-                    "instrument_id": normalize_instrument_id(str(rec["ts_code"])),
+                    "instrument_id": instrument_id,
                     "up_limit": float(rec["up_limit"]),
                     "down_limit": float(rec["down_limit"]),
                     "source": self.name,
@@ -1082,12 +1066,12 @@ class TushareSource:
 
     @_validate_fields
     def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api("suspend_d", trade_date=fmt_date(trade_date))
+        raw = self._call_api("suspend_d", stock=True, trade_date=fmt_date(trade_date))
         if raw.empty:
             return pd.DataFrame(columns=SUSPEND_COLS)
 
         rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
+        for instrument_id, rec in stock_rows(raw, self.name, "suspend", "ts_code"):
             stype = rec.get("suspend_type")
             suspend_type = (
                 str(stype).strip().upper() if stype is not None and not pd.isna(stype) else "S"
@@ -1095,7 +1079,7 @@ class TushareSource:
             rows.append(
                 {
                     "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
-                    "instrument_id": normalize_instrument_id(str(rec["ts_code"])),
+                    "instrument_id": instrument_id,
                     "suspend_type": suspend_type or "S",
                     "source": self.name,
                 }
@@ -1129,7 +1113,7 @@ class TushareSource:
 
         combined = pd.concat(pages, ignore_index=True)
         rows: list[dict[str, Any]] = []
-        for rec in combined.to_dict(orient="records"):
+        for instrument_id, rec in stock_rows(combined, self.name, "dividend", "ts_code"):
             proc_raw = rec.get("div_proc")
             proc = str(proc_raw).strip() if proc_raw is not None and not pd.isna(proc_raw) else ""
             if proc != "实施":
@@ -1139,7 +1123,6 @@ class TushareSource:
             if ex_d is None or ex_d < start or ex_d > end:
                 continue
 
-            instrument_id = normalize_instrument_id(str(rec["ts_code"]))
             cash_tax = to_decimal(rec.get("cash_div_tax"))
             cash_div_per_share = float(cash_tax) if cash_tax is not None else 0.0
 
@@ -1222,14 +1205,13 @@ class TushareSource:
             return pd.DataFrame(columns=INDUSTRY_MAP_COLS)
 
         combined = pd.concat(frames, ignore_index=True)
-        parsed_records = combined.to_dict(orient="records")
+        parsed_records = stock_rows(combined, self.name, "industry_map", "ts_code")
         has_historical_exits = any(
-            parse_optional_date(rec.get("out_date")) is not None for rec in parsed_records
+            parse_optional_date(rec.get("out_date")) is not None for _, rec in parsed_records
         )
 
         deduped_map: dict[tuple[str, str, date | None], dict[str, Any]] = {}
-        for rec in parsed_records:
-            instrument_id = normalize_instrument_id(str(rec["ts_code"]))
+        for instrument_id, rec in parsed_records:
             ind_val = first_present(rec, ("l1_name", "index_name", "industry"))
             industry_l1 = str(ind_val).strip() if ind_val is not None else ""
             in_d = parse_optional_date(rec.get("in_date"))
@@ -1497,6 +1479,8 @@ class TushareSource:
             "malformed_update_flag": 0,
             "non_finite_value": 0,
         }
+        stock_exclusions: Counter[str] = Counter()
+        stock_samples: list[str] = []
         flattened: list[dict[str, Any]] = []
         fina_candidates: list[
             tuple[
@@ -1524,22 +1508,16 @@ class TushareSource:
                     continue
 
             ts_code_raw = rec.get("ts_code")
-            if _is_scalar_na(ts_code_raw) or not str(ts_code_raw).strip():
-                counts["invalid_instrument"] += 1
+            instrument_id, reason = admit_stock_code(
+                ts_code_raw, rec.get("curr_type"), rec.get("exchange")
+            )
+            if instrument_id is None:
+                counts["b_share" if reason == "b_share" else "invalid_instrument"] += 1
+                stock_exclusions[reason] += 1
+                if len(stock_samples) < 5:
+                    stock_samples.append(stock_code_sample(ts_code_raw))
                 continue
-            try:
-                instrument_id = normalize_instrument_id(str(ts_code_raw))
-            except ValueError:
-                counts["invalid_instrument"] += 1
-                continue
-            if (
-                expected_instrument_id is not None
-                and instrument_id != expected_instrument_id
-            ):
-                continue
-            _, symbol = instrument_id.split(":", 1)
-            if is_b_share_symbol(symbol):
-                counts["b_share"] += 1
+            if expected_instrument_id is not None and instrument_id != expected_instrument_id:
                 continue
 
             report_period_end = _parse_financial_date(rec.get("end_date"))
@@ -1688,7 +1666,10 @@ class TushareSource:
                 )
 
         self.last_financial_pit_dropped_counts = dict(counts)
-        if any(counts.values()):
+        warn_excluded_stock_rows(
+            self.name, "financial_pit", stock_exclusions, len(records), stock_samples
+        )
+        if sum(counts.values()) > stock_exclusions.total():
             logger.warning(
                 "tushare financial_pit dropped dirty rows: non_standard_period=%d, "
                 "b_share=%d, invalid_instrument=%d, missing_ann_date=%d, "

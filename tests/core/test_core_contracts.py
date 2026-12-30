@@ -117,6 +117,7 @@ def test_quant_error_can_be_raised_and_caught() -> None:
     ("raw", "expected"),
     [
         ("XSHG:600000", "XSHG:600000"),
+        ("XSHG:000300", "XSHG:000300"),
         ("xshg:600000", "XSHG:600000"),
         ("600000.SH", "XSHG:600000"),
         ("600000.sh", "XSHG:600000"),
@@ -171,8 +172,14 @@ def test_to_qlib_symbol_returns_upper_and_lower_pair(
         ("XSHE", "001979", None, "main"),
         ("XSHE", "002594", "中小板", "main"),
         ("XSHE", "003816", "主板", "main"),
+        ("XSHE", "003999", None, "main"),
+        ("XSHE", "004000", None, "main"),
+        ("XSHE", "004999", None, "main"),
+        ("XSHE", "300000", None, "chinext"),
         ("XSHE", "300750", "创业板", "chinext"),
         ("XSHE", "301001", None, "chinext"),
+        ("XSHE", "302132", None, "chinext"),
+        ("XSHE", "309799", None, "chinext"),
         ("XSHG", "688981", "科创板", "star"),
         ("XSHG", "689009", "CDR", "star"),
         ("XSHG", "689009", None, "star"),
@@ -196,7 +203,13 @@ def test_derive_board_valid_and_cdr_non_conflict(
         ("XSHE", "300750", "主板"),  # known tushare_market conflicts with prefix
         ("XSHG", "900901", None),  # B-share prefix rejected
         ("XSHE", "200002", None),  # B-share prefix rejected
+        ("XSHE", "005000", None),
+        ("XSHE", "299999", None),
+        ("XSHE", "309800", "CDR"),
+        ("XSHE", "309999", None),
         ("XSHG", "300001", None),  # wrong exchange for chinext prefix
+        ("XSHE", "920001", None),
+        ("XBSE", "600000", None),
         ("XHKG", "000700", None),  # unknown exchange
         ("XSHG", "60000", None),  # invalid symbol length
         ("XSHG", "\u00b2" * 6, None),  # unicode superscript digits rejected

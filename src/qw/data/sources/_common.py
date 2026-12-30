@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+from collections import Counter
 from collections.abc import Hashable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -13,15 +15,21 @@ import pandas as pd
 
 from qw._tushare_token import TOKEN_ENV
 from qw.core.errors import CFG_INVALID, QuantError
-from qw.core.models import normalize_instrument_id
+from qw.core.models import classify_stock_symbol, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
 
-SH_PREFIX3: tuple[str, ...] = ("600", "601", "603", "605", "688", "689")
-SZ_PREFIX3: tuple[str, ...] = ("000", "001", "002", "003", "300", "301")
-BSE_PREFIX2: tuple[str, ...] = ("43", "83", "87", "88", "92")
-B_SHARE_PREFIX3: tuple[str, ...] = ("900", "200")
-
-_SIX_DIGIT_RE = re.compile(r"^[0-9]{6}$")
+EXCHANGE_TO_MIC = {
+    "SSE": "XSHG",
+    "SH": "XSHG",
+    "XSHG": "XSHG",
+    "SZSE": "XSHE",
+    "SZ": "XSHE",
+    "XSHE": "XSHE",
+    "BSE": "XBSE",
+    "BJ": "XBSE",
+    "XBSE": "XBSE",
+}
+_STOCK_SAMPLE_RE = re.compile(r"[A-Z]?[0-9]{5,6}(?:\.(?:SH|SZ|BJ))?")
 _TOKEN_ASSIGN_RE = re.compile(
     r"""(token\s*[=:]\s*)(?:(["'])([^"']*)\2|([^\s,;'"\)\]]+))""",
     re.IGNORECASE,
@@ -193,41 +201,84 @@ def first_present(rec: Mapping[Hashable, Any], keys: Sequence[str]) -> Any:
     return None
 
 
-def is_b_share_symbol(symbol: str) -> bool:
-    """Return True if a 6-digit symbol has a Shanghai/Shenzhen B-share prefix."""
-    return symbol.strip().startswith(B_SHARE_PREFIX3)
-
-
-def infer_a_share_instrument_id(raw_code: Any) -> str | None:
-    """Normalize a 6-digit or prefixed A-share code to ``{EXCHANGE}:{CODE}``.
-
-    Returns ``None`` for B-shares (``900xxx``/``200xxx``) or unrecognized symbols.
-    """
-    if raw_code is None or pd.isna(raw_code):
-        return None
+def admit_stock_code(
+    raw_code: Any, currency: Any = None, exchange: Any = None
+) -> tuple[str | None, str]:
     text = str(raw_code).strip().upper()
-    if not text:
-        return None
+    try:
+        mic, symbol = normalize_instrument_id(text).split(":")
+    except ValueError:
+        mic, symbol = "", text
+    if re.fullmatch(r"(?:900[0-9]{3}|20[0-9]{4})", symbol):
+        return None, "b_share"
+    if pd.api.types.is_scalar(currency) and pd.isna(currency):
+        currency = ""
+    if str(currency).strip().upper() not in ("", "CNY"):
+        return None, "non_cny"
+    classified = classify_stock_symbol(symbol)
+    if classified is None:
+        return None, "invalid_instrument"
+    inferred_mic, _ = classified
+    if pd.api.types.is_scalar(exchange) and pd.isna(exchange):
+        exchange = ""
+    exchange_text = str(exchange).strip().upper()
+    if (mic and mic != inferred_mic) or (
+        exchange_text and EXCHANGE_TO_MIC.get(exchange_text) != inferred_mic
+    ):
+        return None, "mic_mismatch"
+    return f"{inferred_mic}:{symbol}", ""
 
-    if not _SIX_DIGIT_RE.match(text):
-        try:
-            canonical = normalize_instrument_id(text)
-        except ValueError:
-            return None
-        _, code = canonical.split(":")
-        if is_b_share_symbol(code):
-            return None
-        return canonical
 
-    if is_b_share_symbol(text):
-        return None
-    if text[:3] in SH_PREFIX3:
-        return f"XSHG:{text}"
-    if text[:3] in SZ_PREFIX3:
-        return f"XSHE:{text}"
-    if text[:2] in BSE_PREFIX2:
-        return f"XBSE:{text}"
-    return None
+def stock_code_sample(raw_code: Any) -> str:
+    text = str(raw_code).strip().upper()
+    return re.sub(r"[0-9]", "*", text) if _STOCK_SAMPLE_RE.fullmatch(text) else "<unrecognized>"
+
+
+def warn_excluded_stock_rows(
+    provider: str, dataset: str, counts: Counter[str], total: int, samples: list[str]
+) -> None:
+    if counts:
+        fields = {
+            "provider": provider,
+            "dataset": dataset,
+            "reason": next(iter(counts)) if len(counts) == 1 else "mixed",
+            "excluded_count": counts.total(),
+            "total_count": total,
+            "samples": samples,
+            "reason_counts": dict(counts),
+        }
+        logging.getLogger(__name__).warning("stock rows excluded: %s", fields, extra=fields)
+
+
+def require_stock_code(raw: pd.DataFrame, provider: str, dataset: str, code_column: str) -> None:
+    if (len(raw) or len(raw.columns)) and list(raw.columns).count(code_column) != 1:
+        raise QuantError(CFG_INVALID, f"{provider} {dataset}: expected one {code_column} column")
+
+
+def stock_rows(
+    raw: pd.DataFrame,
+    provider: str,
+    dataset: str,
+    code_column: str,
+    *,
+    counts: Counter[str] | None = None,
+    expected_id: str | None = None,
+) -> list[tuple[str, dict[Hashable, Any]]]:
+    require_stock_code(raw, provider, dataset, code_column)
+    counts = counts if counts is not None else Counter()
+    rows = []
+    samples: list[str] = []
+    for rec in raw.to_dict(orient="records"):
+        code = rec[code_column]
+        instrument_id, reason = admit_stock_code(code, rec.get("curr_type"), rec.get("exchange"))
+        if instrument_id is not None and (expected_id is None or instrument_id == expected_id):
+            rows.append((instrument_id, rec))
+        else:
+            counts[reason or "unexpected_instrument"] += 1
+            if len(samples) < 5:
+                samples.append(stock_code_sample(code))
+    warn_excluded_stock_rows(provider, dataset, counts, len(raw), samples)
+    return rows
 
 
 def normalize_closed_intervals_to_half_open(

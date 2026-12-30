@@ -92,14 +92,19 @@ tests/
 #### 1. 证券 ID、板块枚举与推导规则（`core/models.py`）
 - **`InstrumentId`**：定义为 Pydantic 校验类型别名 `InstrumentId = Annotated[str, AfterValidator(normalize_instrument_id)]`，规范格式 `^(XSHG|XSHE|XBSE):[0-9]{6}$`；提供 `normalize_instrument_id(raw: str) -> str`（支持 `600000.SH` / `SH600000` / `sh600000` / `XSHG:600000` 等标准互转）与 `to_qlib_symbol(instrument_id: str) -> tuple[str, str]`（返回 `(大写清单名, 小写目录名)`，如 `("SH600000", "sh600000")`）。
 - **`Board = Literal["main", "chinext", "star", "bse"]`** 与 `derive_board(exchange: str, symbol: str, tushare_market: str | None = None) -> Board`：
-  1. 已知 `tushare_market` 映射表：`{"主板": "main", "中小板": "main", "创业板": "chinext", "科创板": "star", "北交所": "bse"}`；**未列出的标签（如 Tushare `market="CDR"` 或 `None`/空串）不视为冲突，直接按下方前缀推导**；
-  2. 按 `(exchange, symbol 前缀)` 推导并校验：
-     - `exchange == "XBSE"` 或前缀 `43`/`83`/`87`/`88`/`92` → `"bse"`；
-     - `exchange == "XSHG"` 且前缀 `688`/`689`（含科创板 CDR，如 `689009.SH`）→ `"star"`；
-     - `exchange == "XSHE"` 且前缀 `300`/`301` → `"chinext"`；
-     - `exchange == "XSHG"` 且前缀 `600`/`601`/`603`/`605`，或 `exchange == "XSHE"` 且前缀 `000`/`001`/`002`/`003` → `"main"`；
-  3. 当已知 `tushare_market` 映射结果与前缀推导矛盾、或前缀本身无法识别时 → 抛 `QuantError(code="CFG_INVALID")`，禁止静默回落默认值。
-  4. **B 股过滤（`sources/tushare.py`）**：`fetch_stock_basic()` 必须请求 `curr_type` 字段，在调用 `derive_board` 前**先过滤排除 `curr_type != "CNY"` 及 B 股前缀 `900`/`200`**（记录跳过数量），避免少量 B 股导致整表抛 `CFG_INVALID`；`probe` 时同步确认实际样本是否含 B 股。
+  1. `classify_stock_symbol` 按完整 6 位 ASCII 股票码推导唯一 MIC 和板块；`derive_board` 按同一张表核对 MIC。指数（如 `XSHG:000300`）只用通用 ID 格式校验，不受股票号段约束。
+
+     | MIC | 股票代码区间或前缀 | `Board` |
+     | --- | --- | --- |
+     | `XSHE` | `000000–004999` | `main` |
+     | `XSHE` | `300000–309799`（不含 `309800–309999` 创业板 CDR） | `chinext` |
+     | `XSHG` | `600` / `601` / `603` / `605` | `main` |
+     | `XSHG` | `688` / `689`（含科创板 CDR） | `star` |
+     | `XBSE` | `43` / `83` / `87` / `88` / `92` | `bse` |
+
+     深市号段参考《深圳证券交易所证券代码区间表（2026年3月修订）》与深证上〔2021〕339 号。
+  2. 已知 `tushare_market` 标签（主板、中小板、创业板、科创板、北交所）与号段板块冲突时抛 `CFG_INVALID`；未知标签（如 `CDR`）不影响号段判断。
+  3. Tushare 和 AKShare 只接收符合该表且币种为空或 `CNY` 的股票行：B 股、非标准占位码、错 MIC 等整行排除，按批次聚合告警。`stock_basic` 保留 `L/D/P`，完全重复的规范记录去重，身份字段冲突则拒绝。同步时若已知上市日期，早于该日期的日线及有明确起日的行业区间整行排除，不改写日期。
 
 #### 2. 核心 Pydantic v2 模型（`core/models.py`）
 

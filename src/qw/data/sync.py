@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -22,7 +23,7 @@ from qw.core.errors import (
 )
 from qw.core.models import normalize_instrument_id
 from qw.data._canonical_io import store_workflow
-from qw.data.sources._common import redact_env_token
+from qw.data.sources._common import redact_env_token, stock_code_sample, warn_excluded_stock_rows
 from qw.data.sources.base import DataSource, FinancialPitDataSource
 from qw.data.sources.tushare import TushareSource
 from qw.data.store import DataStore, MergeResult
@@ -248,6 +249,7 @@ class DataSyncer:
         self.store = store
         self.sources: dict[str, DataSource] = dict(sources)
         self.sources_config = sources_config
+        self._listing_dates: pd.Series | None = None
 
     def _get_route(self, dataset: str) -> DatasetRouteConfig:
         route = self.sources_config.datasets.get(dataset)
@@ -440,6 +442,30 @@ class DataSyncer:
             )
         return sorted(symbols)
 
+    def _exclude_prelisting_rows(
+        self, df: pd.DataFrame, dataset: str, provider: str
+    ) -> pd.DataFrame:
+        date_col = {"daily": "trade_date", "industry_map": "effective_from"}.get(dataset)
+        if df.empty or date_col is None:
+            return df
+        if self._listing_dates is None:
+            stock_basic = self.store.read_canonical("stock_basic")
+            self._listing_dates = pd.to_datetime(
+                stock_basic.set_index("instrument_id")["list_date"]
+            )
+        if self._listing_dates.empty:
+            return df
+        before = pd.to_datetime(df[date_col]) < df["instrument_id"].map(self._listing_dates)
+        if before.any():
+            samples = [
+                stock_code_sample(value.split(":")[-1])
+                for value in df.loc[before, "instrument_id"].head(5)
+            ]
+            warn_excluded_stock_rows(
+                provider, dataset, Counter(prelisting=int(before.sum())), len(df), samples
+            )
+        return df.loc[~before]
+
     def _run_routed_step(
         self,
         *,
@@ -558,6 +584,7 @@ class DataSyncer:
 
             # Archive raw payload isolated by provider, then merge into canonical layer.
             try:
+                df = self._exclude_prelisting_rows(df, dataset, adapter.name)
                 self.store.write_raw(adapter.name, dataset, df, raw_key)
                 merge_res = self.store.write_canonical(
                     dataset,
@@ -1076,6 +1103,7 @@ class DataSyncer:
     ) -> SyncReport:
         """Backfill historical datasets across ``[start, end]`` with resumable checkpoints."""
         with store_workflow(self.store.root):
+            self._listing_dates = None
             self._validated_sources_config()
             if start > end:
                 raise QuantError(
@@ -1232,6 +1260,7 @@ class DataSyncer:
     ) -> SyncReport:
         """Incrementally update canonical tables for a single ``trade_date``."""
         with store_workflow(self.store.root):
+            self._listing_dates = None
             self._validated_sources_config()
             normalized_instruments = self._normalize_instruments(instruments)
             default_update: list[str] = list(_BY_DATE_DATASETS) + ["dividend", "index_daily"]

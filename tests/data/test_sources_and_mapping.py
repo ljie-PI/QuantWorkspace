@@ -6,6 +6,7 @@ import json
 import logging
 import os
 from datetime import date
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -216,16 +217,28 @@ def test_tushare_daily_and_basic_unit_conversions_and_protocol() -> None:
     assert exc_info.value.code == errors.SOURCE_UNSUPPORTED
 
 
-def test_tushare_stock_basic_ldp_b_share_filtering_and_cdr_board(
+def test_tushare_stock_basic_admission_and_duplicate_rows(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     from qw.data.sources.tushare import TushareSource
 
     client = FakeTushareClient()
+    secret = "synthetic_do_not_log"
+    extra_codes = [
+        f"token={secret}",
+        "201872.SZ",
+        "T600018.SH",
+        "T00018.SH",
+        "X19363.SH",
+        "309800.SZ",
+        "302132.SH",
+    ]
+    listed = client._stock_basic["L"]
+    listed.append(listed[0].copy())
+    listed.extend({"ts_code": code, "list_status": "L"} for code in extra_codes)
+    listed.append({"ts_code": "004000.SZ", "curr_type": "HKD", "list_status": "L"})
     source = TushareSource(client=client)
-
-    with caplog.at_level(logging.INFO):
-        df = source.fetch_stock_basic()
+    df = source.fetch_stock_basic()
 
     sb_calls = [kw for name, kw in client.calls if name == "stock_basic"]
     assert [kw["list_status"] for kw in sb_calls] == ["L", "D", "P"]
@@ -241,13 +254,25 @@ def test_tushare_stock_basic_ldp_b_share_filtering_and_cdr_board(
         "delist_date",
     ]
 
-    # 3 B-share/non-CNY rows (900901 USD, 200002 HKD, 900999 B-prefix) filtered before derive_board
-    assert source.last_stock_basic_filtered_b_shares == 3
-    assert "filtered_non_cny_or_b_shares=3" in caplog.text
-    ids = set(df["instrument_id"])
-    assert "XSHG:900901" not in ids
-    assert "XSHE:200002" not in ids
-    assert "XSHG:900999" not in ids
+    assert df["instrument_id"].is_unique and len(df) == 8
+    assert source.last_stock_basic_filtered_b_shares == 5
+    (warning,) = caplog.records
+    assert warning.levelno == logging.WARNING
+    assert (warning.provider, warning.dataset, warning.reason) == (
+        "tushare",
+        "stock_basic",
+        "mixed",
+    )
+    assert (warning.excluded_count, warning.total_count) == (11, 20)
+    assert warning.reason_counts == {
+        "b_share": 4,
+        "invalid_instrument": 5,
+        "mic_mismatch": 1,
+        "non_cny": 1,
+    }
+    assert 0 < len(warning.samples) <= 5
+    assert "<unrecognized>" in warning.samples
+    assert secret not in caplog.text and all(code not in caplog.text for code in extra_codes)
 
     by_id = df.set_index("instrument_id")
     assert set(by_id["list_status"]) == {"L", "D", "P"}
@@ -262,16 +287,33 @@ def test_tushare_stock_basic_ldp_b_share_filtering_and_cdr_board(
     assert by_id.loc["XSHG:600111", "list_status"] == "P"
 
 
-def test_tushare_namechange_half_open_intervals_pagination_and_deterministic_sort() -> None:
+@pytest.mark.parametrize(("field", "value"), [("list_status", "D"), ("list_date", "20000101")])
+def test_tushare_stock_basic_rejects_conflicting_identity(field: str, value: str) -> None:
     from qw.data.sources.tushare import TushareSource
 
     client = FakeTushareClient()
+    row = client._stock_basic["L"][0]
+    client._stock_basic["D"].append({**row, "ts_code": "XSHG:600000", field: value})
+    with pytest.raises(errors.QuantError, match="conflicting stock_basic identity") as exc:
+        TushareSource(client=client).fetch_stock_basic()
+    assert exc.value.code == errors.CFG_INVALID
+
+
+def test_tushare_namechange_half_open_intervals_pagination_and_deterministic_sort(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    client = FakeTushareClient()
+    client._namechange.insert(1, {"ts_code": "201872.SZ"})
     source = TushareSource(client=client, namechange_page_size=2)
     df = source.fetch_namechange()
 
-    # Paginated with limit=2 over 5 rows -> offsets 0, 2, 4
+    # Page 1 is full even though one of its rows is excluded.
     nc_calls = [kw for name, kw in client.calls if name == "namechange"]
-    assert [(kw["limit"], kw["offset"]) for kw in nc_calls] == [(2, 0), (2, 2), (2, 4)]
+    assert [(kw["limit"], kw["offset"]) for kw in nc_calls] == [(2, 0), (2, 2), (2, 4), (2, 6)]
+    (warning,) = caplog.records
+    assert (warning.reason, warning.excluded_count, warning.total_count) == ("b_share", 1, 6)
 
     assert list(df.columns) == ["instrument_id", "name", "start_date", "end_date", "is_st"]
 
@@ -309,6 +351,45 @@ def test_tushare_namechange_half_open_intervals_pagination_and_deterministic_sor
         ]
         assert len(matches) == 1
         assert bool(matches.iloc[0]["is_st"]) is True
+
+
+def test_sync_excludes_prelisting_rows_without_rewriting_dates(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from qw.core.config import DatasetRouteConfig, SourcesConfig
+    from qw.data.sources.tushare import TushareSource
+    from qw.data.store import DataStore
+    from qw.data.sync import DataSyncer
+
+    client = FakeTushareClient()
+    client._stock_basic["L"][0]["list_date"] = "20260707"
+    client._stock_basic["L"].append({"ts_code": "000001.SZ", "list_status": "L"})
+    client._industry["Y"].append({"ts_code": "002594.SZ", "l1_name": "snapshot"})
+    store = DataStore(tmp_path)
+    datasets = ["trade_cal", "stock_basic", "industry_map", "daily"]
+    route = DatasetRouteConfig(primary="tushare")
+    config = SourcesConfig(datasets=dict.fromkeys(datasets, route))
+    day = date(2026, 7, 6)
+    DataSyncer(store, {"tushare": TushareSource(client=client)}, config).sync(
+        day, day, datasets=datasets
+    )
+
+    ids = set(store.read_canonical("stock_basic")["instrument_id"])
+    assert ids.isdisjoint({"XSHG:900901", "XSHE:200002", "XSHG:900999"})
+    daily = store.read_canonical("daily")
+    assert daily[["instrument_id", "trade_date"]].values.tolist() == [["XSHE:000001", day]]
+    industry = store.read_canonical("industry_map")
+    assert "XSHG:600000" not in set(industry["instrument_id"])
+    snapshot = industry.loc[industry["instrument_id"] == "XSHE:002594"].iloc[0]
+    assert pd.isna(snapshot["effective_from"])
+    assert snapshot["pit_quality"] == "current_snapshot_approx"
+    exact = industry.loc[industry["pit_quality"] == "pit_exact", "effective_from"]
+    assert exact.tolist() == [date(2018, 6, 11), date(2020, 7, 1)]
+    warnings = [rec for rec in caplog.records if getattr(rec, "reason", None) == "prelisting"]
+    assert [(w.dataset, w.excluded_count, w.total_count) for w in warnings] == [
+        ("industry_map", 1, 4),
+        ("daily", 1, 2),
+    ]
 
 
 def test_tushare_industry_map_pit_exact_vs_current_approx_and_pagination() -> None:
@@ -1047,6 +1128,54 @@ class FakeAKShareClient:
         self._record_and_check("stock_board_industry_cons_em", kwargs)
         symbol = kwargs.get("symbol", "")
         return pd.DataFrame(self._industry["constituents"].get(symbol, []))
+
+
+def test_akshare_spot_uses_same_rules_for_bare_and_mic_codes(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qw.data.sources.akshare import AKShareSource
+
+    client = FakeAKShareClient()
+    codes = ["302132", "302132.SZ", "004000", "004000.SZ", "302132.SH", "309800", "201872.SZ"]
+    raw = pd.DataFrame({"代码": codes, "最新价": list(range(1, len(codes) + 1))})
+    monkeypatch.setattr(client, "stock_zh_a_spot_em", lambda: raw)
+    source = AKShareSource(client=client)
+    assert source.fetch_market_spot_snapshot()["close"].tolist() == [4.0, 2.0]
+    monkeypatch.setattr(client, "stock_zh_a_spot_em", lambda: raw.iloc[[0, 2]])
+    bare = source.fetch_market_spot_snapshot()
+    monkeypatch.setattr(client, "stock_zh_a_spot_em", lambda: raw.iloc[[1, 3]])
+    suffixed = source.fetch_market_spot_snapshot()
+    expected_ids = ["XSHE:004000", "XSHE:302132"]
+    assert bare["instrument_id"].tolist() == suffixed["instrument_id"].tolist() == expected_ids
+    (warning,) = caplog.records
+    assert (warning.provider, warning.dataset, warning.excluded_count, warning.total_count) == (
+        "akshare",
+        "market_spot",
+        3,
+        7,
+    )
+
+
+@pytest.mark.parametrize("provider", ["tushare", "akshare"])
+@pytest.mark.parametrize("tabular", [False, True])
+def test_stock_ingress_rejects_malformed_response(
+    provider: str, tabular: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qw.data.sources.akshare import AKShareSource
+    from qw.data.sources.tushare import TushareSource
+
+    payload = pd.DataFrame({"wrong_code_column": ["000001"]}) if tabular else "not a table"
+    if provider == "tushare":
+        fake = FakeTushareClient()
+        monkeypatch.setattr(fake, "daily", lambda **_: payload)
+        fetch = partial(TushareSource(client=fake).fetch_daily_by_date, date(2026, 7, 6))
+    else:
+        fake = FakeAKShareClient()
+        monkeypatch.setattr(fake, "stock_zh_a_spot_em", lambda: payload)
+        fetch = AKShareSource(client=fake).fetch_market_spot_snapshot
+    with pytest.raises(errors.QuantError) as exc:
+        fetch()
+    assert exc.value.code == errors.CFG_INVALID
 
 
 def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
