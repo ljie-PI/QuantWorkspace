@@ -733,7 +733,10 @@ def test_q9_seed_helper_defaults_overrides_explicit_null_and_custom_policy(
     assert row4["policy_fingerprint"] == other_fp
 
 
-def test_v1_market_evidence_requires_a_fresh_layer1_check(tmp_path: Path) -> None:
+@pytest.mark.parametrize("old_version", (1, 2))
+def test_old_market_evidence_requires_a_fresh_layer1_check(
+    tmp_path: Path, old_version: int
+) -> None:
     td = date(2026, 6, 1)
     store = _seed_minimal_store(tmp_path / "store", [td], cal_start=td, cal_end=td)
     readiness = DataReadiness(store, now_fn=_fixed_now())
@@ -742,7 +745,7 @@ def test_v1_market_evidence_requires_a_fresh_layer1_check(tmp_path: Path) -> Non
     previous = store.read_quality_log_records(trade_date=td, layer="layer1")[-1]
     digest = (previous.policy_fingerprint or "").split(":")[-1]
     store.append_quality_log(
-        previous.model_copy(update={"policy_fingerprint": f"market-layer1-v1:{digest}"})
+        previous.model_copy(update={"policy_fingerprint": f"market-layer1-v{old_version}:{digest}"})
     )
     request = ExportReadiness(market_dates=(td,), require_qa_passed=True)
     with pytest.raises(QuantError) as old:

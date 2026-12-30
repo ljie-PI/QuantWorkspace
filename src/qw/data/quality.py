@@ -971,7 +971,7 @@ class DataQualityChecker:
     ) -> list[_PendingLayer1Check]:
         transitions = con.execute(
             f"""
-            WITH params AS (SELECT CAST(? AS DATE) AS target),
+            WITH params AS (SELECT CAST(? AS DATE) AS target, ? AS adj_tolerance),
             events AS (
                 SELECT instrument_id, COUNT(*) AS event_count,
                     STRING_AGG(CAST(end_date AS VARCHAR), ',' ORDER BY end_date) AS event_periods,
@@ -1030,13 +1030,16 @@ class DataQualityChecker:
                 SELECT p.instrument_id,
                        COUNT(*) FILTER (
                            WHERE NOT isfinite(a.adj_factor) OR a.adj_factor IS NULL
-                                 OR a.adj_factor <> prev.adj_factor
+                                 OR a.adj_factor <= 0
+                                 OR ABS(a.adj_factor / NULLIF(prev.adj_factor, 0) - 1)
+                                     > adj_tolerance
                        ) AS changed_gap_factors
                 FROM anchors p JOIN adj_factor a
                   ON a.instrument_id = p.instrument_id
                      AND a.trade_date > p.prev_daily_date AND a.trade_date < p.trade_date
                 LEFT JOIN adj_factor prev
                   ON prev.instrument_id = p.instrument_id AND prev.trade_date = p.prev_daily_date
+                CROSS JOIN params
                 GROUP BY p.instrument_id
             ),
             gap_events AS (
@@ -1060,7 +1063,7 @@ class DataQualityChecker:
             LEFT JOIN gap_events e ON e.instrument_id = d.instrument_id
             ORDER BY d.instrument_id
             """,
-            [trade_date],
+            [trade_date, _ADJ_REFERENCE_REL_TOL + _FLOAT_REL_EPS],
         ).fetchdf()
 
         tol = self.thresholds.adj_ratio_rel_tol
@@ -1070,7 +1073,10 @@ class DataQualityChecker:
             if finding is not None:
                 severity, reason = finding
                 row["severity"] = severity
-                row["reason"] = row["rule"] = reason
+                row["reason"] = reason
+                row["rule"] = (
+                    "non_standard_ex_dividend" if reason == "no_ex_right_adjustment" else reason
+                )
                 rows.append(row)
         return self._market_row_checks(
             trade_date,
@@ -1122,18 +1128,34 @@ class DataQualityChecker:
         if row["changed_gap_factors"] > 0:
             return "BLOCK", "intervening_factor_change"
 
+        reference_tol = _ADJ_REFERENCE_REL_TOL + _FLOAT_REL_EPS
+        reference_agrees = row["reference_rel_diff"] <= reference_tol
+        factor_near_one = abs(rf - 1) <= reference_tol
+        reference_near_one = abs(rpx - 1) <= reference_tol
+        in_dilution_range = 1 - _FLOAT_REL_EPS <= rf <= rstd * (1 + tol) + _FLOAT_REL_EPS
+
         implied_ref = close / rf
         tick_rounded = (
             abs(pre_close - round(pre_close, 2)) <= _FLOAT_ABS_EPS
             and abs(implied_ref - pre_close) <= _PRICE_TICK_CNY / 2 + _FLOAT_ABS_EPS
         )
-        if row["reference_rel_diff"] > _ADJ_REFERENCE_REL_TOL + _FLOAT_REL_EPS and not tick_rounded:
+        if not reference_agrees and (
+            not has_event or not tick_rounded or (factor_near_one and not reference_near_one)
+        ):
             return "BLOCK", "factor_reference_conflict"
         if not has_event:
-            if abs(rf - 1.0) > _FLOAT_REL_EPS or abs(pre_close - close) > _FLOAT_ABS_EPS:
+            if not factor_near_one:
                 return "BLOCK", "unexplained_adjustment_without_event"
             return None
-        if rstd > 1 + _FLOAT_REL_EPS and abs(rf - 1) <= _FLOAT_REL_EPS:
+        both_near_one = factor_near_one and reference_near_one and reference_agrees
+        if bonus > 0 and both_near_one:
+            if in_dilution_range:
+                return "WARN", "no_ex_right_adjustment"
+            return "BLOCK", "adj_ratio_outside_dilution_range"
+        if rstd > 1 + _FLOAT_REL_EPS and (
+            abs(rf - 1) <= _FLOAT_REL_EPS
+            or (cash > 0 and bonus == 0 and factor_near_one and pre_close == close)
+        ):
             # At a half-tick tie the positive reference price rounds up to the old close.
             b = Decimal(str(bonus))
             theoretical_drop = (Decimal(str(cash)) + Decimal(str(close)) * b) / (1 + b)
@@ -1141,10 +1163,7 @@ class DataQualityChecker:
                 return "BLOCK", "missing_ex_dividend_adjustment"
         if row["rel_diff"] <= tol + _FLOAT_REL_EPS:
             return None
-        if (
-            1 - _FLOAT_REL_EPS <= rf <= rstd * (1 + tol) + _FLOAT_REL_EPS
-            and row["reference_rel_diff"] <= _ADJ_REFERENCE_REL_TOL + _FLOAT_REL_EPS
-        ):
+        if in_dilution_range and reference_agrees:
             return "WARN", "non_standard_ex_dividend"
         return "BLOCK", "adj_ratio_outside_dilution_range"
 

@@ -41,7 +41,7 @@ __all__ = [
     "validate_quality_log_evidence_columns",
 ]
 
-MARKET_LAYER1_POLICY_PREFIX: Final[str] = "market-layer1-v2:"
+MARKET_LAYER1_POLICY_PREFIX: Final[str] = "market-layer1-v3:"
 FINANCIAL_PIT_LAYER1_POLICY_FINGERPRINT: Final[str] = "financial-pit-layer1-v1"
 
 QUALITY_LOG_COLUMNS: Final[tuple[str, ...]] = (

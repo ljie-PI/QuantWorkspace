@@ -535,23 +535,46 @@ class TestLayer1HardQualityChecks:
         assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600002"}
 
     @pytest.mark.parametrize(
-        ("factor", "pre_close", "cash", "gap_factor", "gap_event", "severity", "reason"),
+        ("factor", "pre_close", "cash", "gap_factor", "gap_event", "severity", "reason", "bonus"),
         [
-            (2.5, 8.0, (1.0, 1.0), 2.0, False, None, None),
-            (2.5, 8.0, (2.0,), 2.01, False, "BLOCK", "intervening_factor_change"),
-            (2.5, 8.0, (2.0,), 2.0, True, "BLOCK", "intervening_ex_dividend_event"),
-            (2.5, 10.0, (2.0,), 2.0, False, "BLOCK", "factor_reference_conflict"),
-            (2.0, 10.0, (2.0,), 2.0, False, "BLOCK", "missing_ex_dividend_adjustment"),
-            (2.0, 10.0, (0.005,), 2.0, False, None, None),
-            (2.4, 8.33, (2.0,), 2.0, False, "WARN", "non_standard_ex_dividend"),
-            (2.6, 7.69, (2.0,), 2.0, False, "BLOCK", "adj_ratio_outside_dilution_range"),
-            (1.9, 10.53, (2.0,), 2.0, False, "BLOCK", "adj_ratio_outside_dilution_range"),
-            (2.4, 8.33, (), 2.0, False, "BLOCK", "unexplained_adjustment_without_event"),
-            (2.0, 8.0, (), 2.0, False, "BLOCK", "factor_reference_conflict"),
-            (2.0, 10.0, (), 2.0, False, None, None),
-            (2.5, None, (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_pre_close"),
-            (2.5, float("inf"), (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_pre_close"),
-            (None, 8.0, (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_ex_date_adj_factor"),
+            (2.5, 8.0, (1.0, 1.0), 2.0, False, None, None, 0.0),
+            (2.5, 8.0, (2.0,), 2.01, False, "BLOCK", "intervening_factor_change", 0.0),
+            (2.5, 8.0, (2.0,), 2.0, True, "BLOCK", "intervening_ex_dividend_event", 0.0),
+            (2.5, 10.0, (2.0,), 2.0, False, "BLOCK", "factor_reference_conflict", 0.0),
+            (2.0, 10.0, (2.0,), 2.0, False, "BLOCK", "missing_ex_dividend_adjustment", 0.0),
+            (2.0, 10.0, (0.005,), 2.0, False, None, None, 0.0),
+            (2.4, 8.33, (2.0,), 2.0, False, "WARN", "non_standard_ex_dividend", 0.0),
+            (2.6, 7.69, (2.0,), 2.0, False, "BLOCK", "adj_ratio_outside_dilution_range", 0.0),
+            (1.9, 10.53, (2.0,), 2.0, False, "BLOCK", "adj_ratio_outside_dilution_range", 0.0),
+            (2.4, 8.33, (), 2.0, False, "BLOCK", "unexplained_adjustment_without_event", 0.0),
+            (2.0, 8.0, (), 2.0, False, "BLOCK", "factor_reference_conflict", 0.0),
+            (2.0, 10.0, (), 2.0, False, None, None, 0.0),
+            (2.5, None, (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_pre_close", 0.0),
+            (2.5, float("inf"), (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_pre_close", 0.0),
+            (None, 8.0, (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_ex_date_adj_factor", 0.0),
+            (2.0, 10.0, (0.0,), 2.0, False, "WARN", "no_ex_right_adjustment", 1.4),
+            (2.001, 10.0, (0.0,), 2.0, False, "WARN", "no_ex_right_adjustment", 1.4),
+            (1.999, 10.0, (0.0,), 2.0, False, "BLOCK", "adj_ratio_outside_dilution_range", 1.4),
+            (2.0, 9.98, (0.0,), 2.0, False, "BLOCK", "factor_reference_conflict", 1.4),
+            (2.001, 10.0, (2.0,), 2.0, False, "BLOCK", "missing_ex_dividend_adjustment", 0.0),
+            (2.001, 9.995, (0.005,), 2.0, False, None, None, 0.0),
+            (2.001, 10.0, (), 1.999, False, None, None, 0.0),
+            (2.002, 10.0, (), 2.002, False, None, None, 0.0),
+            (2.0, 10.0, (), 1.998, False, None, None, 0.0),
+            (2.00202, 10.0, (), 2.0, False, "BLOCK", "factor_reference_conflict", 0.0),
+            (
+                2.00202,
+                10.0 / 1.00101,
+                (),
+                2.0,
+                False,
+                "BLOCK",
+                "unexplained_adjustment_without_event",
+                0.0,
+            ),
+            (2.0, 10.0, (), 1.99798, False, "BLOCK", "intervening_factor_change", 0.0),
+            (2.0, 9.99, (), 2.0, False, None, None, 0.0),
+            (2.0, 9.9899, (), 2.0, False, "BLOCK", "factor_reference_conflict", 0.0),
         ],
     )
     def test_ex_dividend_uses_traded_anchor_and_independent_reference(
@@ -564,6 +587,7 @@ class TestLayer1HardQualityChecks:
         gap_event: bool,
         severity: str | None,
         reason: str | None,
+        bonus: float,
     ) -> None:
         prev, gap, td = date(2026, 7, 2), date(2026, 7, 3), date(2026, 7, 6)
         store = DataStore(tmp_path)
@@ -596,7 +620,7 @@ class TestLayer1HardQualityChecks:
                 "pay_date": effective,
                 "div_listdate": None,
                 "cash_div_per_share": amount,
-                "bonus_ratio": 0.0,
+                "bonus_ratio": bonus if effective == td else 0.0,
                 "source": "tushare",
             }
             for i, (effective, amount) in enumerate(
@@ -615,7 +639,11 @@ class TestLayer1HardQualityChecks:
             assert row["severity"] == severity
             assert row["reason"] == reason
             assert row["prev_daily_date"] == "2026-07-02"
-            if severity == "WARN":
+            if reason == "no_ex_right_adjustment":
+                assert row["rule"] == "non_standard_ex_dividend"
+                assert row["reference_ratio"] == pytest.approx(1.0)
+                assert row["theoretical_ratio"] == pytest.approx(2.4)
+            elif severity == "WARN":
                 assert row["actual_ratio"] == pytest.approx(1.2)
                 assert row["reference_ratio"] == pytest.approx(10.0 / 8.33)
                 assert row["theoretical_ratio"] == pytest.approx(1.25)
@@ -738,7 +766,7 @@ class TestLayer1HardQualityChecks:
 
         # Stock 0 traded on td_m2, td_m1, ex_td, but adj_factor is MISSING on td_m1 (gap!)
         # Stock 1 only has bars starting on ex_td (no prior history -> warning)
-        # Stock 2 has normal history and passes
+        # Stock 2 has history and a bonus event whose factor and reference both stay unchanged.
         d_m2 = _make_clean_daily_rows(td_m2, count=3, base_price=10.0)
         d_m2 = d_m2.loc[d_m2["instrument_id"] != "XSHG:600001"]
         d_m1 = _make_clean_daily_rows(td_m1, count=3, base_price=10.0)
@@ -767,16 +795,16 @@ class TestLayer1HardQualityChecks:
             "dividend",
             pd.DataFrame(
                 {
-                    "instrument_id": ["XSHG:600000", "XSHG:600001"],
-                    "end_date": [date(2025, 12, 31), date(2025, 12, 31)],
-                    "ann_date": [date(2026, 4, 1), date(2026, 4, 1)],
-                    "record_date": [td_m1, td_m1],
-                    "ex_date": [ex_td, ex_td],
-                    "pay_date": [ex_td, ex_td],
-                    "div_listdate": [None, None],
-                    "cash_div_per_share": [0.50, 0.50],
-                    "bonus_ratio": [0.0, 0.0],
-                    "source": ["tushare", "tushare"],
+                    "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600002"],
+                    "end_date": date(2025, 12, 31),
+                    "ann_date": date(2026, 4, 1),
+                    "record_date": td_m1,
+                    "ex_date": ex_td,
+                    "pay_date": ex_td,
+                    "div_listdate": None,
+                    "cash_div_per_share": [0.50, 0.50, 0.0],
+                    "bonus_ratio": [0.0, 0.0, 1.4],
+                    "source": "tushare",
                 }
             ),
         )
@@ -788,7 +816,7 @@ class TestLayer1HardQualityChecks:
         )
         assert report.status == "blocked"
         assert report.blocker_count == 1
-        assert report.warning_count == 1
+        assert report.warning_count == 2
 
         blocker_check = next(
             c for c in report.checks if c.check_id == "layer1_ex_dividend_consistency"
@@ -802,11 +830,14 @@ class TestLayer1HardQualityChecks:
         assert warn_check.affected_count == 1
 
         sample_df = pd.read_csv(Path(blocker_check.sample_uri or ""))
-        assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600001"}
+        assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600001", "XSHG:600002"}
         by_inst = sample_df.set_index("instrument_id")
         assert by_inst.loc["XSHG:600000", "reason"] == "missing_prev_day_adj_factor"
         assert by_inst.loc["XSHG:600000", "severity"] == "BLOCK"
         assert by_inst.loc["XSHG:600001", "severity"] == "WARN"
+        assert by_inst.loc["XSHG:600002", "severity"] == "WARN"
+        assert by_inst.loc["XSHG:600002", "rule"] == "non_standard_ex_dividend"
+        assert by_inst.loc["XSHG:600002", "reason"] == "no_ex_right_adjustment"
 
     def test_ex_dividend_prior_daily_exists_but_no_prior_adj_factor_is_blocker(
         self, tmp_path: Path
