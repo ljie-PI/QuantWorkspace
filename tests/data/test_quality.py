@@ -132,7 +132,7 @@ def _make_clean_daily_rows(
                 "high": high_p,
                 "low": low_p,
                 "close": close,
-                "pre_close": open_p,
+                "pre_close": close,
                 "volume_shares": vol,
                 "turnover_cny": turnover,
                 "source": source,
@@ -239,6 +239,19 @@ class TestLayer1HardQualityChecks:
         df.loc[2, "volume_shares"] = 0
         df.loc[2, "turnover_cny"] = 5000.0
         store.write_canonical("daily", df)
+        store.write_canonical(
+            "suspend",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": td,
+                        "instrument_id": "XSHG:600000",
+                        "suspend_type": "S",
+                        "source": "tushare",
+                    }
+                ]
+            ),
+        )
 
         report = run_layer1(
             store,
@@ -251,6 +264,65 @@ class TestLayer1HardQualityChecks:
         assert avg_check.affected_count == 2
         sample_df = pd.read_csv(Path(avg_check.sample_uri or ""))
         assert set(sample_df["instrument_id"]) == {"XSHG:600001", "XSHG:600002"}
+
+    def test_xbse_avg_price_warning_and_hard_failures_are_reported_separately(
+        self, tmp_path: Path
+    ) -> None:
+        td = date(2026, 7, 6)
+        store = DataStore(tmp_path)
+        daily = _make_clean_daily_rows(td, count=12)
+        ids = [f"XBSE:920{i:03d}" for i in range(len(daily))]
+        ids[2] = "XSHE:000001"
+        daily["instrument_id"] = ids
+        daily[["open", "high", "low", "close"]] = (10.0, 10.1, 9.9, 10.0)
+        daily["turnover_cny"] = daily["volume_shares"] * 9.5
+        daily.loc[3:5, "turnover_cny"] = daily.loc[3:5, "volume_shares"] * pd.Series(
+            [100.0, 1000.0, 10000.0], index=[3, 4, 5]
+        )
+        daily.loc[6, "open"] = float("nan")
+        daily.loc[7:8, ["volume_shares", "turnover_cny"]] = 0
+        daily.loc[9, "turnover_cny"] = 0
+        daily.loc[10, "turnover_cny"] = daily.loc[10, "volume_shares"] * 7.0
+        daily.loc[11, "turnover_cny"] = float("inf")
+        store.write_canonical("daily", daily)
+        limits = pd.DataFrame(
+            {
+                "trade_date": td,
+                "instrument_id": ids,
+                "down_limit": 8.0,
+                "up_limit": 12.0,
+                "source": "tushare",
+            }
+        )
+        limits.loc[1, ["down_limit", "up_limit"]] = (0.0, 99999.99)
+        limits.loc[3:5, "up_limit"] = 20000.0
+        store.write_canonical("stk_limit", limits)
+        store.write_canonical(
+            "suspend",
+            pd.DataFrame(
+                {
+                    "trade_date": td,
+                    "instrument_id": ids[7:9],
+                    "suspend_type": ["S", "R"],
+                    "source": "tushare",
+                }
+            ),
+        )
+
+        report = run_layer1(store, td, now_fn=lambda: datetime(2026, 7, 6, 16, tzinfo=SHANGHAI_TZ))
+        assert report.status == "blocked"
+        checks = [c for c in report.checks if c.check_id == "layer1_avg_price_unit"]
+        assert {c.severity: c.affected_count for c in checks} == {"warning": 1, "blocker": 10}
+        evidence = pd.read_csv(Path(report.report_uri or ""))
+        rows = evidence.loc[evidence["check_id"] == "layer1_avg_price_unit"].set_index(
+            "instrument_id"
+        )
+        assert set(rows.index) == set(ids) - {ids[7]}
+        assert rows.loc[ids[0], "severity"] == "WARN"
+        assert rows.loc[ids[0], "rule"] == "block_trade_avg_price_deviation"
+        assert rows.loc[ids[0], "avg_price"] == pytest.approx(9.5)
+        assert set(rows.drop(ids[0])["severity"]) == {"BLOCK"}
+        assert set(rows.loc[ids[3:6], "reason"]) == {"unit_scale_mismatch"}
 
     def test_ohlc_inversion_and_non_finite_prices_trigger_blocker(
         self, tmp_path: Path
@@ -379,7 +451,9 @@ class TestLayer1HardQualityChecks:
 
         # Three stocks with prev_close = 10.00, 10.50, 11.00
         store.write_canonical("daily", _make_clean_daily_rows(prev_td, count=3, base_price=10.0))
-        store.write_canonical("daily", _make_clean_daily_rows(ex_td, count=3, base_price=10.0))
+        current = _make_clean_daily_rows(ex_td, count=3, base_price=10.0)
+        current["pre_close"] = (6.33, 10.0, 11.0)
+        store.write_canonical("daily", current)
 
         # Stock 0 (prev_close=10.0): cash_div=0.50, bonus_ratio=0.5
         #   theoretical = (10.0 * 1.5) / (10.0 - 0.5) = 15.0 / 9.5 = 1.5789473684
@@ -459,6 +533,92 @@ class TestLayer1HardQualityChecks:
         assert ex_check.affected_count == 2
         sample_df = pd.read_csv(Path(ex_check.sample_uri or ""))
         assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600002"}
+
+    @pytest.mark.parametrize(
+        ("factor", "pre_close", "cash", "gap_factor", "gap_event", "severity", "reason"),
+        [
+            (2.5, 8.0, (1.0, 1.0), 2.0, False, None, None),
+            (2.5, 8.0, (2.0,), 2.01, False, "BLOCK", "intervening_factor_change"),
+            (2.5, 8.0, (2.0,), 2.0, True, "BLOCK", "intervening_ex_dividend_event"),
+            (2.5, 10.0, (2.0,), 2.0, False, "BLOCK", "factor_reference_conflict"),
+            (2.0, 10.0, (2.0,), 2.0, False, "BLOCK", "missing_ex_dividend_adjustment"),
+            (2.0, 10.0, (0.005,), 2.0, False, None, None),
+            (2.4, 8.33, (2.0,), 2.0, False, "WARN", "non_standard_ex_dividend"),
+            (2.6, 7.69, (2.0,), 2.0, False, "BLOCK", "adj_ratio_outside_dilution_range"),
+            (1.9, 10.53, (2.0,), 2.0, False, "BLOCK", "adj_ratio_outside_dilution_range"),
+            (2.4, 8.33, (), 2.0, False, "BLOCK", "unexplained_adjustment_without_event"),
+            (2.0, 8.0, (), 2.0, False, "BLOCK", "factor_reference_conflict"),
+            (2.0, 10.0, (), 2.0, False, None, None),
+            (2.5, None, (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_pre_close"),
+            (2.5, float("inf"), (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_pre_close"),
+            (None, 8.0, (2.0,), 2.0, False, "BLOCK", "missing_or_invalid_ex_date_adj_factor"),
+        ],
+    )
+    def test_ex_dividend_uses_traded_anchor_and_independent_reference(
+        self,
+        tmp_path: Path,
+        factor: float | None,
+        pre_close: float | None,
+        cash: tuple[float, ...],
+        gap_factor: float,
+        gap_event: bool,
+        severity: str | None,
+        reason: str | None,
+    ) -> None:
+        prev, gap, td = date(2026, 7, 2), date(2026, 7, 3), date(2026, 7, 6)
+        store = DataStore(tmp_path)
+        inst = "XSHG:600000"
+        store.write_canonical("daily", _make_clean_daily_rows(prev, count=1))
+        store.write_canonical(
+            "daily",
+            _make_clean_daily_rows(td, count=1).assign(
+                pre_close=pre_close,
+            ),
+        )
+        store.write_canonical(
+            "adj_factor",
+            pd.DataFrame(
+                {
+                    "trade_date": [prev, gap, td],
+                    "instrument_id": inst,
+                    "adj_factor": [2.0, gap_factor, factor],
+                    "source": "tushare",
+                }
+            ),
+        )
+        events = [
+            {
+                "instrument_id": inst,
+                "end_date": date(2025, 12, 31 - i),
+                "ann_date": prev,
+                "record_date": prev,
+                "ex_date": effective,
+                "pay_date": effective,
+                "div_listdate": None,
+                "cash_div_per_share": amount,
+                "bonus_ratio": 0.0,
+                "source": "tushare",
+            }
+            for i, (effective, amount) in enumerate(
+                [(td, value) for value in cash] + ([(gap, 1.0)] if gap_event else [])
+            )
+        ]
+        if events:
+            store.write_canonical("dividend", pd.DataFrame([*events, events[0]]))
+        report = run_layer1(store, td, now_fn=lambda: datetime(2026, 7, 6, 16, tzinfo=SHANGHAI_TZ))
+        check = next(c for c in report.checks if c.check_id == "layer1_ex_dividend_consistency")
+        if severity is None:
+            assert check.severity == "pass"
+        else:
+            assert check.severity == {"BLOCK": "blocker", "WARN": "warning"}[severity]
+            row = pd.read_csv(Path(check.sample_uri or "")).iloc[0]
+            assert row["severity"] == severity
+            assert row["reason"] == reason
+            assert row["prev_daily_date"] == "2026-07-02"
+            if severity == "WARN":
+                assert row["actual_ratio"] == pytest.approx(1.2)
+                assert row["reference_ratio"] == pytest.approx(10.0 / 8.33)
+                assert row["theoretical_ratio"] == pytest.approx(1.25)
 
     def test_empty_daily_date_is_blocked(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
@@ -590,10 +750,16 @@ class TestLayer1HardQualityChecks:
             "adj_factor",
             pd.DataFrame(
                 {
-                    "trade_date": [td_m2, ex_td, ex_td],
-                    "instrument_id": ["XSHG:600000", "XSHG:600000", "XSHG:600001"],
-                    "adj_factor": [2.0, 2.1, 1.5],
-                    "source": ["tushare"] * 3,
+                    "trade_date": [td_m2, ex_td, ex_td, td_m1, ex_td],
+                    "instrument_id": [
+                        "XSHG:600000",
+                        "XSHG:600000",
+                        "XSHG:600001",
+                        "XSHG:600002",
+                        "XSHG:600002",
+                    ],
+                    "adj_factor": [2.0, 2.1, 1.5, 1.0, 1.0],
+                    "source": ["tushare"] * 5,
                 }
             ),
         )
@@ -639,8 +805,8 @@ class TestLayer1HardQualityChecks:
         assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600001"}
         by_inst = sample_df.set_index("instrument_id")
         assert by_inst.loc["XSHG:600000", "reason"] == "missing_prev_day_adj_factor"
-        assert by_inst.loc["XSHG:600000", "severity"] == "blocker"
-        assert by_inst.loc["XSHG:600001", "severity"] == "warning"
+        assert by_inst.loc["XSHG:600000", "severity"] == "BLOCK"
+        assert by_inst.loc["XSHG:600001", "severity"] == "WARN"
 
     def test_ex_dividend_prior_daily_exists_but_no_prior_adj_factor_is_blocker(
         self, tmp_path: Path
@@ -657,10 +823,10 @@ class TestLayer1HardQualityChecks:
             "adj_factor",
             pd.DataFrame(
                 {
-                    "trade_date": [ex_td],
-                    "instrument_id": ["XSHG:600000"],
-                    "adj_factor": [1.05],
-                    "source": ["tushare"],
+                    "trade_date": [ex_td, ex_td, prev_td],
+                    "instrument_id": ["XSHG:600000", "XSHG:600001", "XSHG:600001"],
+                    "adj_factor": [1.05, 1.0, 1.0],
+                    "source": ["tushare"] * 3,
                 }
             ),
         )

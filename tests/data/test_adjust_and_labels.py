@@ -1168,7 +1168,7 @@ class TestTerminalValuePolicyDelistingAndSuspension:
                         "high": 10.5 + i,
                         "low": 9.8 + i,
                         "close": 10.2 + i,
-                        "pre_close": 10.0 + i,
+                        "pre_close": 10.0 if i == 0 else 10.2 + (i - 1),
                         "volume_shares": 1_000_000,
                         "turnover_cny": (10.2 + i) * 1_000_000,
                         "source": "tushare",

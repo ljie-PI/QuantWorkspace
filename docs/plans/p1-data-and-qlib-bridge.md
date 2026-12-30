@@ -401,9 +401,15 @@ quality:
 
 | 层级 | 执行时机 | 检查项 | 失败处理 |
 |---|---|---|---|
-| **Layer 1：单源全市场硬质检** | 每次 `sync`/`update` 后自动运行（DuckDB SQL，秒级） | ① `high >= max(open,close) >= min(open,close) >= low > 0`；② `volume_shares > 0` 时均价 `turnover_cny / volume_shares ∈ [low*0.99, high*1.01]`（抓单位换算错误）；③ 股票数相对前 5 交易日均值跌幅 `<= 5%`；④ 主键无重复；⑤ 除权日 `adj[t]/adj[t-1]` 与 `dividend` 理论乘数 `(prev_close * (1 + bonus_ratio)) / (prev_close - cash_div)` 偏差在容差内 | `blocker`：阻断当日数据标记为 `ready`，输出异常样本 CSV |
+| **Layer 1：单源全市场质检** | 每次 `sync`/`update` 后自动运行 | OHLC、量额及单位、股票数相对前 5 交易日均值跌幅、主键、交易日历及复权因子与除权参考价 | `BLOCK` 阻断就绪/导出；`WARN` 保留证据但不单独阻断 |
 | **Layer 2：盘后快照轻对账** | 每日 15:30 后 `qw data check --date <T>` | （QMT 来源已取消）按配置 `daily_verify`（默认 **AKShare 1 次全市场批量快照**）比对 Tushare 当日未复权 `close`（容差 `<= 0.01 CNY`）与 `turnover_cny`（`<= 0.1%` 或 `<= 1,000 CNY`）；源级不可用可回退，`DATA_QUALITY_BLOCKER` 不静默回退 | 差异行超阈值则告警并输出 `diff_report.csv`；盘前实盘风控据此决策 |
 | **Layer 3：异常标的按需复核** | 历史回填或触发异常跳变（单日后复权收益 `|r| > 25%` 且非无涨跌幅新股/北交所） | 仅针对异常标的调备源复核原价与相邻日复权比值 `adj[t]/adj[t-1]` | 生成人工复核报告 |
+
+**市场 Layer 1 分层政策（v2）**：
+
+- 除权日 `t` 取最近有效成交日 `s` 的真实收盘 `C_s` 与同日因子 `F_s`，核对中间开市日因子不缺失、不变且没有遗漏的除权事件，不填造窗口前驱。按规范 `ex_date` 及分红主键聚合当天已实施事件。`R_f=F_t/F_s`、`R_px=C_s/pre_close[t]` 矛盾（相对差超过 0.1%，且不能由分位取整解释）即阻断，即使 `R_f` 恰好接近理论式 `R_std=C_s*(1+bonus)/(C_s-cash)`。标准 0.5% 容差不变；理论式不符时，只有当日存在已实施事件、两比值相对差不超过 0.1%、且 `R_f` 不低于 1（数值误差除外）、不超过带容差的理论比值，才给 `non_standard_ex_dividend` 告警。漏除权仍阻断；仅理论参考价按分舍入确实不动的微小事件可以通过标准规则。常规日不容许无记录的因子或参考价变动。
+- 均价在 `[0.99*low, 1.01*high]` 内才通常通过。结构缺失/非法、负量额、单零、不合规 OHLC、10/100/1000 倍单位异常阻断；仅结构合法且有明确停牌记录才接受双零。只有 XBSE 的偏离在真实有效涨跌停价内才可给 `block_trade_avg_price_deviation` 告警；`down_limit <= 0`、`up_limit >= 99999.0`、缺失/非法价带和价带外均价均不获豁免。
+- `quality_reports` 按问题保留 `severity`、`rule`、原因和数值证据，同日可同时有 `WARN` 和 `BLOCK`。两类告警都不是公司公告或大宗交易的独立证据。
 
 **质检结果落库与 `available_at` 规则（写入 `canonical/quality_log.parquet`）**：
 每次运行 Layer 1/2/3 均写入 `QualityLogRecord`：

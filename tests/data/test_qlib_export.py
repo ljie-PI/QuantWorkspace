@@ -1234,7 +1234,6 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                 "high": round(c + 0.15, 4),
                 "low": round(c - 0.15, 4),
                 "close": c,
-                "pre_close": round(c - 0.05, 4),
                 "volume_shares": 5_000_000,
                 "turnover_cny": 5_000_000 * c,
                 "source": "tushare",
@@ -1280,6 +1279,14 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                     "source": "tushare",
                 }
             )
+            adj_rows.append(
+                {
+                    "trade_date": td,
+                    "instrument_id": "XSHE:000001",
+                    "adj_factor": 1.5,
+                    "source": "tushare",
+                }
+            )
         else:
             p = round(12.00 + 0.10 * idx, 4)
             daily_rows.append(
@@ -1290,7 +1297,6 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                     "high": round(p + 0.15, 4),
                     "low": round(p - 0.15, 4),
                     "close": p,
-                    "pre_close": round(p - 0.05, 4),
                     "volume_shares": 4_000_000,
                     "turnover_cny": 4_000_000 * p,
                     "source": "tushare",
@@ -1327,7 +1333,6 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                 "high": round(p_st + 0.20, 4),
                 "low": round(p_st - 0.20, 4),
                 "close": p_st,
-                "pre_close": round(p_st - 0.05, 4),
                 "volume_shares": 3_000_000,
                 "turnover_cny": 3_000_000 * p_st,
                 "source": "tushare",
@@ -1353,7 +1358,6 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                     "high": round(p_del + 0.08, 4),
                     "low": round(p_del - 0.08, 4),
                     "close": p_del,
-                    "pre_close": round(p_del + 0.02, 4),
                     "volume_shares": 6_000_000,
                     "turnover_cny": 6_000_000 * p_del,
                     "source": "tushare",
@@ -1378,7 +1382,6 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                 "high": round(p_bj + 0.10, 4),
                 "low": round(p_bj - 0.10, 4),
                 "close": p_bj,
-                "pre_close": round(p_bj - 0.04, 4),
                 "volume_shares": 4_000_000,
                 "turnover_cny": 4_000_000 * p_bj,
                 "source": "tushare",
@@ -1403,7 +1406,6 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                 "high": round(p_mt + 0.8, 4),
                 "low": round(p_mt - 0.8, 4),
                 "close": p_mt,
-                "pre_close": round(p_mt - 0.2, 4),
                 "volume_shares": 800_000,
                 "turnover_cny": 800_000 * p_mt,
                 "source": "tushare",
@@ -1428,7 +1430,6 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                 "high": round(p_low + 0.05, 4),
                 "low": round(p_low - 0.05, 4),
                 "close": p_low,
-                "pre_close": round(p_low - 0.01, 4),
                 "volume_shares": 100_000,
                 "turnover_cny": 100_000 * p_low,
                 "source": "tushare",
@@ -1454,7 +1455,6 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                     "high": round(p_ctrl + 0.12, 4),
                     "low": round(p_ctrl - 0.12, 4),
                     "close": p_ctrl,
-                    "pre_close": round(p_ctrl - 0.04, 4),
                     "volume_shares": 1_000_000,
                     "turnover_cny": 1_000_000 * p_ctrl,
                     "source": "tushare",
@@ -1464,11 +1464,17 @@ def _build_e2e_dataset() -> tuple[list[date], dict[str, pd.DataFrame]]:
                 {"trade_date": td, "instrument_id": cid, "adj_factor": 1.0, "source": "tushare"}
             )
 
+    daily = pd.DataFrame(daily_rows)
+    daily["pre_close"] = daily.groupby("instrument_id")["close"].shift().fillna(daily["close"])
+    daily.loc[
+        (daily["instrument_id"] == "XSHG:600000") & (daily["trade_date"] == cal_dates[4]),
+        "pre_close",
+    ] = 9.80
     return cal_dates, {
         "trade_cal": trade_cal,
         "stock_basic": stock_basic,
         "namechange": namechange,
-        "daily": pd.DataFrame(daily_rows),
+        "daily": daily,
         "adj_factor": pd.DataFrame(adj_rows),
         "daily_basic": pd.DataFrame(basic_rows),
         "stk_limit": pd.DataFrame(limit_rows),

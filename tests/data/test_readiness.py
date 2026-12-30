@@ -733,6 +733,59 @@ def test_q9_seed_helper_defaults_overrides_explicit_null_and_custom_policy(
     assert row4["policy_fingerprint"] == other_fp
 
 
+def test_v1_market_evidence_requires_a_fresh_layer1_check(tmp_path: Path) -> None:
+    td = date(2026, 6, 1)
+    store = _seed_minimal_store(tmp_path / "store", [td], cal_start=td, cal_end=td)
+    readiness = DataReadiness(store, now_fn=_fixed_now())
+    current = readiness.check(td, scope="market", layer="1").reports[0]
+    assert current.status == "pass"
+    previous = store.read_quality_log_records(trade_date=td, layer="layer1")[-1]
+    digest = (previous.policy_fingerprint or "").split(":")[-1]
+    store.append_quality_log(
+        previous.model_copy(update={"policy_fingerprint": f"market-layer1-v1:{digest}"})
+    )
+    request = ExportReadiness(market_dates=(td,), require_qa_passed=True)
+    with pytest.raises(QuantError) as old:
+        readiness.require_export(request)
+    assert old.value.code == DATA_QUALITY_BLOCKER
+    assert old.value.details["stale_reasons"] == ["policy_mismatch"]
+
+    readiness.check(td, scope="market", layer="1")
+    readiness.require_export(request)
+
+
+def test_suspension_gap_revision_invalidates_ordinary_day_export_evidence(tmp_path: Path) -> None:
+    sessions = [date(2026, 6, d) for d in (1, 2, 3, 4, 5, 8, 9, 10, 11)]
+    inst = "XSHG:600000"
+    store = _seed_minimal_store(
+        tmp_path / "store",
+        sessions,
+        instruments=("XSHE:000001",),
+        cal_start=sessions[0],
+        cal_end=sessions[-1],
+    )
+    for td in sessions:
+        store.write_canonical("adj_factor", _make_adj_df(td, (inst,)))
+    for td in (sessions[0], sessions[-1]):
+        store.write_canonical("daily", _make_daily_df(td, (inst,)))
+
+    last = sessions[-1]
+    request = ExportReadiness(market_dates=(last,))
+    readiness = DataReadiness(store, now_fn=_fixed_now())
+    readiness.check(last, scope="market", layer="1").require_ready()
+    readiness.require_export(request)
+
+    store.write_canonical("adj_factor", _make_adj_df(sessions[1], (inst,), factor=1.1))
+    with pytest.raises(QuantError) as old:
+        readiness.require_export(request)
+    assert old.value.details["stale_reasons"] == ["generation_mismatch"]
+    result = readiness.check(last, scope="market", layer="1")
+    assert result.reports[0].status == "blocked"
+    with pytest.raises(QuantError) as blocked:
+        readiness.require_export(ExportReadiness(market_dates=(last,), require_qa_passed=False))
+    assert blocked.value.details["blocked_count"] == 1
+
+
 def test_legacy_quality_log_without_new_columns_is_stale_for_g0_and_g1_and_blocked_not_bypassable(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -1284,10 +1337,12 @@ def test_e2e5_cross_year_partial_failure_reopen_invalidation_and_resumed_recover
     d_2025_untouched = date(2025, 6, 2)
     d_2026_mod = date(2026, 4, 20)
     instruments = ("XSHG:600000", "XSHE:000001")
+    other_2025_instruments = ("XSHG:600001", "XSHE:000002")
+    instruments_2026 = ("XSHG:600002", "XSHE:000003")
 
     store = _seed_minimal_store(
         tmp_path / "store",
-        [d_2025_mod, d_2025_untouched, d_2026_mod],
+        [d_2025_mod],
         instruments=instruments,
         cal_start=date(2025, 1, 1),
         cal_end=date(2026, 4, 25),
@@ -1295,6 +1350,9 @@ def test_e2e5_cross_year_partial_failure_reopen_invalidation_and_resumed_recover
             ("XSHG:600000", date(2025, 3, 31), date(2025, 4, 20), "revenue", 100.0, 0),
         ],
     )
+    for td, ids in ((d_2025_untouched, other_2025_instruments), (d_2026_mod, instruments_2026)):
+        store.write_canonical("daily", _make_daily_df(td, ids))
+        store.write_canonical("adj_factor", _make_adj_df(td, ids))
     store.record_checkpoint(
         "financial_pit",
         "vip_ann_watermark",
@@ -1327,7 +1385,7 @@ def test_e2e5_cross_year_partial_failure_reopen_invalidation_and_resumed_recover
     combined_df = pd.concat(
         [
             _make_daily_df(d_2025_mod, instruments, close=11.0),
-            _make_daily_df(d_2026_mod, instruments, close=12.0),
+            _make_daily_df(d_2026_mod, instruments_2026, close=12.0),
         ],
         ignore_index=True,
     )
@@ -1419,14 +1477,16 @@ def test_e2e5_cross_year_partial_failure_reopen_invalidation_and_resumed_recover
     fake_retry = _FakeSource(
         "tushare",
         trade_cal=_make_trade_cal_df(date(2025, 1, 1), date(2026, 4, 25)),
-        stock_basic=_make_stock_basic_df(instruments),
+        stock_basic=_make_stock_basic_df(
+            [*instruments, *other_2025_instruments, *instruments_2026]
+        ),
         daily_by_date={
             d_2025_mod: _make_daily_df(d_2025_mod, instruments, close=11.0),
-            d_2026_mod: _make_daily_df(d_2026_mod, instruments, close=12.0),
+            d_2026_mod: _make_daily_df(d_2026_mod, instruments_2026, close=12.0),
         },
         adj_by_date={
             d_2025_mod: _make_adj_df(d_2025_mod, instruments),
-            d_2026_mod: _make_adj_df(d_2026_mod, instruments),
+            d_2026_mod: _make_adj_df(d_2026_mod, instruments_2026),
         },
         financial_by_ann=fin_fail_src.financial_by_ann,
     )
@@ -1613,12 +1673,16 @@ def test_cli_policy_symmetry_custom_cwd_yaml_builtin_layer1_vs_custom_external_r
     # d_clean: all 10 instruments, with SSE:600000 jumping +30% to trigger Layer 3 fallback check
     store.write_canonical(
         "daily",
-        _make_daily_df(d_clean, instruments, close=10.0, close_by_inst={"XSHG:600000": 13.0}),
+        _make_daily_df(
+            d_clean, instruments, close=10.0, close_by_inst={"XSHG:600000": 13.0}
+        ).assign(pre_close=10.0),
     )
     store.write_canonical("adj_factor", _make_adj_df(d_clean, instruments, factor=1.0))
 
     # d_drop: 9 of 10 instruments -> 10% drop vs prior 5 sessions
-    store.write_canonical("daily", _make_daily_df(d_drop, instruments[:9], close=10.0))
+    drop_bars = _make_daily_df(d_drop, instruments[:9], close=10.0)
+    drop_bars.loc[drop_bars["instrument_id"] == "XSHG:600000", "pre_close"] = 13.0
+    store.write_canonical("daily", drop_bars)
     store.write_canonical("adj_factor", _make_adj_df(d_drop, instruments[:9], factor=1.0))
 
     # Custom cwd config/sources.yaml with:
@@ -2560,7 +2624,11 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
 
     # 5. Explicit dividend-only interrupted before QA (--skip-quality) -> resumed recovery
     #    Use a cash dividend matching adj_factor ratio cleanly so L1 passes.
-    store.write_canonical("adj_factor", _make_adj_df(obs_dates[1], instruments, factor=1.05263158))
+    for td in obs_dates[1:]:
+        store.write_canonical("adj_factor", _make_adj_df(td, ("XSHG:600000",), factor=1.05263158))
+    store.write_canonical(
+        "daily", _make_daily_df(obs_dates[1], ("XSHG:600000",)).assign(pre_close=9.5)
+    )
     div_src = _FakeSource(
         "tushare",
         trade_cal=flip_back_cal,
@@ -2590,7 +2658,9 @@ def test_after_sync_trade_cal_dividend_recovery_cold_cal_implicit_refresh_and_hi
         "tushare",
         trade_cal=flip_back_cal,
         stock_basic=_make_stock_basic_df(instruments),
-        daily_by_date={obs_dates[0]: _make_daily_df(obs_dates[0], instruments, close=10.2)},
+        daily_by_date={
+            obs_dates[0]: _make_daily_df(obs_dates[0], instruments, turnover_cny=1_000_010.0)
+        },
     )
     rw_rep = DataSyncer(store, {"tushare": rewrite_src}, cfg).sync(
         obs_dates[0], obs_dates[0], datasets=["daily"], resume=False
