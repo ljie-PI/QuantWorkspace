@@ -63,11 +63,21 @@ _TUSHARE_MARKET_TO_BOARD: dict[str, Board] = {
     "北交所": "bse",
 }
 
-_BSE_PREFIX2 = ("43", "83", "87", "88", "92")
-_STAR_PREFIX3 = ("688", "689")
-_CHINEXT_PREFIX3 = ("300", "301")
-_SH_MAIN_PREFIX3 = ("600", "601", "603", "605")
-_SZ_MAIN_PREFIX3 = ("000", "001", "002", "003")
+_STOCK_BOARD_RANGES: dict[Exchange, tuple[tuple[int, int, Board], ...]] = {
+    "XSHG": (
+        (600_000, 601_999, "main"),
+        (603_000, 603_999, "main"),
+        (605_000, 605_999, "main"),
+        (688_000, 689_999, "star"),
+    ),
+    "XSHE": ((0, 4_999, "main"), (300_000, 309_799, "chinext")),
+    "XBSE": (
+        (430_000, 439_999, "bse"),
+        (830_000, 839_999, "bse"),
+        (870_000, 889_999, "bse"),
+        (920_000, 929_999, "bse"),
+    ),
+}
 
 
 def normalize_instrument_id(raw: str) -> str:
@@ -107,41 +117,46 @@ def to_qlib_symbol(instrument_id: str) -> tuple[str, str]:
     return upper, upper.lower()
 
 
+def classify_stock_symbol(
+    symbol: str, *, exchange: str | None = None
+) -> tuple[Exchange, Board] | None:
+    """Classify a six-digit stock code, optionally restricted to its declared exchange."""
+    if not _ASCII_SYMBOL_RE.fullmatch(symbol):
+        return None
+    number = int(symbol)
+    for mic, ranges in _STOCK_BOARD_RANGES.items():
+        if exchange is None or exchange == mic:
+            for first, last, board in ranges:
+                if first <= number <= last:
+                    return mic, board
+    return None
+
+
 def derive_board(exchange: str, symbol: str, tushare_market: str | None = None) -> Board:
     """Derive A-share board from ``(exchange, symbol)`` and validate known ``tushare_market``.
 
     Unlisted ``tushare_market`` labels (e.g. ``"CDR"`` or ``None``/empty) are not treated as
-    conflicts and fall through to prefix derivation. Conflicts with known labels or unrecognized
-    prefixes raise ``QuantError(code="CFG_INVALID")``.
+    conflicts and fall through to stock code classification. Conflicts with known labels or
+    unrecognized ranges raise ``QuantError(code="CFG_INVALID")``.
     """
     ex = exchange.strip().upper()
     sym = symbol.strip()
-    if ex not in ("XSHG", "XSHE", "XBSE") or not _ASCII_SYMBOL_RE.match(sym):
+    if ex not in _STOCK_BOARD_RANGES or not _ASCII_SYMBOL_RE.fullmatch(sym):
         raise QuantError(
             code=CFG_INVALID,
             message=f"invalid exchange/symbol for board derivation: {exchange!r}, {symbol!r}",
             details={"exchange": exchange, "symbol": symbol, "tushare_market": tushare_market},
         )
 
-    derived: Board | None = None
-    if ex == "XBSE" or sym[:2] in _BSE_PREFIX2:
-        derived = "bse"
-    elif ex == "XSHG" and sym[:3] in _STAR_PREFIX3:
-        derived = "star"
-    elif ex == "XSHE" and sym[:3] in _CHINEXT_PREFIX3:
-        derived = "chinext"
-    elif (ex == "XSHG" and sym[:3] in _SH_MAIN_PREFIX3) or (
-        ex == "XSHE" and sym[:3] in _SZ_MAIN_PREFIX3
-    ):
-        derived = "main"
-
-    if derived is None:
+    classified = classify_stock_symbol(sym, exchange=ex)
+    if classified is None:
         raise QuantError(
             code=CFG_INVALID,
-            message=f"unrecognized board prefix for {ex}:{sym}",
+            message=f"unrecognized stock code range for {ex}:{sym}",
             details={"exchange": ex, "symbol": sym, "tushare_market": tushare_market},
         )
 
+    _, derived = classified
     market_key = tushare_market.strip() if tushare_market is not None else ""
     if market_key in _TUSHARE_MARKET_TO_BOARD:
         expected = _TUSHARE_MARKET_TO_BOARD[market_key]
@@ -319,6 +334,7 @@ __all__ = [
     "QualityScope",
     "QualityStatus",
     "RunMeta",
+    "classify_stock_symbol",
     "derive_board",
     "normalize_instrument_id",
     "to_qlib_symbol",

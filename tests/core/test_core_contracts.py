@@ -150,6 +150,7 @@ def test_normalize_instrument_id_rejects_invalid_inputs(invalid: str) -> None:
     [
         ("XSHG:600000", ("SH600000", "sh600000")),
         ("600000.SH", ("SH600000", "sh600000")),
+        ("000300.SH", ("SH000300", "sh000300")),
         ("XSHE:000001", ("SZ000001", "sz000001")),
         ("XBSE:430047", ("BJ430047", "bj430047")),
     ],
@@ -171,8 +172,15 @@ def test_to_qlib_symbol_returns_upper_and_lower_pair(
         ("XSHE", "001979", None, "main"),
         ("XSHE", "002594", "中小板", "main"),
         ("XSHE", "003816", "主板", "main"),
-        ("XSHE", "300750", "创业板", "chinext"),
-        ("XSHE", "301001", None, "chinext"),
+        ("XSHE", "003999", "中小板", "main"),
+        ("XSHE", "004000", "主板", "main"),
+        ("XSHE", "004999", "中小板", "main"),
+        ("XSHE", "300000", "创业板", "chinext"),
+        ("XSHE", "300114", "创业板", "chinext"),
+        ("XSHE", "301999", "", "chinext"),
+        ("XSHE", "302000", None, "chinext"),
+        ("XSHE", "302132", "供应商新标签", "chinext"),
+        ("XSHE", "309799", "创业板", "chinext"),
         ("XSHG", "688981", "科创板", "star"),
         ("XSHG", "689009", "CDR", "star"),
         ("XSHG", "689009", None, "star"),
@@ -196,7 +204,17 @@ def test_derive_board_valid_and_cdr_non_conflict(
         ("XSHE", "300750", "主板"),  # known tushare_market conflicts with prefix
         ("XSHG", "900901", None),  # B-share prefix rejected
         ("XSHE", "200002", None),  # B-share prefix rejected
+        ("XSHE", "299999", "创业板"),
+        ("XSHE", "309800", "CDR"),
+        ("XSHE", "309999", "创业板"),
+        ("XSHE", "310000", "创业板"),
+        ("XSHE", "005000", "主板"),
+        ("XSHE", "302132", "主板"),
         ("XSHG", "300001", None),  # wrong exchange for chinext prefix
+        ("XBSE", "302132", None),
+        ("XSHE", "920001", "北交所"),
+        ("XBSE", "92001", None),
+        ("XBSE", "9200010", None),
         ("XHKG", "000700", None),  # unknown exchange
         ("XSHG", "60000", None),  # invalid symbol length
         ("XSHG", "\u00b2" * 6, None),  # unicode superscript digits rejected
@@ -209,6 +227,13 @@ def test_derive_board_raises_cfg_invalid_on_conflict_or_unknown(
 ) -> None:
     with pytest.raises(errors.QuantError) as exc_info:
         derive_board(exchange, symbol, tushare_market=tushare_market)
+    assert exc_info.value.code == errors.CFG_INVALID
+
+
+def test_index_id_keeps_generic_format_without_becoming_a_stock() -> None:
+    assert normalize_instrument_id("XSHG:000300") == "XSHG:000300"
+    with pytest.raises(errors.QuantError) as exc_info:
+        derive_board("XSHG", "000300")
     assert exc_info.value.code == errors.CFG_INVALID
 
 

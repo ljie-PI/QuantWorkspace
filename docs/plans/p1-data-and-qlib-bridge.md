@@ -92,13 +92,13 @@ tests/
 #### 1. 证券 ID、板块枚举与推导规则（`core/models.py`）
 - **`InstrumentId`**：定义为 Pydantic 校验类型别名 `InstrumentId = Annotated[str, AfterValidator(normalize_instrument_id)]`，规范格式 `^(XSHG|XSHE|XBSE):[0-9]{6}$`；提供 `normalize_instrument_id(raw: str) -> str`（支持 `600000.SH` / `SH600000` / `sh600000` / `XSHG:600000` 等标准互转）与 `to_qlib_symbol(instrument_id: str) -> tuple[str, str]`（返回 `(大写清单名, 小写目录名)`，如 `("SH600000", "sh600000")`）。
 - **`Board = Literal["main", "chinext", "star", "bse"]`** 与 `derive_board(exchange: str, symbol: str, tushare_market: str | None = None) -> Board`：
-  1. 已知 `tushare_market` 映射表：`{"主板": "main", "中小板": "main", "创业板": "chinext", "科创板": "star", "北交所": "bse"}`；**未列出的标签（如 Tushare `market="CDR"` 或 `None`/空串）不视为冲突，直接按下方前缀推导**；
-  2. 按 `(exchange, symbol 前缀)` 推导并校验：
-     - `exchange == "XBSE"` 或前缀 `43`/`83`/`87`/`88`/`92` → `"bse"`；
-     - `exchange == "XSHG"` 且前缀 `688`/`689`（含科创板 CDR，如 `689009.SH`）→ `"star"`；
-     - `exchange == "XSHE"` 且前缀 `300`/`301` → `"chinext"`；
-     - `exchange == "XSHG"` 且前缀 `600`/`601`/`603`/`605`，或 `exchange == "XSHE"` 且前缀 `000`/`001`/`002`/`003` → `"main"`；
-  3. 当已知 `tushare_market` 映射结果与前缀推导矛盾、或前缀本身无法识别时 → 抛 `QuantError(code="CFG_INVALID")`，禁止静默回落默认值。
+  1. 已知 `tushare_market` 映射表：`{"主板": "main", "中小板": "main", "创业板": "chinext", "科创板": "star", "北交所": "bse"}`；**未列出的标签（如 Tushare `market="CDR"` 或 `None`/空串）不视为冲突，按下方代码区间推导**；
+  2. 严格按 `(MIC, 6 位 ASCII 数字代码)` 的闭区间分类，Tushare 板块推导与 AKShare 股票代码映射共用此规则：
+     - `XBSE`：保留 `43`/`83`/`87`/`88`/`92` 段 → `"bse"`；
+     - `XSHG`：保留 `688`/`689` 段（含科创板 CDR，如 `689009.SH`）→ `"star"`；保留 `600`/`601`/`603`/`605` 段 → `"main"`；
+     - `XSHE`：`300000–309799` → `"chinext"`；`309800–309999` 是创业板存托凭证，不接纳；保留 `000`/`001`/`002`/`003` 段，新增 `004000–004999` → `"main"`；
+     - 深市边界参考[《深圳证券交易所证券代码区间表（2026年3月修订）》](https://www.szse.cn/www/marketServices/technicalservice/doc/P020260306733846760075.pdf)和[深证上〔2021〕339 号](https://www.szse.cn/disclosure/notice/general/t20210331_585343.html)；既有兼容段仍按本项目约定，不把交易所区间表的所有品种纳入。
+  3. 当已知 `tushare_market` 映射结果与代码推导矛盾、代码不在对应交易所的准入区间或格式不合法时 → 抛 `QuantError(code="CFG_INVALID")`，禁止用 `market` 补作准入；`normalize_instrument_id` 仅校验通用格式，仍支持 `XSHG:000300` 等指数。
   4. **B 股过滤（`sources/tushare.py`）**：`fetch_stock_basic()` 必须请求 `curr_type` 字段，在调用 `derive_board` 前**先过滤排除 `curr_type != "CNY"` 及 B 股前缀 `900`/`200`**（记录跳过数量），避免少量 B 股导致整表抛 `CFG_INVALID`；`probe` 时同步确认实际样本是否含 B 股。
 
 #### 2. 核心 Pydantic v2 模型（`core/models.py`）
@@ -279,7 +279,7 @@ data_store/
 ├── raw/{provider}/{dataset}/...        # 原始响应按日期/批次归档，绝不相互覆盖
 ├── canonical/
 │   ├── trade_cal.parquet               # exchange, trade_date, is_open
-│   ├── stock_basic.parquet             # instrument_id, symbol, exchange, board, list_status, list_date, delist_date
+│   ├── stock_basic.parquet             # instrument_id, symbol, exchange, board (按 §2.0 区间校验), list_status, list_date, delist_date
 │   ├── namechange.parquet              # instrument_id, name, start_date, end_date, is_st
 │   ├── daily/year=YYYY/part.parquet    # trade_date, instrument_id, open, high, low, close, pre_close, volume_shares, turnover_cny, source
 │   ├── adj_factor/year=YYYY/part.parquet # trade_date, instrument_id, adj_factor, source  (单标的全历史禁混源!)
@@ -293,6 +293,8 @@ data_store/
 │   └── revisions_log.parquet           # logged_at, dataset, instrument_id, trade_date, field, old_value, new_value, source
 └── qw.duckdb                           # DuckDB 视图与同步断点表 sync_checkpoints
 ```
+
+股票基础表验收：按 `stock_basic(L/D/P)` 合并并过滤 B 股，检查 `XSHE:302132` 只出现一次且 `board=chinext`、`XSHE:004000` 属于主板、旧 `689/920` 兼容；`XSHE:309800` 等非准入代码必须阻断整批，不能写入部分基础表。AKShare 裸码和同一标的的带后缀码应一致。核对 `capabilities.yaml` 的 `stock_basic` 端点状态和实际规范表，不能仅凭 `probe` 退出 0 认定通过。
 
 ### 2.3 Tushare 2,000 积分 + AKShare 路由配置（`config/sources.yaml`，历史 QMT 路由已取代）
 

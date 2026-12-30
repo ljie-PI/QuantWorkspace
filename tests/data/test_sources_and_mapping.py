@@ -1082,6 +1082,41 @@ class FakeAKShareClient:
         return pd.DataFrame(self._industry["constituents"].get(symbol, []))
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("302132", "XSHE:302132"),
+        ("302132.SZ", "XSHE:302132"),
+        ("004000", "XSHE:004000"),
+        ("004000.SZ", "XSHE:004000"),
+        ("309799", "XSHE:309799"),
+        ("309800", None),
+        ("309800.SZ", None),
+        ("309999.SZ", None),
+        ("310000.SZ", None),
+        ("005000.SZ", None),
+        ("302132.SH", None),
+        ("000300.SH", None),
+        ("３０２１３２", None),
+        ("300114", "XSHE:300114"),
+        ("689009", "XSHG:689009"),
+        ("920001", "XBSE:920001"),
+        ("92001", None),
+    ],
+)
+def test_akshare_spot_applies_stock_ranges_to_bare_and_qualified_codes(
+    raw: str, expected: str | None
+) -> None:
+    from qw.data.sources.akshare import AKShareSource
+
+    class SpotClient:
+        def stock_zh_a_spot_em(self) -> pd.DataFrame:
+            return pd.DataFrame([{"代码": raw, "最新价": 10.0}])
+
+    spot = AKShareSource(client=SpotClient()).fetch_market_spot_snapshot()
+    assert spot["instrument_id"].tolist() == ([expected] if expected else [])
+
+
 def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
     from qw.data.sources.akshare import AKShareSource
 
@@ -1322,6 +1357,100 @@ def test_akshare_unsupported_endpoints_raise_source_unsupported(
     with pytest.raises(errors.QuantError) as exc_info:
         getattr(source, method_name)(*args)
     assert exc_info.value.code == errors.SOURCE_UNSUPPORTED
+
+
+@pytest.mark.parametrize("unknown_code", [False, True])
+def test_stock_basic_probe_and_sync_keep_ldp_or_reject_the_whole_batch(
+    tmp_path: Path, unknown_code: bool
+) -> None:
+    from qw.__main__ import main
+    from qw.data.sources.tushare import TushareSource
+    from qw.data.store import DataStore
+
+    batches = {
+        "L": [("302132.SZ", "CNY", "创业板"), ("920001.BJ", "CNY", "北交所")],
+        "D": [("300114.SZ", "CNY", "创业板"), ("900901.SH", "USD", "")],
+        "P": [("004000.SZ", "CNY", "主板"), ("689009.SH", "CNY", "CDR")],
+    }
+    if unknown_code:
+        batches["P"].append(("309800.SZ", "CNY", "创业板"))
+
+    class StockClient(FakeTushareClient):
+        def stock_basic(self, *, list_status: str, fields: str) -> pd.DataFrame:
+            return pd.DataFrame(
+                [
+                    {
+                        "ts_code": code,
+                        "symbol": code.split(".")[0],
+                        "curr_type": currency,
+                        "market": market,
+                        "list_status": list_status,
+                        "list_date": "20230101",
+                    }
+                    for code, currency, market in batches[list_status]
+                ]
+            )
+
+    source = TushareSource(client=StockClient(), probe_sample_date=date(2026, 7, 7))
+
+    def factory(*_: Any) -> dict[str, DataSource]:
+        return {"tushare": source}
+
+    capabilities = tmp_path / "capabilities.yaml"
+    runs = tmp_path / "runs"
+    data = tmp_path / "data"
+    assert (
+        main(
+            ["data", "probe", "--output", str(capabilities), "--runs-dir", str(runs)],
+            source_factory=factory,
+        )
+        == 0
+    )
+    stock = load_capabilities_manifest(capabilities).providers["tushare"].datasets["stock_basic"]
+    rc = main(
+        [
+            "data",
+            "sync",
+            "--datasets",
+            "stock_basic",
+            "--start",
+            "2026-07-06",
+            "--end",
+            "2026-07-07",
+            "--data-dir",
+            str(data),
+            "--runs-dir",
+            str(runs),
+        ],
+        source_factory=factory,
+    )
+    store = DataStore(data)
+    if unknown_code:
+        assert stock.status == "unavailable" and "XSHE:309800" in stock.note
+        assert rc == 1
+        assert not store.canonical_path("stock_basic").exists()
+        assert not (data / "raw/tushare/stock_basic").exists()
+        sync_meta = next(
+            log
+            for path in runs.glob("*/run_meta.json")
+            if (log := json.loads(path.read_text(encoding="utf-8")))["command"] == "qw data sync"
+        )
+        assert sync_meta["status"] == "failed" and sync_meta["error_code"] == errors.CFG_INVALID
+    else:
+        assert stock.status == "verified" and "rows=5, filtered_b_shares=1" in stock.note
+        assert rc == 0
+        frame = store.read_canonical("stock_basic")
+        observed = list(
+            frame[["instrument_id", "board", "list_status"]].itertuples(index=False, name=None)
+        )
+        assert set(observed) == {
+            ("XSHE:302132", "chinext", "L"),
+            ("XBSE:920001", "bse", "L"),
+            ("XSHE:300114", "chinext", "D"),
+            ("XSHE:004000", "main", "P"),
+            ("XSHG:689009", "star", "P"),
+        }
+        assert len(observed) == 5
 
 
 def test_probe_handles_tushare_denied_b_share_note_minimal_samples_and_redaction(

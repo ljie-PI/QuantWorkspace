@@ -11,15 +11,11 @@ from typing import Any
 import pandas as pd
 
 from qw.core.errors import CFG_INVALID, QuantError
-from qw.core.models import normalize_instrument_id
+from qw.core.models import classify_stock_symbol, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
 
-SH_PREFIX3: tuple[str, ...] = ("600", "601", "603", "605", "688", "689")
-SZ_PREFIX3: tuple[str, ...] = ("000", "001", "002", "003", "300", "301")
-BSE_PREFIX2: tuple[str, ...] = ("43", "83", "87", "88", "92")
 B_SHARE_PREFIX3: tuple[str, ...] = ("900", "200")
 
-_SIX_DIGIT_RE = re.compile(r"^[0-9]{6}$")
 _TOKEN_ASSIGN_RE = re.compile(
     r"""(token\s*[=:]\s*)(?:(["'])([^"']*)\2|([^\s,;'"\)\]]+))""",
     re.IGNORECASE,
@@ -201,28 +197,16 @@ def infer_a_share_instrument_id(raw_code: Any) -> str | None:
     if raw_code is None or pd.isna(raw_code):
         return None
     text = str(raw_code).strip().upper()
-    if not text:
-        return None
+    if classified := classify_stock_symbol(text):
+        exchange, _ = classified
+        return f"{exchange}:{text}"
 
-    if not _SIX_DIGIT_RE.match(text):
-        try:
-            canonical = normalize_instrument_id(text)
-        except ValueError:
-            return None
-        _, code = canonical.split(":")
-        if is_b_share_symbol(code):
-            return None
-        return canonical
-
-    if is_b_share_symbol(text):
+    try:
+        canonical = normalize_instrument_id(text)
+    except ValueError:
         return None
-    if text[:3] in SH_PREFIX3:
-        return f"XSHG:{text}"
-    if text[:3] in SZ_PREFIX3:
-        return f"XSHE:{text}"
-    if text[:2] in BSE_PREFIX2:
-        return f"XBSE:{text}"
-    return None
+    declared_exchange, code = canonical.split(":")
+    return canonical if classify_stock_symbol(code, exchange=declared_exchange) else None
 
 
 def normalize_closed_intervals_to_half_open(
