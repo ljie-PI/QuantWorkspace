@@ -343,11 +343,11 @@ class QualityLogRow:
     """Read-only projected ``quality_log`` row preserving int64 sequence/generation fields."""
 
     trade_date: date
-    layer: str
+    layer: str | None
     scope: str
-    status: str
-    blocker_count: int
-    warning_count: int
+    status: str | None
+    blocker_count: int | None
+    warning_count: int | None
     checked_at: datetime | None
     available_at: datetime | None
     availability_basis: str | None
@@ -690,7 +690,7 @@ def _register_financial_pit_for_instrument(
             "CAST(report_period_end AS DATE) AS report_period_end, "
             "CAST(report_period AS INTEGER) AS report_period, "
             "CAST(ann_date AS DATE) AS ann_date, "
-            "CAST(update_flag AS BIGINT) AS update_flag, "
+            "CAST(update_flag AS HUGEINT) AS update_flag, "
             f"{report_type_expr}, "
             "CAST(statement AS VARCHAR) AS statement, "
             "CAST(field AS VARCHAR) AS field, "
@@ -2275,11 +2275,11 @@ def query_quality_log(
             result_rows.append(
                 QualityLogRow(
                     trade_date=td,
-                    layer=str(r[1]),
+                    layer=None if is_null(r[1]) else str(r[1]),
                     scope=str(r[2]),
-                    status=str(r[3]),
-                    blocker_count=int(r[4]),
-                    warning_count=int(r[5]),
+                    status=None if is_null(r[3]) else str(r[3]),
+                    blocker_count=None if is_null(r[4]) else int(r[4]),
+                    warning_count=None if is_null(r[5]) else int(r[5]),
                     checked_at=checked_at,
                     available_at=available_at,
                     availability_basis=None if is_null(r[8]) else str(r[8]),
@@ -2300,10 +2300,50 @@ def query_quality_log(
     return _run_guarded_query(root, canonical_dir, _run)
 
 
+from qw.viz._health_queries import (  # noqa: E402
+    CANONICAL_HEATMAP_ROWS,
+    DEFAULT_REVISIONS_LIMIT,
+    MAX_REVISIONS_LIMIT,
+    VALID_QUALITY_LAYERS,
+    VALID_QUALITY_STATUSES,
+    BenchmarkCoverageSummary,
+    HealthCoveragePoint,
+    HealthInspectionResult,
+    HeatmapCellState,
+    QualityHeatmapCell,
+    QualityHeatmapRowSpec,
+    RevisionLogRow,
+    query_health_inspection,
+)
+from qw.viz._industry_queries import (  # noqa: E402
+    ALLOWED_UI_PAGE_SIZES,
+    INDUSTRY_DETAIL_SORT_WHITELIST,
+    MAX_DRILLDOWN_PAGE_SIZE,
+    UNCLASSIFIED_INDUSTRY,
+    DrilldownColorBy,
+    DrilldownXMetric,
+    DrilldownYMode,
+    IndustryBubblePoint,
+    IndustryCrossSectionResult,
+    IndustryDetailRow,
+    IndustryDrilldownResult,
+    IndustrySummaryRow,
+    UniverseSource,
+    query_industry_cross_section,
+    query_industry_drilldown,
+)
+
 __all__ = [
     "ALL_FINANCIAL_FIELDS",
+    "ALLOWED_UI_PAGE_SIZES",
     "BarStatus",
+    "BenchmarkCoverageSummary",
+    "CANONICAL_HEATMAP_ROWS",
     "CutoffMode",
+    "DEFAULT_REVISIONS_LIMIT",
+    "DrilldownColorBy",
+    "DrilldownXMetric",
+    "DrilldownYMode",
     "EFFECTIVE_STATUS_LABELS",
     "EffectiveStatus",
     "ExDividendMarker",
@@ -2312,19 +2352,40 @@ __all__ = [
     "FinancialPitResult",
     "FinancialRevisionRow",
     "FinancialTrendPoint",
+    "HealthCoveragePoint",
+    "HealthInspectionResult",
+    "HeatmapCellState",
+    "INDUSTRY_DETAIL_SORT_WHITELIST",
+    "IndustryBubblePoint",
+    "IndustryCrossSectionResult",
+    "IndustryDetailRow",
+    "IndustryDrilldownResult",
+    "IndustrySummaryRow",
     "InstrumentOption",
     "InstrumentSearchResult",
+    "MAX_DRILLDOWN_PAGE_SIZE",
+    "MAX_REVISIONS_LIMIT",
     "PriceMode",
+    "QualityHeatmapCell",
+    "QualityHeatmapRowSpec",
     "QualityLogQueryResult",
     "QualityLogRow",
+    "RevisionLogRow",
     "SHANGHAI_TZ",
     "StockMetadata",
     "StockOverviewResult",
     "StockSessionBar",
     "StoreOverview",
     "StoreState",
+    "UNCLASSIFIED_INDUSTRY",
+    "UniverseSource",
+    "VALID_QUALITY_LAYERS",
+    "VALID_QUALITY_STATUSES",
     "enumerate_canonical_files",
     "query_financial_pit",
+    "query_health_inspection",
+    "query_industry_cross_section",
+    "query_industry_drilldown",
     "query_quality_log",
     "query_stock_overview",
     "query_store_overview",

@@ -330,7 +330,7 @@ def register_viz_subcommands(
         help="Launch the local read-only canonical data browser (Marimo).",
         description=(
             "Launch the local read-only Marimo app for browsing canonical Parquet data "
-            "(Stock Overview and Financial PIT views)."
+            "(Stock Overview, Financial PIT, Industry Cross-Section, and Health Inspection views)."
         ),
     )
     data_parser.add_argument(
