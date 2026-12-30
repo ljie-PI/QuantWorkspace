@@ -13,6 +13,7 @@ from typing import Any, Final, cast, get_args
 
 from pydantic import ValidationError
 
+from qw._phase1_identity import SCOPE_FILE
 from qw._tushare_token import TOKEN_ENV
 from qw.core.config import (
     RuntimePathsConfig,
@@ -29,6 +30,7 @@ from qw.core.errors import (
 from qw.core.models import Board, QualityReport
 from qw.core.run_log import RunLogger
 from qw.data._canonical_io import store_workflow
+from qw.data._stock_identity import AUDIT_DIR, load_identity_scope, require_probe_capture
 from qw.data.qlib_export import _export_qlib_with_guidance
 from qw.data.quality_evidence import policy_fingerprint
 from qw.data.readiness import CheckLayer, CheckScope, DataReadiness
@@ -148,14 +150,13 @@ def build_default_sources(
     sources_config: SourcesConfig,
     runtime_paths: RuntimePathsConfig,
 ) -> dict[str, DataSource]:
-    """Instantiate default production DataSource adapters (tushare, akshare).
-
-    ``runtime_paths`` is accepted only to match the public ``SourceFactory`` signature;
-    the CLI's dotenv fallback is read lazily from the current directory by Tushare.
-    """
-    del runtime_paths
+    """Instantiate production adapters; Tushare reads the optional audit intent lazily."""
     return {
-        "tushare": TushareSource(config=sources_config.tushare, env_file=Path(".env")),
+        "tushare": TushareSource(
+            config=sources_config.tushare,
+            env_file=Path(".env"),
+            stock_identity_root=runtime_paths.data_dir,
+        ),
         "akshare": AKShareSource(),
     }
 
@@ -272,6 +273,12 @@ def _handle_probe(
 
     def _run(add_artifact: ArtifactRegistrar, _run_params: dict[str, Any]) -> None:
         sources_cfg, runtime_paths = _load_config_and_paths(sources_cfg_path)
+        identity_scope = load_identity_scope(runtime_paths.data_dir)
+        audit_dir = runtime_paths.data_dir / AUDIT_DIR
+        previous_audits = set(audit_dir.glob("*.json")) if identity_scope is not None else set()
+        if identity_scope is not None:
+            _run_params["phase1_stock_identity_scope"] = identity_scope
+            add_artifact(str(runtime_paths.data_dir / SCOPE_FILE))
         sources = _resolve_sources(
             sources_cfg,
             runtime_paths,
@@ -283,6 +290,11 @@ def _handle_probe(
             preserve_existing=not bool(args.no_preserve_existing),
         )
         add_artifact(str(output_path))
+        if identity_scope is not None:
+            reports = sorted(set(audit_dir.glob("*.json")) - previous_audits)
+            for path in reports:
+                add_artifact(str(path))
+            require_probe_capture(runtime_paths.data_dir, identity_scope, reports)
         print(f"qw data probe: wrote {output_path}")
         for prov_name, prov in manifest.providers.items():
             counts = {"verified": 0, "denied": 0, "unavailable": 0, "untested": 0}
@@ -330,9 +342,13 @@ def _handle_sync(
         end_d = _parse_iso_date(args.end, flag="--end")
         sources_cfg, runtime_paths = _load_config_and_paths(Path(args.sources_config))
         data_dir = _resolve_data_dir(args, runtime_paths)
+        identity_scope = load_identity_scope(data_dir)
+        if identity_scope is not None:
+            _run_params["phase1_stock_identity_scope"] = identity_scope
+            add_artifact(str(data_dir / SCOPE_FILE))
         sources = _resolve_sources(
             sources_cfg,
-            runtime_paths,
+            runtime_paths.model_copy(update={"data_dir": data_dir}),
             source_factory=source_factory,
         )
 

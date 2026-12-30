@@ -31,6 +31,7 @@ from qw.core.models import FinancialMetricKind, to_qlib_symbol
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data._canonical_io import store_workflow
 from qw.data._pit_helpers import coerce_optional_date, is_null, to_finite_float, validate_date
+from qw.data._stock_identity import require_identity_coverage
 from qw.data.financial_pit_policy import validate_financial_update_flag_scalar
 from qw.data.readiness import DataReadiness, ExportReadiness
 from qw.data.store import DataStore
@@ -1051,6 +1052,7 @@ def export_qlib_financial(
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
     exported_at = _resolve_exported_at(now_fn)
     with store_workflow(store.root):
+        require_identity_coverage(store.root)
         prepared = prepare_qlib_financial_export(
             store,
             as_of_date=as_of_date,

@@ -296,6 +296,8 @@ data_store/
 
 股票基础表验收：按 `stock_basic(L/D/P)` 合并并过滤 B 股，检查 `XSHE:302132` 只出现一次且 `board=chinext`、`XSHE:004000` 属于主板、旧 `689/920` 兼容；`XSHE:309800` 等非准入代码必须阻断整批，不能写入部分基础表。AKShare 裸码和同一标的的带后缀码应一致。核对 `capabilities.yaml` 的 `stock_basic` 端点状态和实际规范表，不能仅凭 `probe` 退出 0 认定通过。
 
+限定历史身份审计（详见[验证手册](../phase1-validation.md#限定范围t600018sh-原行隔离审计)）：只在全新隔离验证库中保留 `stock_basic` 的精确 D/D 原码 `T600018.SH`，原行与 L/D/P 统计独立存入 `stock_identity_audit/`，从不生成规范身份或股票池成员。现行 `600018` 的 2006-10-26 上市边界不等于任一端点的裸码归属证明；没有价格前收/因子、名称/行业、分红和财报 PIT 的完整身份与窗口外依赖证据，不写股票基础表、不发布、不导出，不改 Manifest v1.1 正常语义。
+
 ### 2.3 Tushare 2,000 积分 + AKShare 路由配置（`config/sources.yaml`，历史 QMT 路由已取代）
 
 > **已取代（2026-12-29）**：原 `qmt_export` 路由与 `qmt_export:` 配置块已移除（见顶部说明）；以下为当前 Tushare + AKShare 路由配置。旧 YAML 顶层 `qmt_export:` 块会被显式 warning 忽略，旧路由命名 `qmt_export` 会在配置加载时以 `CFG_INVALID` 拒绝。

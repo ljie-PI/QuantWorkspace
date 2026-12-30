@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shlex
 import subprocess
@@ -261,10 +262,17 @@ def online(args: argparse.Namespace) -> int:
         raise ValueError("--start must precede --date (historical sync ends the day before --date)")
     if any(not value.strip() or value.startswith("-") for value in args.instruments):
         raise ValueError("--instruments requires instrument IDs, such as XSHG:600000")
-    financial_start = args.financial_start or date(trade_date.year - 3, 1, 1)
+    financial_default = date(2023, 1, 1) if args.audit_t600018 else date(trade_date.year - 3, 1, 1)
+    financial_start = args.financial_start or financial_default
     financial_end = args.financial_end or trade_date
     if not financial_start <= financial_end <= trade_date:
         raise ValueError("require --financial-start <= --financial-end <= --date")
+    if args.audit_t600018 and (
+        args.instruments != ["XSHG:600000"]
+        or financial_start != date(2023, 1, 1)
+        or financial_end != trade_date
+    ):
+        raise ValueError("--audit-t600018 requires XSHG:600000 financial scope 2023-01-01..--date")
     config = args.sources_config.expanduser().resolve()
     if not config.is_file():
         raise ValueError(f"--sources-config not found: {config}")
@@ -280,6 +288,16 @@ def online(args: argparse.Namespace) -> int:
     result = 1
     try:
         env.update({key: str(output / name) for key, name in STORAGE_ENV.items()})
+        if args.audit_t600018:
+            from qw._phase1_identity import SCOPE_FILE, scope_intent
+
+            marker = output / "data_store" / SCOPE_FILE
+            scope = scope_intent(args.start, trade_date)
+            print(f"Scoped stock identity audit: {scope} (not verified coverage)", flush=True)
+            if not args.dry_run:
+                marker.parent.mkdir(mode=0o700)
+                with marker.open("x", encoding="utf-8") as handle:
+                    json.dump(scope, handle, indent=2)
         if args.dry_run:
             print("Dry-run only: no uv or qw commands will run; no output directory is created.")
             for key in STORAGE_ENV:
@@ -345,6 +363,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     real.add_argument(
         "--dry-run", action="store_true", help="print the plan without token, writes, or network"
+    )
+    real.add_argument(
+        "--audit-t600018",
+        action="store_true",
+        help="audit only the approved Tushare D identity in a fresh scoped store",
     )
     ui = modes.add_parser("viz", help="launch read-only charts on the loopback interface")
     ui.add_argument("--data-dir", help="validation data_store path (default: QUANT_DATA_DIR)")

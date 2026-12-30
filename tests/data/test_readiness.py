@@ -575,6 +575,47 @@ def _seed_minimal_store(
 # ---------------------------------------------------------------------------
 
 
+def test_unproven_stock_identity_cannot_publish_even_with_existing_market_qa(
+    tmp_path: Path, seed_layer1_qa: Any
+) -> None:
+    from qw._phase1_identity import SCOPE_FILE, scope_intent
+    from qw.data.adjust import compute_pit_adjusted_bars
+    from qw.data.universe import build_universe
+
+    old = date(2006, 9, 25)
+    boundary = date(2006, 10, 26)
+    target = date(2026, 12, 30)
+    store = _seed_minimal_store(
+        tmp_path / "store",
+        [old, boundary, target],
+        instruments=["XSHG:600018"],
+        financial_rows=[("XSHG:600018", date(2023, 3, 31), date(2023, 4, 28), "revenue", 100, 0)],
+    )
+    seed_layer1_qa(store, [target], scope="market")
+    (store.root / SCOPE_FILE).write_text(
+        json.dumps(scope_intent(date(2026, 12, 16), target)), encoding="utf-8"
+    )
+
+    with pytest.raises(QuantError, match="identity coverage is unproven") as exc:
+        DataReadiness(store).check(target, layer="1")
+    assert exc.value.code == DATA_QUALITY_BLOCKER
+
+    with pytest.raises(QuantError, match="identity coverage is unproven"):
+        compute_pit_adjusted_bars(store, target, start_date=old)
+    with pytest.raises(QuantError, match="identity coverage is unproven"):
+        build_universe(store, target)
+
+    unified = tmp_path / "unified"
+    with pytest.raises(QuantError, match="identity coverage is unproven"):
+        export_qlib(store, unified, start=target, end=target)
+    assert not unified.exists()
+
+    financial = tmp_path / "financial"
+    with pytest.raises(QuantError, match="identity coverage is unproven"):
+        export_qlib_financial(store, financial, as_of_date=target)
+    assert not financial.exists()
+
+
 def test_q9_seed_helper_defaults_overrides_explicit_null_and_custom_policy(
     tmp_path: Path,
     seed_layer1_qa: Any,

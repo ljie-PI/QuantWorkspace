@@ -1,6 +1,7 @@
 """Tests for Phase 1 operator commands without touching either live source."""
 
 import importlib.util
+import json
 import shlex
 import subprocess
 from datetime import datetime
@@ -107,6 +108,58 @@ def test_offline_neither_reads_dotenv_nor_passes_token(
     monkeypatch.setattr(validator, "run_command", fake_run)
     assert validator.main(["offline"]) == 0
     assert any(command[-3:] == ["pytest", "-m", "not online"] for command in commands)
+
+
+def test_identity_audit_installs_scope_before_probe_and_stops_at_block(
+    validator: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "scoped"
+    monkeypatch.setattr(validator, "shanghai_now", lambda: datetime(2026, 12, 30, 16))
+    monkeypatch.setenv("TUSHARE_TOKEN", "synthetic-token")
+    steps = []
+
+    def run(argv: list[str], env: dict[str, str]) -> int:
+        scope_path = Path(env["QUANT_DATA_DIR"]) / "phase1-stock-identity-scope.json"
+        assert scope_path == root / "data_store/phase1-stock-identity-scope.json"
+        scope = json.loads(scope_path.read_text(encoding="utf-8"))
+        assert scope["market_start"] == "2026-12-16"
+        assert scope["market_target"] == "2026-12-30"
+        assert scope["market_prior_sessions"] == 10
+        assert scope["financial_instrument"] == "XSHG:600000"
+        assert scope["financial_start"] == "2023-01-01"
+        assert scope["financial_end"] == "2026-12-30"
+        steps.append(argv[argv.index("qw") + 2])
+        return 2 if steps[-1] == "sync" else 0
+
+    monkeypatch.setattr(validator, "run_command", run)
+    assert (
+        validator.main(
+            [
+                "online",
+                "--audit-t600018",
+                "--start",
+                "2026-12-16",
+                "--output-dir",
+                str(root),
+            ]
+        )
+        == 2
+    )
+    assert steps == ["probe", "sync"]
+    assert (
+        validator.main(
+            [
+                "online",
+                "--audit-t600018",
+                "--start",
+                "2026-12-16",
+                "--instruments",
+                "XSHE:000001",
+                "--dry-run",
+            ]
+        )
+        == 1
+    )
 
 
 def test_rejects_output_under_inherited_formal_directory(

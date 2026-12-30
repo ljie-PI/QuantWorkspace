@@ -15,6 +15,7 @@ from qw.core.models import QualityReport, QualityScope
 from qw.core.run_log import SHANGHAI_TZ
 from qw.data._canonical_io import store_workflow
 from qw.data._pit_helpers import coerce_optional_date, is_null
+from qw.data._stock_identity import require_identity_coverage
 from qw.data.quality import DataQualityChecker
 from qw.data.quality_evidence import policy_fingerprint
 from qw.data.sources.base import DataSource
@@ -299,6 +300,7 @@ class DataReadiness:
     ) -> ReadinessResult:
         """Evaluate §2.3 four-class candidates and run required Layer 1 checks under latch."""
         with store_workflow(self.store.root):
+            require_identity_coverage(self.store.root)
             if skip_quality or report.closed_default_or_mixed_skip:
                 return ReadinessResult(
                     reports=(),
@@ -518,6 +520,7 @@ class DataReadiness:
             )
 
         with store_workflow(self.store.root):
+            require_identity_coverage(self.store.root)
             reports: list[QualityReport] = []
             all_artifacts: list[str] = []
             seen_artifacts: set[str] = set()
@@ -653,6 +656,7 @@ class DataReadiness:
 
     def require_export(self, request: ExportReadiness) -> None:
         """Evaluate Quality Evidence for enabled export scopes without running QA or writing."""
+        require_identity_coverage(self.store.root)
         market_dates = tuple(sorted(set(request.market_dates)))
         check_market = len(market_dates) > 0
         check_financial = request.financial_as_of is not None

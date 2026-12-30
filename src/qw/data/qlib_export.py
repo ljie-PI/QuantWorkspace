@@ -27,6 +27,7 @@ from qw.data._pit_helpers import (
     to_finite_float,
     validate_date,
 )
+from qw.data._stock_identity import require_identity_coverage
 from qw.data.adjust import compute_pit_adjusted_bars
 from qw.data.qlib_financial_export import (
     FinancialSeriesMetadata,
@@ -663,6 +664,7 @@ def _export_qlib_with_guidance(
 ) -> QlibExportResult:
     validate_ann_date_shift_sessions(ann_date_shift_sessions)
     with store_workflow(store.root):
+        require_identity_coverage(store.root)
         return _export_qlib_unlocked(
             store,
             output_dir,

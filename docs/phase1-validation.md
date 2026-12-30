@@ -45,6 +45,23 @@ Tushare 认证只走其[官方 HTTPS JSON API](https://tushare.pro/document/1?do
 
 财报 `--financial-start`/`--financial-end` 是**报告期**而非公告期，默认目标年前第 3 年的 1 月 1 日至目标日；`--instruments` 可传多个标的，默认 `XSHG:600000`。仓库 `config/sources.yaml` 使用 `tushare.financial_batch_mode: auto`：以 `income_vip(limit=1)` 探权限，拒绝或不支持才退回 2,000 积分逐股；默认市场 update 在逐股模式下跳过财报，所以另跑显式财报 sync。需要固定逐股或另验 VIP 时，用 `--sources-config /path/to/sources.yaml` 指向仓库配置的副本，把该字段设为 `by_symbol` 或 `vip`。VIP 需要相应端点权限（计划以 5,000 积分为典型），不按 `--instruments` 限流，周期 sync 还会按实现从起始年再前推两个会计年；请预估真实请求量。脚本不证明完整 VIP 出口闸：另按 [Phase 1.5 §6](plans/p1.5-qlib-daily-gaps-and-financial-pit.md#6-既有规范库安全修复与回填maintainer-runbook) 做漏抓回补，并按 [Phase 1.6](plans/p1.6-data-hardening-readiness-and-viz.md#exit-gates) 验周末重叠、自然日财报 QA、水位和首屏调用矩阵。
 
+### 限定范围：`T600018.SH` 原行隔离审计
+
+只有获批的运行才加 `--audit-t600018`，并指定**全新**验证目录。历史市场范围必须覆盖目标日前最近 10 个开市日（实际 Tushare 日历不足即阻断）及目标日盘后；财报计划范围固定为 `XSHG:600000` 的 `2023-01-01` 至目标日。例如 2026-12-30 开市日盘后：
+
+```bash
+env -u TUSHARE_TOKEN -u UV_ENV_FILE uv run --offline --no-project --no-env-file \
+  python scripts/validate_phase1.py online --audit-t600018 \
+  --start 2026-12-16 --date 2026-12-30 --instruments XSHG:600000 \
+  --output-dir /tmp/qw-phase1-20261230-identity-new
+```
+
+应用先在新的 `data_store` 创建 `phase1-stock-identity-scope.json`。仅隔离 Tushare `stock_basic` **请求和响应都为 D、精确 `ts_code=T600018.SH`** 的供应商原行；`stock_identity_audit/*.json` 保留请求/响应状态、返回的身份与日期字段、调用批次及累计统计，写入失败即阻断。`passed` 仅指局部解析通过，**不是入库**；未处理行可从 `fetched` 和各类结果的差额识别。相同原行重复抓取仍留证，冲突阻断，不采用首行优先。`T00018.SH`、其他 T 代码、L/P 上的 T、坏板块和未知标的仍拒绝，默认运行不做此隔离。
+
+旧“上港集箱”最后交易日是 2006-09-25（[换股实施公告](https://static.cninfo.com.cn/finalpage/2006-09-22/18374067.PDF)、[交割公告](https://static.cninfo.com.cn/finalpage/2006-10-18/18466637.PDF)），现行“上港集团”新证券于 2006-10-26 上市（[上市公告](https://paper.cnstock.com/html/2006-10/24/content_49198892.htm)）。未以推测的摘牌日期作为机器边界；不剥 `T`，不视为更名，也不能据此把历史裸码归给现行标的。`2023-01-01` 只是财报样本起点。
+
+**当前范围只能审计，不能出包。** 规范记录仍以证券代码关联，没有足够的供应商证券身份桥接：`trade_date` 与 `pre_close` 的上一交易记录、复权因子基期、名称/状态/行业的生效区间、分红的报告期与除权/支付日、财报的报告期与 PIT 修订在代码复用后仍需逐端点确证，不能只看抓取日或公告日。作用域文件保留为阻断证据，合规候选不会标为已发布；当端点归属及窗口外依赖尚未核真，历史 sync 在归档股票基础表前停止，readiness、复权/股票池和统一/独立 Qlib 出口都不允许发布。不能用 `--allow-unverified`、`--skip-financial`、删除作用域文件或复用此前目录来越闸。`probe` 缺可审计的 D 行或发现其他异常即非零退出；即使 `probe` 退出 0，也只代表证据采集完成，仍须逐端点核对。未生成导出时无 Manifest，不能声称通过 Phase 1。
+
 ## 只读可视化
 
 用真源结果打印的 `QUANT_DATA_DIR`，或显式传路径（优先于环境变量）：

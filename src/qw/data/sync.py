@@ -22,6 +22,11 @@ from qw.core.errors import (
 )
 from qw.core.models import normalize_instrument_id
 from qw.data._canonical_io import store_workflow
+from qw.data._stock_identity import (
+    block_identity_coverage,
+    load_identity_scope,
+    require_identity_coverage,
+)
 from qw.data.sources.base import DataSource, FinancialPitDataSource
 from qw.data.store import DataStore, MergeResult
 
@@ -1053,6 +1058,15 @@ class DataSyncer:
         """Backfill historical datasets across ``[start, end]`` with resumable checkpoints."""
         with store_workflow(self.store.root):
             self._validated_sources_config()
+            identity_scope = load_identity_scope(self.store.root)
+            if identity_scope is not None and (
+                datasets is not None
+                or start.isoformat() != identity_scope["market_start"]
+                or (end + timedelta(days=1)).isoformat() != identity_scope["market_target"]
+            ):
+                block_identity_coverage(
+                    self.store.root, reason="sync outside the approved stock identity audit scope"
+                )
             if start > end:
                 raise QuantError(
                     code=CFG_INVALID,
@@ -1090,6 +1104,33 @@ class DataSyncer:
                 report.steps.append(cal_step)
                 if explicit_requested:
                     explicit_non_daily_steps.append(cal_step)
+
+            if identity_scope is not None:
+                status = self._read_trade_cal_status() or {}
+                calendar_days = _natural_days_inclusive(start, end)
+                if (
+                    not all(day in status for day in calendar_days)
+                    or sum(status[day] for day in calendar_days) != 10
+                ):
+                    block_identity_coverage(
+                        self.store.root,
+                        reason="cannot confirm ten historical open sessions for the identity audit",
+                    )
+
+                def capture_stock_identity(src: DataSource) -> pd.DataFrame:
+                    src.fetch_stock_basic()
+                    # A different adapter cannot satisfy the scoped identity gate.
+                    block_identity_coverage(self.store.root)
+
+                self._run_routed_step(
+                    dataset="stock_basic",
+                    checkpoint_key=range_key,
+                    raw_key=range_key,
+                    fetcher=capture_stock_identity,
+                    resume=False,
+                    fill_missing_from_fallback=False,
+                )
+                block_identity_coverage(self.store.root)
 
             # 2 & 3. Static metadata + range datasets.
             self._sync_non_daily_datasets(
@@ -1208,6 +1249,7 @@ class DataSyncer:
     ) -> SyncReport:
         """Incrementally update canonical tables for a single ``trade_date``."""
         with store_workflow(self.store.root):
+            require_identity_coverage(self.store.root)
             self._validated_sources_config()
             normalized_instruments = self._normalize_instruments(instruments)
             default_update: list[str] = list(_BY_DATE_DATASETS) + ["dividend", "index_daily"]

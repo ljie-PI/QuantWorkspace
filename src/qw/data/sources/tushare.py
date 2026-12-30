@@ -11,7 +11,7 @@ import re
 import ssl
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Hashable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -19,7 +19,7 @@ from decimal import Decimal
 from functools import partial
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import numpy as np
 import pandas as pd
@@ -36,6 +36,7 @@ from qw.core.errors import (
 )
 from qw.core.models import EndpointCapability, derive_board, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._stock_identity import StockBasicIdentityAudit, load_identity_scope
 from qw.data.financial_pit_policy import (
     FINANCIAL_REPORT_TYPE_PRIORITY,
     SUPPORTED_FINANCIAL_REPORT_TYPES,
@@ -498,6 +499,7 @@ class TushareSource:
         token: str | None = None,
         client: Any | None = None,
         env_file: Path | None = None,
+        stock_identity_root: Path | None = None,
         config: TushareSourceConfig | None = None,
         max_calls_per_min: int | None = None,
         retry_times: int | None = None,
@@ -572,6 +574,7 @@ class TushareSource:
         self._probe_sample_date = probe_sample_date
         self._sdk_version = sdk_version
         self._env_file = env_file
+        self._stock_identity_root = stock_identity_root
         self._explicit_token: str | None = (
             token.strip() or None if token is not None else None
         )
@@ -850,6 +853,11 @@ class TushareSource:
         return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
 
     def fetch_stock_basic(self) -> pd.DataFrame:
+        if self._stock_identity_root is not None:
+            scope = load_identity_scope(self._stock_identity_root)
+            if scope is not None:
+                self._audit_stock_basic(self._stock_identity_root, scope)
+
         frames: list[pd.DataFrame] = []
         for list_status in ("L", "D", "P"):
             part = self._call_api(
@@ -869,44 +877,10 @@ class TushareSource:
         filtered_b_shares = 0
 
         for rec in combined.to_dict(orient="records"):
-            ts_code = str(rec.get("ts_code", "")).strip()
-            raw_symbol = str(rec.get("symbol", "")).strip()
-            if not raw_symbol and "." in ts_code:
-                raw_symbol = ts_code.split(".")[0]
-
-            curr_raw = rec.get("curr_type")
-            curr_type = (
-                str(curr_raw).strip().upper()
-                if curr_raw is not None and not pd.isna(curr_raw)
-                else ""
-            )
-
-            # Filter non-CNY and B-share prefixes (900xxx / 200xxx) BEFORE derive_board
-            if (curr_type and curr_type != "CNY") or is_b_share_symbol(raw_symbol):
+            if (row := self._stock_basic_row(rec)) is None:
                 filtered_b_shares += 1
-                continue
-
-            instrument_id = normalize_instrument_id(ts_code)
-            exchange, symbol = instrument_id.split(":")
-            market_raw = rec.get("market")
-            market = (
-                str(market_raw).strip()
-                if market_raw is not None and not pd.isna(market_raw)
-                else None
-            )
-            board = derive_board(exchange, symbol, tushare_market=market)
-
-            rows.append(
-                {
-                    "instrument_id": instrument_id,
-                    "symbol": symbol,
-                    "exchange": exchange,
-                    "board": board,
-                    "list_status": str(rec.get("list_status", "")).strip().upper(),
-                    "list_date": parse_optional_date(rec.get("list_date")),
-                    "delist_date": parse_optional_date(rec.get("delist_date")),
-                }
-            )
+            else:
+                rows.append(row)
 
         self.last_stock_basic_filtered_b_shares = filtered_b_shares
         logger.info(
@@ -921,6 +895,92 @@ class TushareSource:
         df = pd.DataFrame(rows, columns=STOCK_BASIC_COLS)
         df = df.drop_duplicates(subset=["instrument_id"], keep="first")
         return df.sort_values("instrument_id", kind="mergesort").reset_index(drop=True)
+
+    @staticmethod
+    def _stock_basic_row(
+        rec: Mapping[Hashable, Any], *, inspect_identity: bool = False
+    ) -> dict[str, Any] | None:
+        ts_code = str(rec.get("ts_code", "")).strip()
+        raw_symbol = str(rec.get("symbol", "")).strip()
+        if not raw_symbol and "." in ts_code:
+            raw_symbol = ts_code.split(".")[0]
+        curr_raw = rec.get("curr_type")
+        currency = (
+            str(curr_raw).strip().upper() if curr_raw is not None and not pd.isna(curr_raw) else ""
+        )
+        instrument_id = normalize_instrument_id(ts_code) if inspect_identity else None
+        if (currency and currency != "CNY") or is_b_share_symbol(raw_symbol):
+            return None
+
+        instrument_id = instrument_id or normalize_instrument_id(ts_code)
+        exchange, symbol = instrument_id.split(":")
+        market_raw = rec.get("market")
+        market = (
+            str(market_raw).strip() if market_raw is not None and not pd.isna(market_raw) else None
+        )
+        return {
+            "instrument_id": instrument_id,
+            "symbol": symbol,
+            "exchange": exchange,
+            "board": derive_board(exchange, symbol, tushare_market=market),
+            "list_status": str(rec.get("list_status", "")).strip().upper(),
+            "list_date": parse_optional_date(rec.get("list_date")),
+            "delist_date": parse_optional_date(rec.get("delist_date")),
+        }
+
+    def _audit_stock_basic(self, root: Path, scope: dict[str, str | int]) -> NoReturn:
+        audit = StockBasicIdentityAudit(root, scope, _STOCK_BASIC_FIELDS, self._explicit_token)
+        batches: dict[str, list[dict[Hashable, Any]]] = {}
+        validated: dict[str, dict[str, Any]] = {}
+        try:
+            for status, counters in audit.counts.items():
+                counters["requested"] = 1
+                part = self._call_api("stock_basic", list_status=status, fields=_STOCK_BASIC_FIELDS)
+                audit.token = self._resolved_token
+                records = part.to_dict(orient="records")
+                audit.capture(status, records)
+                batches[status] = records
+
+            for status, records in batches.items():
+                for rec in records:
+                    if audit.approved(status, rec):
+                        continue
+                    try:
+                        if rec.get("list_status") != status:
+                            raise QuantError(
+                                CFG_INVALID, "stock_basic request/response status mismatch"
+                            )
+                        row = self._stock_basic_row(rec, inspect_identity=True)
+                        if row is None:
+                            audit.counts[status]["filtered"] += 1
+                            continue
+                        key = row["instrument_id"]
+                        raw = audit.raw_fields(rec)
+                        if key in validated:
+                            if validated[key] != raw:
+                                raise QuantError(
+                                    CFG_INVALID, f"conflicting stock_basic rows for {key}"
+                                )
+                            audit.counts[status]["duplicate"] += 1
+                        else:
+                            validated[key] = raw
+                            audit.counts[status]["passed"] += 1
+                    except (ValueError, QuantError):
+                        audit.counts[status]["rejected"] += 1
+                        raise
+        except (ValueError, QuantError) as exc:
+            if isinstance(exc, QuantError) and exc.code == DATA_QUALITY_BLOCKER:
+                raise
+            audit.status = "rejected"
+            audit.reason = redact_token(str(exc), self._resolved_token)
+            audit.write(finalized=True)
+            raise QuantError(
+                exc.code if isinstance(exc, QuantError) else CFG_INVALID,
+                f"scoped stock_basic rejected: {audit.reason}; evidence={audit.path}",
+                details={"report_uri": str(audit.path)},
+            ) from None
+        audit.write(finalized=True)
+        raise audit.blocked()
 
     def fetch_namechange(self) -> pd.DataFrame:
         raw = self._fetch_paginated(

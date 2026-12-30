@@ -1453,6 +1453,214 @@ def test_stock_basic_probe_and_sync_keep_ldp_or_reject_the_whole_batch(
         assert len(observed) == 5
 
 
+def _write_stock_identity_scope(root: Path) -> None:
+    from qw._phase1_identity import SCOPE_FILE, scope_intent
+
+    (root / SCOPE_FILE).write_text(
+        json.dumps(scope_intent(date(2026, 12, 16), date(2026, 12, 30))), encoding="utf-8"
+    )
+
+
+def _identity_stock_row(code: str, status: str, **fields: Any) -> dict[str, Any]:
+    return {
+        "ts_code": code,
+        "symbol": code.split(".")[0],
+        "name": None,
+        "market": None,
+        "exchange": "SSE",
+        "curr_type": "CNY",
+        "list_status": status,
+        "list_date": "20061026",
+        "delist_date": None,
+        **fields,
+    }
+
+
+class IdentityStockClient(FakeTushareClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.old = _identity_stock_row(
+            "T600018.SH", "D", name="上港集箱", list_date="20000719", delist_date="20061020"
+        )
+        self.current = _identity_stock_row("600018.SH", "L", name="上港集团")
+        self.rows = {
+            "L": [self.current, _identity_stock_row("900901.SH", "L", curr_type="USD")],
+            "D": [self.old, _identity_stock_row("300114.SZ", "D")],
+            "P": [_identity_stock_row("302132.SZ", "P")],
+        }
+
+    def stock_basic(self, *, list_status: str, fields: str) -> pd.DataFrame:
+        return pd.DataFrame(self.rows[list_status])
+
+    def trade_cal(self, **kwargs: Any) -> pd.DataFrame:
+        days = pd.date_range(kwargs["start_date"], kwargs["end_date"])
+        return pd.DataFrame(
+            {
+                "exchange": "SSE",
+                "cal_date": days.strftime("%Y%m%d"),
+                "is_open": days.day_of_week < 5,
+            }
+        )
+
+
+def test_scoped_stock_basic_preserves_exact_d_row_before_identity_gate(tmp_path: Path) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    client = IdentityStockClient()
+    _write_stock_identity_scope(tmp_path)
+    source = TushareSource(client=client, stock_identity_root=tmp_path)
+    with pytest.raises(errors.QuantError, match="identity coverage is unproven") as exc:
+        source.fetch_stock_basic()
+    assert exc.value.code == errors.DATA_QUALITY_BLOCKER
+    audit = json.loads(Path(exc.value.details["report_uri"]).read_text(encoding="utf-8"))
+    assert audit["quarantine"][0]["raw_row"] == client.old
+    assert audit["quarantine"][0]["request_status"] == "D"
+    assert audit["counts"]["D"]["quarantined"] == 1
+    assert [audit["counts"][key]["passed"] for key in ("L", "D", "P")] == [1, 1, 1]
+    assert audit["counts"]["L"]["filtered"] == 1
+    assert audit["status"] == "blocked"
+    assert not (tmp_path / "canonical/stock_basic.parquet").exists()
+
+
+def test_stock_identity_audit_replays_identical_rows_without_replacing_current(
+    tmp_path: Path,
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    client = IdentityStockClient()
+    _write_stock_identity_scope(tmp_path)
+    source = TushareSource(client=client, stock_identity_root=tmp_path)
+    with pytest.raises(errors.QuantError, match="identity coverage is unproven") as exc:
+        source.fetch_stock_basic()
+    first = Path(exc.value.details["report_uri"])
+    first_bytes = first.read_bytes()
+    for batch in client.rows.values():
+        batch.reverse()
+    client.rows["L"].append(client.current.copy())
+    with pytest.raises(errors.QuantError, match="identity coverage is unproven") as replay:
+        source.fetch_stock_basic()
+    assert first.read_bytes() == first_bytes
+    new = json.loads(Path(replay.value.details["report_uri"]).read_text(encoding="utf-8"))
+    assert new["quarantine"][0]["disposition"] == "duplicate"
+    assert new["counts"]["L"]["duplicate"] == 1
+    assert new["current"][0]["raw_row"] == client.current
+
+    client.rows["D"].append(_identity_stock_row("600018.SH", "D", list_date="20000719"))
+    with pytest.raises(errors.QuantError, match="conflicting 600018") as conflict:
+        source.fetch_stock_basic()
+    assert conflict.value.code == errors.CFG_INVALID
+    rejected = json.loads(Path(conflict.value.details["report_uri"]).read_text(encoding="utf-8"))
+    assert rejected["current"][-1]["disposition"] == "conflict"
+    assert rejected["quarantine"][0]["raw_row"] == client.old
+
+
+@pytest.mark.parametrize(
+    ("query_status", "code", "returned"),
+    [
+        ("L", "T600018.SH", "L"),
+        ("P", "T600018.SH", "P"),
+        ("P", "T600018.SH", "D"),
+        ("D", "T00018.SH", "D"),
+        ("L", "299999.SZ", "L"),
+        ("D", "309800.SZ", "D"),
+    ],
+)
+def test_stock_identity_audit_rejects_all_unapproved_rows(
+    tmp_path: Path, query_status: str, code: str, returned: str
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    _write_stock_identity_scope(tmp_path)
+    client = IdentityStockClient()
+    client.rows[query_status].append(_identity_stock_row(code, returned))
+    with pytest.raises(errors.QuantError, match="scoped stock_basic rejected") as exc:
+        TushareSource(client=client, stock_identity_root=tmp_path).fetch_stock_basic()
+    assert exc.value.code == errors.CFG_INVALID
+    audit = json.loads(Path(exc.value.details["report_uri"]).read_text(encoding="utf-8"))
+    assert [record["raw_row"] for record in audit["quarantine"]] == [client.old]
+    assert audit["counts"][query_status]["rejected"] == 1
+    assert audit["status"] == "rejected"
+
+
+def test_stock_identity_audit_fails_closed_when_write_is_impossible(tmp_path: Path) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    _write_stock_identity_scope(tmp_path)
+    (tmp_path / "stock_identity_audit").touch()
+    source = TushareSource(client=IdentityStockClient(), stock_identity_root=tmp_path)
+    with pytest.raises(errors.QuantError, match="cannot persist required") as exc:
+        source.fetch_stock_basic()
+    assert exc.value.code == errors.DATA_QUALITY_BLOCKER
+    assert not (tmp_path / "canonical/stock_basic.parquet").exists()
+
+
+def test_scoped_cli_probe_and_sync_keep_evidence_but_block_all_market_writes_after_calendar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qw.__main__ import main
+    from qw.data import cli
+    from qw.data.sources.tushare import TushareSource
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _write_stock_identity_scope(data)
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data))
+    client = IdentityStockClient()
+    monkeypatch.setattr(cli, "TushareSource", lambda **kw: TushareSource(client=client, **kw))
+    monkeypatch.setattr(cli, "AKShareSource", FakeAKShareClient)
+    runs = ["--runs-dir", str(tmp_path / "runs")]
+    capabilities = tmp_path / "capabilities.yaml"
+    assert main(["data", "probe", "--output", str(capabilities), *runs]) == 0
+    cap = load_capabilities_manifest(capabilities).providers["tushare"].datasets["stock_basic"]
+    assert cap.status == "unavailable" and "identity coverage is unproven" in cap.note
+
+    sync = ["data", "sync", "--start", "2026-12-16", "--end", "2026-12-29", *runs]
+    assert main([*sync, "--index-ids", "XSHG:000300"]) == 2
+    assert (data / "canonical/trade_cal.parquet").exists()
+    assert not (data / "canonical/stock_basic.parquet").exists()
+    assert not (data / "canonical/daily").exists()
+    reports = sorted((data / "stock_identity_audit").glob("*.json"))
+    assert len(reports) == 2  # independent probe and sync captures
+    meta = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in (tmp_path / "runs").glob("*/run_meta.json")
+    ]
+    assert {row["status"] for row in meta} == {"success", "blocked"}
+    assert all(any(str(p) in row["artifacts"] for p in reports) for row in meta)
+
+    before = len(client.calls)
+    assert main([*sync, "--datasets", "daily,adj_factor,industry_map,dividend,financial_pit"]) == 2
+    assert len(client.calls) == before
+
+
+@pytest.mark.parametrize("unapproved", [False, True])
+def test_scoped_probe_exits_nonzero_for_missing_or_rejected_identity_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unapproved: bool
+) -> None:
+    from qw.__main__ import main
+    from qw.data import cli
+    from qw.data.sources.tushare import TushareSource
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _write_stock_identity_scope(data)
+    monkeypatch.setenv("QUANT_DATA_DIR", str(data))
+    client = IdentityStockClient()
+    if unapproved:
+        client.rows["D"].append(_identity_stock_row("T00018.SH", "D"))
+    else:
+        client.rows["D"].remove(client.old)
+    monkeypatch.setattr(cli, "TushareSource", lambda **kw: TushareSource(client=client, **kw))
+    monkeypatch.setattr(cli, "AKShareSource", FakeAKShareClient)
+    output = tmp_path / "capabilities.yaml"
+    rc = main(["data", "probe", "--output", str(output), "--runs-dir", str(tmp_path / "runs")])
+    assert rc == (1 if unapproved else 2)
+    assert (
+        load_capabilities_manifest(output).providers["tushare"].datasets["stock_basic"].status
+        == "unavailable"
+    )
+
+
 def test_probe_handles_tushare_denied_b_share_note_minimal_samples_and_redaction(
     tmp_path: Path,
 ) -> None:
