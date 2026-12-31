@@ -60,8 +60,10 @@ _DEFAULT_FORBID_CROSS_SOURCE_MIX_DATASETS: frozenset[str] = frozenset(
 )
 _VALID_QUALITY_SCOPES: frozenset[str] = frozenset(get_args(QualityScope))
 _LAZY_VIEW_DATASETS: frozenset[str] = frozenset(
-    {"canonical_generations", "financial_pit", "quality_log", "suspend"}
+    {"canonical_generations", "financial_pit", "quality_log"}
 )
+_QUERY_REFRESH_DATASETS = _LAZY_VIEW_DATASETS | {"suspend"}
+_SUSPEND_VIEW_ERRORS = (pa.ArrowException, duckdb.Error, OSError)
 _CANONICAL_GENERATION_REASON = "canonical_content_change"
 _FINANCIAL_GENERATION_KEY = "__scope__"
 _ISO_DATE_KEY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -1298,10 +1300,10 @@ def _coerce_strict_non_negative_int64(value: Any, *, field_name: str) -> int | N
     return iv
 
 
-def _referenced_lazy_datasets(sql: str) -> list[str]:
+def _referenced_query_refresh_datasets(sql: str) -> list[str]:
     stripped = _SQL_COMMENT_OR_STRING_RE.sub(" ", sql)
     found: list[str] = []
-    for name in sorted(_LAZY_VIEW_DATASETS):
+    for name in sorted(_QUERY_REFRESH_DATASETS):
         if re.search(rf"\b{re.escape(name)}\b", stripped, flags=re.IGNORECASE):
             found.append(name)
     return found
@@ -1474,7 +1476,12 @@ class DataStore:
             for name in CANONICAL_SPECS:
                 if name in _LAZY_VIEW_DATASETS:
                     continue
-                self._refresh_view_on_connection(con, name)
+                try:
+                    self._refresh_view_on_connection(con, name)
+                except _SUSPEND_VIEW_ERRORS as exc:
+                    if name != "suspend":
+                        raise
+                    logger.warning("Could not initialize DuckDB suspend view: %s", exc)
 
     def _invalidate_view(self, dataset: str) -> None:
         """Drop a lazy DuckDB view so the next explicit query/refresh re-validates from disk."""
@@ -1549,7 +1556,7 @@ class DataStore:
                     f"SELECT {cols_sql} FROM read_parquet([{file_list_sql}], "
                     f"hive_partitioning=false, union_by_name=true)"
                 )
-            except (pa.ArrowException, duckdb.Error, OSError):
+            except _SUSPEND_VIEW_ERRORS:
                 con.execute(f"DROP VIEW IF EXISTS {spec.name}")
                 raise
             return
@@ -1597,9 +1604,9 @@ class DataStore:
         params: Sequence[Any] | None = None,
     ) -> pd.DataFrame:
         """Execute a DuckDB SQL query against ``qw.duckdb`` and return a DataFrame."""
-        lazy_refs = _referenced_lazy_datasets(sql)
+        refresh_datasets = _referenced_query_refresh_datasets(sql)
         with self.duckdb_connection() as con:
-            for name in lazy_refs:
+            for name in refresh_datasets:
                 self._refresh_view_on_connection(con, name)
             if params is None:
                 return con.execute(sql).fetchdf()

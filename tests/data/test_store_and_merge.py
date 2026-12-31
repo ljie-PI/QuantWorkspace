@@ -371,6 +371,82 @@ class TestDuckDBViewsAndCheckpoints:
         stored.write_canonical("suspend", pd.DataFrame([incoming]))
         assert pq.read_table(legacy)["suspend_timing"].to_pylist() == [None, "14:00-14:30"]
 
+    @pytest.mark.parametrize("timing", [None, "09:30-10:00"], ids=["legacy", "current"])
+    def test_suspend_view_is_persisted_at_cold_open(
+        self, tmp_path: Path, timing: str | None
+    ) -> None:
+        day = date(2026, 1, 5)
+        path = tmp_path / "canonical" / "suspend" / "year=2026" / "part.parquet"
+        path.parent.mkdir(parents=True)
+        table = pa.table(
+            {
+                "trade_date": [day],
+                "instrument_id": ["XSHG:600000"],
+                "suspend_type": ["S"],
+                "source": ["tushare"],
+            }
+        )
+        if timing is not None:
+            table = table.add_column(3, "suspend_timing", pa.array([timing]))
+        pq.write_table(table, path)
+
+        with DataStore(tmp_path).duckdb_connection() as con:
+            assert ("suspend",) in con.execute("SHOW TABLES").fetchall()
+            assert con.execute("SELECT trade_date, suspend_timing FROM suspend").fetchall() == [
+                (day, timing)
+            ]
+
+    def test_suspend_view_is_persisted_after_canonical_write(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        day = date(2026, 1, 5)
+        store.write_canonical(
+            "suspend",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": day,
+                        "instrument_id": "XSHG:600000",
+                        "suspend_type": "S",
+                        "suspend_timing": "14:00-14:30",
+                        "source": "tushare",
+                    }
+                ]
+            ),
+        )
+        with store.duckdb_connection() as con:
+            assert ("suspend",) in con.execute("SHOW TABLES").fetchall()
+            assert con.execute("SELECT trade_date, suspend_timing FROM suspend").fetchall() == [
+                (day, "14:00-14:30")
+            ]
+
+    def test_corrupt_suspend_partition_does_not_prevent_reopening_store(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        part = store.canonical_path("suspend", year=2026)
+        part.parent.mkdir(parents=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "trade_date": [date(2026, 1, 5)],
+                    "instrument_id": ["XSHG:600000"],
+                    "suspend_type": ["S"],
+                    "source": ["tushare"],
+                }
+            ),
+            part,
+        )
+        assert len(store.query("SELECT * FROM suspend")) == 1
+        part.write_bytes(b"corrupt")
+
+        reopened = DataStore(tmp_path)
+        with reopened.duckdb_connection() as con:
+            tables = con.execute("SHOW TABLES").fetchall()
+        assert ("daily",) in tables
+        assert ("suspend",) not in tables
+        with pytest.raises(pa.ArrowInvalid):
+            reopened.query("SELECT * FROM suspend")
+
     def test_suspend_view_reflects_external_schema_upgrade_and_new_year(
         self, tmp_path: Path
     ) -> None:
