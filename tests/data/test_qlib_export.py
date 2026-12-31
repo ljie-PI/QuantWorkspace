@@ -5556,6 +5556,33 @@ def test_export_qlib_stale_v1_policy_preserves_existing_output(tmp_path: Path) -
     } == before
 
 
+def test_export_qlib_interrupted_overwrite_does_not_leave_old_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DataStore(tmp_path / "store")
+    _seed_qlib_export_store(store)
+    out_dir = tmp_path / "out"
+    day = _CAL_DATES[0]
+    original = export_qlib(store, out_dir, start=day, end=day, include_financial=False)
+    assert original.manifest_path.is_file()
+
+    real_write = qlib_export_module._write_qlib_bin
+    written: list[Path] = []
+
+    def fail_after_first_file(target: Path, start_idx: int, values: np.ndarray) -> Path:
+        if written:
+            raise OSError("injected feature write failure")
+        result = real_write(target, start_idx, values)
+        written.append(result)
+        return result
+
+    monkeypatch.setattr(qlib_export_module, "_write_qlib_bin", fail_after_first_file)
+    with pytest.raises(OSError, match="injected feature write failure"):
+        export_qlib(store, out_dir, start=day, end=day, include_financial=False)
+    assert written and written[0].is_file()
+    assert not original.manifest_path.exists()
+
+
 def test_export_qlib_enabled_gate_rejects_corrupt_or_missing_registry_no_cleanup(
     tmp_path: Path,
 ) -> None:

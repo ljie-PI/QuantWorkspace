@@ -941,6 +941,7 @@ class DataQualityChecker:
                 SELECT instrument_id, trade_date, close, pre_close, volume_shares, a.adj_factor
                 FROM daily LEFT JOIN adj_factor a USING (instrument_id, trade_date)
                 WHERE trade_date IN ($day, $prev_day) AND volume_shares > 0
+                  AND turnover_cny IS NOT NULL AND isfinite(turnover_cny) AND turnover_cny > 0
                   AND NOT ({_INVALID_OHLC_SQL})
             ),
             ratios AS (
@@ -970,12 +971,13 @@ class DataQualityChecker:
                         (adj_curr IS NULL OR NOT isfinite(adj_curr) OR adj_curr <= 0)
                         THEN 'missing_or_invalid_current_adj_factor'
                     WHEN close IS NULL THEN 'no_valid_current_trade'
+                    WHEN pre_close IS NOT NULL AND (NOT isfinite(pre_close) OR pre_close <= 0)
+                        THEN 'invalid_pre_close'
                     WHEN $prev_day IS NULL THEN 'no_previous_open_day'
                     WHEN prev_close IS NULL THEN 'no_valid_previous_trade'
                     WHEN adj_prev IS NULL OR NOT isfinite(adj_prev) OR adj_prev <= 0
                         THEN 'missing_or_invalid_previous_adj_factor'
-                    WHEN pre_close IS NULL OR NOT isfinite(pre_close) OR pre_close <= 0
-                        THEN 'invalid_pre_close'
+                    WHEN pre_close IS NULL THEN 'invalid_pre_close'
                     WHEN theoretical_ratio > 1 AND
                         (actual_ratio < 1 - $tol OR reference_ratio < 1 - $tol)
                         THEN 'reverse_ex_dividend_adjustment'

@@ -968,6 +968,10 @@ def _export_qlib_unlocked(
                 active_policy.min_listed_sessions,
             )
 
+    # A partial overwrite must not retain the previous export's success marker.
+    manifest_path = out_root / "export_manifest.json"
+    manifest_path.unlink(missing_ok=True)
+
     # Financial PIT export reuses the already prepared/validated in-memory payload after
     # ALL daily in-memory validation and gates, before writing daily pieces.
     financial_result: QlibFinancialExportResult | None = None
@@ -1198,10 +1202,7 @@ def _export_qlib_unlocked(
             else {}
         ),
     )
-    manifest_path = _atomic_write_text(
-        manifest.model_dump_json(indent=2) + "\n",
-        out_root / "export_manifest.json",
-    )
+    _atomic_write_text(manifest.model_dump_json(indent=2) + "\n", manifest_path)
 
     return QlibExportResult(
         output_dir=out_root,

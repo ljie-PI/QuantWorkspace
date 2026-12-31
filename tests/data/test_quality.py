@@ -631,6 +631,52 @@ class TestLayer1HardQualityChecks:
         assert skipped.affected_count == 2
         assert "no_previous_open_day" in skipped.message
 
+    def test_bad_turnover_does_not_anchor_the_next_open_day(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        prev, today = date(2026, 7, 3), date(2026, 7, 6)
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in (prev, today)]
+            ),
+        )
+        store.write_canonical(
+            "daily", _make_clean_daily_rows(prev, count=3).assign(turnover_cny=[0, -1, math.inf])
+        )
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(today, count=3))
+
+        assert run_layer1(store, prev).status == "blocked"
+        report = run_layer1(store, today)
+        assert report.status == "pass"
+        skipped = next(c for c in report.checks if c.check_id == "transition_not_compared")
+        assert skipped.affected_count == 3
+        assert "no_valid_previous_trade" in skipped.message
+
+    def test_first_day_blocks_explicit_invalid_pre_close_but_accepts_null(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        day = date(2026, 7, 6)
+        bars = _make_clean_daily_rows(day, count=5)
+        store.write_canonical(
+            "adj_factor",
+            bars[["trade_date", "instrument_id", "source"]].assign(adj_factor=1.0),
+        )
+        rows = bars.to_dict("records")
+        for row, value in zip(rows, [None, 0.0, -1.0, math.nan, math.inf], strict=True):
+            row["pre_close"] = value
+        part = store.canonical_path("daily", year=2026)
+        part.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(rows, schema=CANONICAL_SPECS["daily"].schema), part)
+
+        report = run_layer1(store, day)
+        assert report.status == "blocked"
+        skipped = next(c for c in report.checks if c.check_id == "transition_not_compared")
+        assert skipped.affected_count == 1
+        sample = pd.read_csv(Path(report.report_uri or ""))
+        assert sample["reason"].tolist() == ["invalid_pre_close"] * 4
+        assert sample["instrument_id"].tolist() == bars["instrument_id"].iloc[1:].tolist()
+
     def test_market_transitions_validate_factors_even_without_dividend(
         self, tmp_path: Path
     ) -> None:
