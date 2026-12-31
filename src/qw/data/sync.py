@@ -445,8 +445,7 @@ class DataSyncer:
     def _exclude_prelisting_rows(
         self, df: pd.DataFrame, dataset: str, provider: str
     ) -> pd.DataFrame:
-        date_col = {"daily": "trade_date", "industry_map": "effective_from"}.get(dataset)
-        if df.empty or date_col is None:
+        if df.empty or dataset not in ("daily", "industry_map"):
             return df
         if self._listing_dates is None:
             stock_basic = self.store.read_canonical("stock_basic")
@@ -455,7 +454,13 @@ class DataSyncer:
             )
         if self._listing_dates.empty:
             return df
-        before = pd.to_datetime(df[date_col]) < df["instrument_id"].map(self._listing_dates)
+        list_dates = df["instrument_id"].map(self._listing_dates)
+        if dataset == "daily":
+            before = pd.to_datetime(df["trade_date"]) < list_dates
+        else:
+            # A half-open interval ending on the listing date has no listed coverage.
+            effective_to = pd.to_datetime(df["effective_to"])
+            before = effective_to.notna() & (effective_to <= list_dates)
         if before.any():
             samples = [
                 stock_code_sample(value.split(":")[-1])

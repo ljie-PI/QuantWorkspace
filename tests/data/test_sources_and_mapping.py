@@ -364,8 +364,26 @@ def test_sync_excludes_prelisting_rows_without_rewriting_dates(
     from qw.data.sync import DataSyncer
 
     client = FakeTushareClient()
-    client._stock_basic["L"][0]["list_date"] = "20260707"
-    client._stock_basic["L"].append({"ts_code": "000001.SZ", "list_status": "L"})
+    listing_dates = {"600000.SH": "20260707", "300750.SZ": "20180612"}
+    for stock in client._stock_basic["L"]:
+        if stock["ts_code"] in listing_dates:
+            stock["list_date"] = listing_dates[stock["ts_code"]]
+    client._stock_basic["L"].append(
+        {"ts_code": "000001.SZ", "list_status": "L", "list_date": "20260706"}
+    )
+    # Inclusive vendor end dates become 2020-07-15 and the listing day (2020-07-16).
+    client._industry["N"].extend(
+        [
+            {
+                "ts_code": "688981.SH", "l1_name": "early",
+                "in_date": "20200713", "out_date": "20200714",
+            },
+            {
+                "ts_code": "688981.SH", "l1_name": "boundary",
+                "in_date": "20200715", "out_date": "20200715",
+            },
+        ]
+    )
     client._industry["Y"].append({"ts_code": "002594.SZ", "l1_name": "snapshot"})
     store = DataStore(tmp_path)
     datasets = ["trade_cal", "stock_basic", "industry_map", "daily"]
@@ -381,16 +399,25 @@ def test_sync_excludes_prelisting_rows_without_rewriting_dates(
     daily = store.read_canonical("daily")
     assert daily[["instrument_id", "trade_date"]].values.tolist() == [["XSHE:000001", day]]
     industry = store.read_canonical("industry_map")
-    assert "XSHG:600000" not in set(industry["instrument_id"])
-    snapshot = industry.loc[industry["instrument_id"] == "XSHE:002594"].iloc[0]
+    assert "XSHG:688981" not in set(industry["instrument_id"])
+    by_industry = industry.set_index(["instrument_id", "industry_l1"])
+    current = by_industry.loc[("XSHG:600000", "银行")]
+    assert current["effective_from"] == date(2014, 2, 21)
+    assert pd.isna(current["effective_to"])
+    assert current["pit_quality"] == "pit_exact"
+    historical = by_industry.loc[("XSHE:300750", "汽车")]
+    assert historical["effective_from"] == date(2018, 6, 11)
+    assert historical["effective_to"] == date(2020, 7, 1)
+    assert historical["pit_quality"] == "pit_exact"
+    snapshot = by_industry.loc[("XSHE:002594", "snapshot")]
     assert pd.isna(snapshot["effective_from"])
+    assert pd.isna(snapshot["effective_to"])
     assert snapshot["pit_quality"] == "current_snapshot_approx"
-    exact = industry.loc[industry["pit_quality"] == "pit_exact", "effective_from"]
-    assert exact.tolist() == [date(2018, 6, 11), date(2020, 7, 1)]
+    assert by_industry.loc[("XSHE:300750", "电力设备"), "effective_from"] == date(2020, 7, 1)
     warnings = [rec for rec in caplog.records if getattr(rec, "reason", None) == "prelisting"]
-    assert [(w.dataset, w.excluded_count, w.total_count) for w in warnings] == [
-        ("industry_map", 1, 4),
-        ("daily", 1, 2),
+    assert [(w.dataset, w.excluded_count, w.total_count, w.samples) for w in warnings] == [
+        ("industry_map", 2, 6, ["******", "******"]),
+        ("daily", 1, 2, ["******"]),
     ]
 
 
