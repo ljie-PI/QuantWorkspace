@@ -15,7 +15,7 @@ RESUMPTION_TYPES: Final[frozenset[str]] = frozenset({"R", "RESUME", "RESUMED", "
 _TIMING_TRANSLATION = str.maketrans("\uff1a~\uff5e\u301c\uff0d\uff0c", ":----,")
 _INTERVAL_RE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])-([01][0-9]|2[0-3]):([0-5][0-9])")
 _OPEN_MINUTE = 9 * 60 + 30
-_CLOSE_MINUTE = 15 * 60
+_ACTIVE_SESSIONS = ((_OPEN_MINUTE, 11 * 60 + 30), (13 * 60, 15 * 60))
 
 
 def validate_date(value: date, *, label: str) -> None:
@@ -103,14 +103,17 @@ def _parse_suspend_intervals(suspend_timing: Any) -> list[tuple[int, int]] | Non
 
 
 def _covers_full_day(intervals: list[tuple[int, int]]) -> bool:
-    covered_until = _OPEN_MINUTE
-    for start, end in intervals:
-        if start > covered_until:
+    for session_start, session_end in _ACTIVE_SESSIONS:
+        covered_until = session_start
+        for start, end in intervals:
+            if start > covered_until:
+                return False
+            covered_until = max(covered_until, end)
+            if covered_until >= session_end:
+                break
+        else:
             return False
-        covered_until = max(covered_until, end)
-        if covered_until >= _CLOSE_MINUTE:
-            return True
-    return False
+    return True
 
 
 def is_full_day_suspended(suspend_type: Any, suspend_timing: Any = None) -> bool:

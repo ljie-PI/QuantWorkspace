@@ -577,6 +577,9 @@ def _register_standard_dataset(
     files = enumerate_canonical_files(canonical_dir, dataset)
     if dataset == "suspend":
         con.create_function(
+            "is_suspend_type", is_suspend_type, ["VARCHAR"], "BOOLEAN", null_handling=SPECIAL
+        )
+        con.create_function(
             "is_full_day_suspended",
             is_full_day_suspended,
             ["VARCHAR", "VARCHAR"],

@@ -371,6 +371,39 @@ class TestDuckDBViewsAndCheckpoints:
         stored.write_canonical("suspend", pd.DataFrame([incoming]))
         assert pq.read_table(legacy)["suspend_timing"].to_pylist() == [None, "14:00-14:30"]
 
+    def test_suspend_view_reflects_external_schema_upgrade_and_new_year(
+        self, tmp_path: Path
+    ) -> None:
+        old_day, new_day = date(2025, 12, 31), date(2026, 1, 5)
+
+        def publish(day: date, timing: str | None = None) -> None:
+            path = tmp_path / "canonical" / "suspend" / f"year={day.year}" / "part.parquet"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            table = pa.table(
+                {
+                    "trade_date": [day],
+                    "instrument_id": ["XSHG:600000"],
+                    "suspend_type": ["S"],
+                    "source": ["tushare"],
+                }
+            )
+            if timing is not None:
+                table = table.add_column(3, "suspend_timing", pa.array([timing]))
+            pq.write_table(table, path)
+
+        publish(old_day)
+        store = DataStore(tmp_path)
+        select = "SELECT * FROM suspend ORDER BY trade_date"
+        legacy = store.query(select)
+        assert len(legacy) == 1
+        assert legacy["suspend_timing"].isna().all()
+
+        publish(old_day, "09:30-10:00")
+        publish(new_day, "14:00-14:30")
+        refreshed = store.query(select)
+        rows = list(zip(refreshed["trade_date"].dt.date, refreshed["suspend_timing"], strict=True))
+        assert rows == [(old_day, "09:30-10:00"), (new_day, "14:00-14:30")]
+
     def test_sync_checkpoints_upsert_query_and_clear(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
 

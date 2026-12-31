@@ -60,7 +60,7 @@ _DEFAULT_FORBID_CROSS_SOURCE_MIX_DATASETS: frozenset[str] = frozenset(
 )
 _VALID_QUALITY_SCOPES: frozenset[str] = frozenset(get_args(QualityScope))
 _LAZY_VIEW_DATASETS: frozenset[str] = frozenset(
-    {"canonical_generations", "financial_pit", "quality_log"}
+    {"canonical_generations", "financial_pit", "quality_log", "suspend"}
 )
 _CANONICAL_GENERATION_REASON = "canonical_content_change"
 _FINANCIAL_GENERATION_KEY = "__scope__"
@@ -1535,19 +1535,23 @@ class DataStore:
             return
 
         if spec.name == "suspend":
-            has_timing = any("suspend_timing" in pq.read_schema(path).names for path in files)
-            cols_sql = ", ".join(
-                "CAST(NULL AS VARCHAR) AS suspend_timing"
-                if col == "suspend_timing" and not has_timing
-                else col
-                for col in spec.columns
-            )
-            file_list_sql = ", ".join(f"'{_sql_quote_path(p)}'" for p in files)
-            con.execute(
-                f"CREATE OR REPLACE VIEW {spec.name} AS "
-                f"SELECT {cols_sql} FROM read_parquet([{file_list_sql}], "
-                f"hive_partitioning=false, union_by_name=true)"
-            )
+            try:
+                has_timing = any("suspend_timing" in pq.read_schema(path).names for path in files)
+                cols_sql = ", ".join(
+                    "CAST(NULL AS VARCHAR) AS suspend_timing"
+                    if col == "suspend_timing" and not has_timing
+                    else col
+                    for col in spec.columns
+                )
+                file_list_sql = ", ".join(f"'{_sql_quote_path(p)}'" for p in files)
+                con.execute(
+                    f"CREATE OR REPLACE VIEW {spec.name} AS "
+                    f"SELECT {cols_sql} FROM read_parquet([{file_list_sql}], "
+                    f"hive_partitioning=false, union_by_name=true)"
+                )
+            except (pa.ArrowException, duckdb.Error, OSError):
+                con.execute(f"DROP VIEW IF EXISTS {spec.name}")
+                raise
             return
 
         if spec.partitioned_by_year:
@@ -2750,9 +2754,9 @@ class DataStore:
             )
 
         if partitions_written:
-            if spec.name == "financial_pit":
+            if spec.name in _LAZY_VIEW_DATASETS:
                 # Defer full-table view binding/validation until explicit query/refresh.
-                self._invalidate_view("financial_pit")
+                self._invalidate_view(spec.name)
             else:
                 self.refresh_views([spec.name])
 
