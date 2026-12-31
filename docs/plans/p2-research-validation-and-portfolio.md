@@ -1,8 +1,7 @@
 # Phase 2 实施方案：Qlib 上游桥接、统计防坑与个人资金组合构建
 
 > 对应包：`src/qw/research/`、`src/qw/portfolio/`
-> 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §4–§5、[ADR-0002](../adr/0002-qlib-upstream-file-decoupling.md)、[ADR-0006](../adr/0006-financial-pit-and-qlib-binary-bridge.md)
-> 前置条件：完成[研究输入核验](README.md#2-phase-2-研究输入核验)。
+> 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §4–§5、[ADR-0002](../adr.md#adr-0002)
 
 ---
 
@@ -141,8 +140,7 @@ class SplitSpec(BaseModel):
 
 ### 2.4 原生 Qlib 上游模板（`research/templates/`）
 
-- `qlib_alpha158_lgb.yaml`：标准 Qlib Workflow 配置（`provider_uri` 指向已验收的快照，标签为开盘到开盘 `Ref($open, -(h+1)) / Ref($open, -1) - 1`，并明确写清避免 `Ref($close, 0)` 陷阱与按 `splits.py` 计算的安全 train/valid 日期）。
-- Qlib 训练数据集使用 `instruments="cn_tradable"`；若用 Qlib 自带的 `Exchange` 做对照回测，配置 `codes="all"`，避免持仓因退出候选池而被误判为停牌。
+- `qlib_alpha158_lgb.yaml`：标准 Qlib Workflow 配置（`provider_uri` 指向已导出的 Qlib 数据目录，标签为开盘到开盘 `Ref($open, -(h+1)) / Ref($open, -1) - 1`，并明确写清避免 `Ref($close, 0)` 陷阱与按 `splits.py` 计算的安全 train/valid 日期）。
 - `export_qlib_signals.py`：在独立 `.venv-qlib` 里运行，读取 Qlib Recorder 产出的 `pred.pkl`，转换代码（`SH600000 → XSHG:600000`）并写出符合 §2.1 契约的 `signals.parquet`。
 - `README.md`：说明上游训练流程与中性化分工——默认在下游用 `validate_signals` 与 `neutralize_signals` 做验证和信号去偏（不侵入 Qlib 二进制目录）；若诊断显示原始模型收益高度依赖小盘/行业 beta（残差 IC 塌陷），再按文档指引在独立 Qlib 脚本中读取本地 `industry_map.parquet` 与 `circ_mv` 对训练 Label 做行业+市值中性化重训。
 
@@ -219,7 +217,7 @@ class TopKConfig(BaseModel):
 
 | 任务卡 | 内容 | 依赖 | 可并行 |
 |---|---|---|---|
-| **T2.1** | 实现 `research/signals.py`（契约校验 + 可选横截面行业/市值中性化 + 时序 EMA 平滑）与 `research/splits.py`（Purged/Embargo 校验）+ 测试 | 研究输入核验 | 与 T2.3 并行 |
+| **T2.1** | 实现 `research/signals.py`（契约校验 + 可选横截面行业/市值中性化 + 时序 EMA 平滑）与 `research/splits.py`（Purged/Embargo 校验）+ 测试 | 上游数据验收 | 与 T2.3 并行 |
 | **T2.2** | 实现 `research/diagnostics.py`（IC/RankIC、HAC、剔除一字涨停/停牌的可交易 IC、行业/市值中性化残差 IC 与 Top-K 市值/换手率/板块/行业暴露诊断、分组、资金×5 元最低佣金敏感性）、CLI 与 `research/templates/`（原生 Qlib 配置、导出脚本与按需 Label 中性化指引）+ 测试 | T2.1 | 与 T2.4 并行 |
-| **T2.3** | 实现 `portfolio/builder.py`（规则化可交易 Top-K：停牌锁仓、缓冲带、行业/单票上限、可选最小流通市值门槛、个人资金整手可买性）+ 测试 | 研究输入核验 | 与 T2.1 并行 |
+| **T2.3** | 实现 `portfolio/builder.py`（规则化可交易 Top-K：停牌锁仓、缓冲带、行业/单票上限、可选最小流通市值门槛、个人资金整手可买性）+ 测试 | 上游数据验收 | 与 T2.1 并行 |
 | **T2.4** | 实现 `portfolio/position_diff.py`（先卖后买、精确费用防透支、整手/科创板/零股清仓）与 `portfolio/optimizer.py`（可选 CVXPY，含行业上限与可选市值暴露约束）+ CLI + 测试 | T2.3 | 与 T2.2 并行 |

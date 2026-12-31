@@ -1,7 +1,7 @@
 # Phase 3 实施方案：版本化 A 股规则库、未复权事件账本与原生日频回测
 
 > 对应包：`src/qw/backtest/`
-> 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §6、[`docs/adr/0004-native-backtest-drop-backtrader.md`](../adr/0004-native-backtest-drop-backtrader.md)
+> 配套架构：[`docs/quant-workspace.md`](../quant-workspace.md) §6、[ADR-0004](../adr.md#adr-0004)
 
 ---
 
@@ -186,7 +186,7 @@ dividend_tax_rate: "0.0"        # 税前口径
 
 | 任务卡 | 内容 | 依赖 | 可并行 |
 |---|---|---|---|
-| **T3.1** | 编写 `config/cn_market_rules.yaml`、实现 `backtest/rules.py` 与 `backtest/cost.py`（版本化规则匹配、科创板/主板整手、5 元最低佣金与 `ROUND_HALF_UP`）+ 单元测试 | Phase 1 | 与 T3.2 并行 |
-| **T3.2** | 实现 `backtest/ledger.py`（事件溯源、T+1 结转、股权登记/除权/到账、送转、会计恒等式强断言）+ 单元测试 | Phase 1 | 与 T3.1 并行 |
+| **T3.1** | 编写 `config/cn_market_rules.yaml`、实现 `backtest/rules.py` 与 `backtest/cost.py`（版本化规则匹配、科创板/主板整手、5 元最低佣金与 `ROUND_HALF_UP`）+ 单元测试 | 上游数据验收 | 与 T3.2 并行 |
+| **T3.2** | 实现 `backtest/ledger.py`（事件溯源、T+1 结转、股权登记/除权/到账、送转、会计恒等式强断言）+ 单元测试 | 上游数据验收 | 与 T3.1 并行 |
 | **T3.3** | 实现 `backtest/matcher.py`（无前视一字板/停牌/滑点/参与率）与 `backtest/engine.py`（4 步日循环），打通 Phase 2 `portfolio/position_diff.py` 复用同一 `rules`/`cost` | T3.1, T3.2, Phase 2 | 否 |
 | **T3.4** | 实现 `backtest/report.py`（绩效指标 + 无摩擦双轨瀑布差异归因）、CLI 与全部 5 场景黄金测试 / 未来扰动测试 / 5,000 股性能基准测试 | T3.3 | 否 |
