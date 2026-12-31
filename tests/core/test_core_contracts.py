@@ -364,8 +364,34 @@ def test_load_repo_sources_yaml_and_fallback_vs_missing_policy() -> None:
     assert cfg.datasets["suspend"].fallback == []
     assert cfg.datasets["suspend"].missing_policy == "infer_missing_bar"
     assert cfg.tushare.max_calls_per_min == 180
+    assert cfg.tushare.rate_limit_backoff_secs == (5.0, 20.0, 40.0)
     assert cfg.quality.spot_close_abs_tol_cny == 0.01
     assert not hasattr(cfg, "qmt_export")
+
+
+@pytest.mark.parametrize(
+    ("tushare_yaml", "expected"),
+    [
+        ("tushare: {retry_times: 2}", (5.0, 20.0, 40.0)),
+        ("tushare: {rate_limit_backoff_secs: [0, 3.5]}", (0.0, 3.5)),
+        ("tushare: {rate_limit_backoff_secs: []}", None),
+        ("tushare: {rate_limit_backoff_secs: [1, -0.5]}", None),
+        ("tushare: {rate_limit_backoff_secs: [.nan]}", None),
+        ("tushare: {rate_limit_backoff_secs: [.inf]}", None),
+    ],
+)
+def test_tushare_rate_limit_backoff_yaml(
+    tmp_path: Path, tushare_yaml: str, expected: tuple[float, ...] | None
+) -> None:
+    config_path = tmp_path / "sources.yaml"
+    config_path.write_text(f"datasets: {{}}\n{tushare_yaml}\n", encoding="utf-8")
+    if expected is None:
+        with pytest.raises(errors.QuantError) as exc_info:
+            load_sources_config(config_path)
+        assert exc_info.value.code == errors.CFG_INVALID
+        assert "rate_limit_backoff_secs" in str(exc_info.value.details)
+    else:
+        assert load_sources_config(config_path).tushare.rate_limit_backoff_secs == expected
 
 
 def test_load_repo_capabilities_yaml_template() -> None:

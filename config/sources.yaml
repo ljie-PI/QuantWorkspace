@@ -13,8 +13,9 @@ datasets:
   financial_pit: {primary: tushare, fallback: [], forbid_cross_source_mix: true}
 
 tushare:
-  max_calls_per_min: 180          # 保守限流，遇频控自动指数退避
+  max_calls_per_min: 180          # 保守限流
   retry_times: 3
+  rate_limit_backoff_secs: [5.0, 20.0, 40.0]  # 频控退避总计 65 秒；网络抖动仍用短指数退避
   batch_mode: by_trade_date       # 强制按交易日批量拉取
   financial_batch_mode: auto      # auto | vip | by_symbol（5000 积分自动 VIP 批量，2000 积分自动逐股）
 

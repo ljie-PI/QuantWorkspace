@@ -6,7 +6,7 @@ import logging
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -55,6 +55,9 @@ class TushareSourceConfig(BaseModel):
 
     max_calls_per_min: int = Field(default=180, gt=0)
     retry_times: int = Field(default=3, ge=0)
+    rate_limit_backoff_secs: tuple[Annotated[float, Field(ge=0, allow_inf_nan=False)], ...] = Field(
+        default=(5.0, 20.0, 40.0), min_length=1
+    )
     batch_mode: Literal["by_trade_date"] = "by_trade_date"
     financial_batch_mode: FinancialBatchMode = "auto"
 
