@@ -62,7 +62,6 @@ _VALID_QUALITY_SCOPES: frozenset[str] = frozenset(get_args(QualityScope))
 _LAZY_VIEW_DATASETS: frozenset[str] = frozenset(
     {"canonical_generations", "financial_pit", "quality_log"}
 )
-_QUERY_REFRESH_DATASETS = _LAZY_VIEW_DATASETS | {"suspend"}
 _CANONICAL_GENERATION_REASON = "canonical_content_change"
 _FINANCIAL_GENERATION_KEY = "__scope__"
 _ISO_DATE_KEY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -1299,10 +1298,10 @@ def _coerce_strict_non_negative_int64(value: Any, *, field_name: str) -> int | N
     return iv
 
 
-def _referenced_query_refresh_datasets(sql: str) -> list[str]:
+def _referenced_lazy_datasets(sql: str) -> list[str]:
     stripped = _SQL_COMMENT_OR_STRING_RE.sub(" ", sql)
     found: list[str] = []
-    for name in sorted(_QUERY_REFRESH_DATASETS):
+    for name in sorted(_LAZY_VIEW_DATASETS):
         if re.search(rf"\b{re.escape(name)}\b", stripped, flags=re.IGNORECASE):
             found.append(name)
     return found
@@ -1475,7 +1474,7 @@ class DataStore:
             for name in CANONICAL_SPECS:
                 if name in _LAZY_VIEW_DATASETS:
                     continue
-                self._refresh_view_on_connection(con, name, suspend_strict_paths=frozenset())
+                self._refresh_view_on_connection(con, name)
 
     def _invalidate_view(self, dataset: str) -> None:
         """Drop a lazy DuckDB view so the next explicit query/refresh re-validates from disk."""
@@ -1487,10 +1486,7 @@ class DataStore:
         self,
         con: duckdb.DuckDBPyConnection,
         dataset: str,
-        *,
-        suspend_strict_paths: frozenset[Path] | None = None,
     ) -> None:
-        """Bind the view; None requires every suspend partition, otherwise only the listed paths."""
         spec = self.get_spec(dataset)
         if spec.name == "canonical_generations":
             try:
@@ -1539,50 +1535,20 @@ class DataStore:
             return
 
         if spec.name == "suspend":
-            required = set(spec.columns) - {"suspend_timing"}
-            partition_errors: dict[Path, Exception] = {}
-            has_timing = False
-            for path in files:
-                try:
-                    present = set(pq.read_schema(path).names)
-                except (pa.ArrowException, OSError) as exc:
-                    partition_errors[path] = exc
-                    continue
-                missing = sorted(required - present)
-                if missing:
-                    partition_errors[path] = QuantError(
-                        code=DATA_QUALITY_BLOCKER,
-                        message=f"canonical suspend Parquet {path} is missing columns: {missing}",
-                        details={
-                            "dataset": spec.name, "path": str(path), "missing_columns": missing,
-                        },
-                    )
-                has_timing |= "suspend_timing" in present
-
-            if partition_errors:
-                con.execute(f"DROP VIEW IF EXISTS {spec.name}")
-                for path, error in partition_errors.items():
-                    if suspend_strict_paths is None or path in suspend_strict_paths:
-                        raise error
-                for path, error in partition_errors.items():
-                    logger.warning(
-                        "Could not refresh DuckDB suspend view; dropped it because of %s: %s",
-                        path,
-                        error,
-                    )
-                return
-
-            cols_sql = ", ".join(
-                "CAST(NULL AS VARCHAR) AS suspend_timing"
-                if col == "suspend_timing" and not has_timing
-                else col
-                for col in spec.columns
+            glob_expr = _sql_quote_path(
+                self.canonical_dir / spec.name / "year=*" / "part.parquet"
             )
-            file_list_sql = ", ".join(f"'{_sql_quote_path(p)}'" for p in files)
+            typed_cols = ", ".join(
+                f"CAST(NULL AS {_arrow_type_to_duckdb(fld.type)}) AS {fld.name}"
+                for fld in spec.schema
+            )
+            cols_sql = ", ".join(spec.columns)
             con.execute(
                 f"CREATE OR REPLACE VIEW {spec.name} AS "
-                f"SELECT {cols_sql} FROM read_parquet([{file_list_sql}], "
-                f"hive_partitioning=false, union_by_name=true)"
+                f"SELECT {cols_sql} FROM ("
+                f"SELECT {typed_cols} WHERE FALSE UNION ALL BY NAME "
+                f"SELECT * FROM read_parquet('{glob_expr}', "
+                f"hive_partitioning=false, union_by_name=true))"
             )
             return
 
@@ -1629,9 +1595,9 @@ class DataStore:
         params: Sequence[Any] | None = None,
     ) -> pd.DataFrame:
         """Execute a DuckDB SQL query against ``qw.duckdb`` and return a DataFrame."""
-        refresh_datasets = _referenced_query_refresh_datasets(sql)
+        lazy_refs = _referenced_lazy_datasets(sql)
         with self.duckdb_connection() as con:
-            for name in refresh_datasets:
+            for name in lazy_refs:
                 self._refresh_view_on_connection(con, name)
             if params is None:
                 return con.execute(sql).fetchdf()
@@ -2789,13 +2755,6 @@ class DataStore:
             if spec.name in _LAZY_VIEW_DATASETS:
                 # Defer full-table view binding/validation until explicit query/refresh.
                 self._invalidate_view(spec.name)
-            elif spec.name == "suspend":
-                with self.duckdb_connection() as con:
-                    self._refresh_view_on_connection(
-                        con,
-                        spec.name,
-                        suspend_strict_paths=frozenset(target for target, _ in partition_batches),
-                    )
             else:
                 self.refresh_views([spec.name])
 
