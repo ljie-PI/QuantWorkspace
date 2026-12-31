@@ -1,17 +1,17 @@
 # QuantWorkspace
 
-个人 A 股日频研究、回测与实盘的共同语言。日频 PIT 与财报 PIT 的时间轴定义见 [领域上下文](CONTEXT.md#2-领域词汇表glossary)。
+个人 A 股日频研究、回测与实盘的共同语言。日频与财报的时点口径见[领域上下文](CONTEXT.md#2-领域词汇表glossary)。
 
 ## Language
 
-**Data Readiness（数据就绪）**：
-数据在通过 **Quality Evidence** 检验后，能否安全交付给下游导出与消费的状态。
-_Avoid_: QA status, sync done
+**信号批次（`signals.parquet`）**：
+独立研究环境交付的证券评分集合，按决策日和稳定证券 ID 提供评分，并附模型版本与批次标识。
 
-**Quality Evidence（质量证据）**：
-针对特定数据范围、日期、质检规则及 **Canonical Generation** 的质检结论。
-_Avoid_: QA row, status string
+**账户快照（`AccountSnapshot`）**：
+某一时点的资金、持仓、T+1 可卖量、应收分红与净值；持仓包含已不在决策候选池中的证券。
 
-**Canonical Generation（规范写入代次）**：
-区分 **Quality Evidence** 所针对的规范数据版本的标识。实际内容变更会使受影响的旧版本证据失效；无法确认数据版本时可保守撤销就绪。
-_Avoid_: batch id, watermark, timestamp
+**目标仓位包（`TargetFilePackage`）**：
+主系统给唯一活跃券商通道的不可变目标仓位指令，具有独立批次标识、有效期和执行政策。
+
+**Kill Switch**：
+实盘异常时阻断下发新**目标仓位包**的保护状态，需人工排查并显式解除。

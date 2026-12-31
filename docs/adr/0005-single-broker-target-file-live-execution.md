@@ -1,6 +1,6 @@
 # ADR-0005: 收敛为单券商半自动目标仓位文件跟随（QMT 内置 / PTrade）
 
-- 状态：已采纳（2026-12-28）；2026-12-29 说明：Phase 1 QMT 行情采集已移除，但本 ADR 的 QMT/PTrade 目标文件实盘跟随设计保持不变；`.fin` 原子标志契约改由中性核心 `qw.core.atomic_package` 提供
+- 状态：已采纳（2026-12-28）
 - 承接：PR #35（`2ca9b88`）关于 QMT 内置策略与 PTrade 统一目标仓位文件跟随的通道收敛结论
 
 ## 背景
@@ -10,7 +10,7 @@
 ## 决策
 
 1. **统一单通道目标仓位文件跟随**：
-   - 主系统输出不可变 `TargetFilePackage`（含 `package_id`、`account_id`、`strategy_version`、`target_date`、`valid_from`/`valid_until`、`execution_policy`、`positions`、`cash_buffer_weight`、`content_sha256`），本地文件交换采用“临时文件 + `fsync` + `os.replace` + `.fin`”原子落盘；`.fin` 的 `FinMarker` Schema、sha256 校验与 `verify_fin_and_read_bytes` 语义由 `qw.core.atomic_package` 统一提供（不再引用历史 p1 §2.5 的 QMT 行情导出实现）。
+   - 主系统输出不可变 `TargetFilePackage`。目标包与券商快照都遵循 [`qw.core.atomic_package`](../../src/qw/core/atomic_package.py) 的 `.fin` 契约；业务字段与端内验收见 [Phase 4 规格](../plans/p4-paper-and-live-execution.md)。
    - 首期仅规划 **QMT 内置策略**（零第三方依赖薄脚本，仅用标准库 + `passorder`/`get_trade_detail_data`/`run_time`，不引入 `xtquant`）与 **PTrade**（沙箱薄脚本）两个通道，实盘启用其中**单一活跃通道**；miniQMT/`xtquant`、掘金、原生柜台 API、FIX 均不在本期范围。
 2. **个人实盘半自动守护工作流**：
    - 盘后自动拉数 → 质检 → 加载信号 → 生成目标仓位与预计调仓明细 → 推送消息通知（微信/钉钉/飞书 Webhook）；
