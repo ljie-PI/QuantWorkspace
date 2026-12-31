@@ -56,6 +56,14 @@ def _trade_date(value: Any) -> date:
         raise QuantError(CFG_INVALID, "invalid AKShare trade_date") from exc
 
 
+def _invalid_payload(endpoint: str, reason: str) -> QuantError:
+    return QuantError(
+        CFG_INVALID,
+        f"invalid AKShare table for {endpoint}: {reason}",
+        details={"upstream_payload_invalid": True},
+    )
+
+
 def _is_eastmoney_interruption(exc: Exception) -> bool:
     # Match the SDK and its optional transports without importing them.
     return 429 in (
@@ -185,7 +193,7 @@ class AKShareSource:
                     or not raw.columns.is_unique
                     or (len(raw.index) and not len(raw.columns))
                 ):
-                    raise QuantError(CFG_INVALID, f"invalid AKShare table for {endpoint}")
+                    raise _invalid_payload(endpoint, "expected a DataFrame with unique columns")
                 return raw
             except QuantError:
                 raise
@@ -319,14 +327,18 @@ class AKShareSource:
         return pd.DataFrame(rows, columns=TRADE_CAL_COLS)
 
     def fetch_market_spot_snapshot(self) -> pd.DataFrame:
-        raw = self._call_api("stock_zh_a_spot_em")
+        endpoint = "stock_zh_a_spot_em"
+        raw = self._call_api(endpoint)
+        if not raw.empty:
+            missing = {"代码", "最新价", "成交额"}.difference(raw.columns)
+            if missing:
+                raise _invalid_payload(endpoint, f"missing required columns {sorted(missing)}")
+            raw = raw.assign(
+                **{col: pd.to_numeric(raw[col], errors="coerce") for col in ("最新价", "成交额")}
+            )
         snap_date = self._today_fn()
         rows: list[dict[str, Any]] = []
         for instrument_id, rec in stock_rows(raw, self.name, "market_spot", "代码"):
-            close_val = to_optional_float(rec.get("最新价"))
-            if close_val is None:
-                continue
-
             open_val = to_optional_float(rec.get("今开"))
             high_val = to_optional_float(rec.get("最高"))
             low_val = to_optional_float(rec.get("最低"))
@@ -334,7 +346,12 @@ class AKShareSource:
             vol_lots = to_optional_float(rec.get("成交量")) or 0.0
             turnover = to_optional_float(rec.get("成交额"))
 
-            rec_date = parse_optional_date(first_present(rec, ("trade_date", "日期"))) or snap_date
+            rec_date = snap_date
+            if "trade_date" in rec or "日期" in rec:
+                try:
+                    rec_date = _trade_date(first_present(rec, ("trade_date", "日期")))
+                except QuantError as exc:
+                    raise _invalid_payload(endpoint, "invalid trade_date") from exc
             rows.append(
                 {
                     "trade_date": rec_date,
@@ -342,7 +359,7 @@ class AKShareSource:
                     "open": open_val,
                     "high": high_val,
                     "low": low_val,
-                    "close": close_val,
+                    "close": rec["最新价"],
                     "pre_close": pre_close_val,
                     "volume_shares": int(round(vol_lots * 100.0)),
                     "turnover_cny": turnover,
@@ -454,6 +471,7 @@ class AKShareSource:
             return spot
         filtered = (
             spot.loc[spot["trade_date"] == trade_date]
+            .dropna(subset=["close"])
             .drop_duplicates(subset=["instrument_id"], keep="last")
             .dropna(subset=["open", "high", "low", "close", "turnover_cny"])
         )

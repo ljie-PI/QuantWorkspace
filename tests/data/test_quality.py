@@ -5,12 +5,14 @@ from __future__ import annotations
 import math
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from qw.__main__ import main
 from qw.core.config import DatasetRouteConfig, SourcesConfig, load_sources_config
 from qw.core.errors import (
     CFG_INVALID,
@@ -19,6 +21,7 @@ from qw.core.errors import (
     SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
     SOURCE_UNSUPPORTED,
+    ErrorCode,
     QuantError,
 )
 from qw.core.models import EndpointCapability
@@ -31,6 +34,7 @@ from qw.data.quality import (
     run_layer2,
     run_layer3,
 )
+from qw.data.sources.akshare import AKShareSource
 from qw.data.sources.base import DataSource
 from qw.data.store import CANONICAL_SPECS, DataStore
 
@@ -1330,8 +1334,9 @@ class TestLayer2SpotReconciliation:
         assert len(logs) == 1
         assert logs[0].status == "warning"
 
-    def test_data_quality_blocker_propagates_without_silent_fallback(
-        self, tmp_path: Path
+    @pytest.mark.parametrize("code", [DATA_QUALITY_BLOCKER, CFG_INVALID])
+    def test_non_source_errors_propagate_without_silent_fallback(
+        self, tmp_path: Path, code: ErrorCode
     ) -> None:
         store = DataStore(tmp_path)
         sources_cfg = _sources_config_with_routes(
@@ -1343,7 +1348,7 @@ class TestLayer2SpotReconciliation:
 
         tampered = _FakeVerifySource(
             "fake_primary",
-            spot_error=QuantError(code=DATA_QUALITY_BLOCKER, message="sha256 mismatch"),
+            spot_error=QuantError(code=code, message="local integrity or configuration error"),
         )
         secondary_src = _FakeVerifySource(
             "fake_secondary", spot_df=canonical_df.assign(source="fake_secondary")
@@ -1357,7 +1362,7 @@ class TestLayer2SpotReconciliation:
                 sources_config=sources_cfg,
                 now_fn=lambda: datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ),
             )
-        assert exc_info.value.code == DATA_QUALITY_BLOCKER
+        assert exc_info.value.code == code
         assert tampered.spot_calls == 1
         assert secondary_src.spot_calls == 0
 
@@ -1366,8 +1371,6 @@ class TestLayer2SpotReconciliation:
         [
             ("empty", "empty snapshot"),
             ("missing", "trade_date, turnover_cny"),
-            ("duplicate", "duplicate (trade_date, instrument_id)"),
-            ("nonfinite", "invalid close"),
             ("invalid_date", "invalid trade_date"),
         ],
     )
@@ -1383,11 +1386,6 @@ class TestLayer2SpotReconciliation:
         snapshot = {
             "empty": canonical_df.iloc[:0],
             "missing": canonical_df[["instrument_id", "close"]],
-            "duplicate": pd.concat(
-                [canonical_df, canonical_df.iloc[:1].assign(instrument_id="600000.SH")],
-                ignore_index=True,
-            ),
-            "nonfinite": canonical_df.assign(close=[10, 10, float("inf")]),
             "invalid_date": canonical_df.assign(trade_date=[td, td, "invalid"]),
         }[damage]
         report = run_layer2(
@@ -1402,6 +1400,156 @@ class TestLayer2SpotReconciliation:
         (check,) = report.checks
         assert check.check_id == "layer2_snapshot_invalid"
         assert reason in check.message
+
+    @pytest.mark.parametrize("damage", ["duplicate", "missing_turnover", "invalid_close"])
+    def test_bad_rows_do_not_hide_valid_mismatches(self, tmp_path: Path, damage: str) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        canonical = _make_clean_daily_rows(td, count=20)
+        store.write_canonical("daily", canonical)
+        snapshot = canonical.head(16).copy()
+        snapshot.loc[0, "close"] += 0.02
+        expected_fields = ["close"]
+        if damage == "duplicate":
+            # One duplicate is deliberately another failing price; neither copy is comparable.
+            dup = snapshot.iloc[[1]].assign(instrument_id="600001.SH", close=99.0)
+            snapshot = pd.concat([snapshot, dup], ignore_index=True)
+        elif damage == "missing_turnover":
+            snapshot.loc[0, "turnover_cny"] = float("nan")
+        else:
+            snapshot.loc[0, "close"] = 0.0
+            snapshot.loc[0, "turnover_cny"] *= 2
+            expected_fields = ["turnover_cny"]
+
+        kwargs = {
+            "sources": {"akshare": _FakeVerifySource("akshare", spot_df=snapshot)},
+            "now_fn": lambda: datetime(2026, 7, 6, 15, 35, tzinfo=SHANGHAI_TZ),
+        }
+        report = run_layer2(store, td, **kwargs)
+        assert (report.status, report.verified) == ("blocked", False)
+        checks = {c.check_id: c for c in report.checks}
+        assert checks["layer2_snapshot_invalid_rows"].severity == "warning"
+        assert checks["layer2_snapshot_invalid_rows"].affected_count == (
+            2 if damage == "duplicate" else 1
+        )
+        assert checks["layer2_snapshot_incomplete"].details == {
+            "matched_count": 15,
+            "canonical_count": 20,
+            "coverage_ratio": 0.75,
+        }
+        with pytest.raises(QuantError) as exc_info:
+            run_layer2(store, td, raise_on_mismatch=True, **kwargs)
+        assert exc_info.value.code == DATA_SPOT_MISMATCH
+        diff = pd.read_csv(exc_info.value.details["report_uri"])
+        assert diff["instrument_id"].tolist() == ["XSHG:600000"]
+        assert diff["mismatch_fields"].tolist() == expected_fields
+
+    def test_akshare_snapshot_duplicate_is_detected_even_with_missing_close(
+        self, tmp_path: Path
+    ) -> None:
+        td = date(2026, 7, 6)
+        store = DataStore(tmp_path)
+        canonical = _make_clean_daily_rows(td, count=10)
+        store.write_canonical("daily", canonical)
+        raw = canonical[["instrument_id", "close", "turnover_cny"]].rename(
+            columns={"instrument_id": "代码", "close": "最新价", "turnover_cny": "成交额"}
+        )
+        raw = pd.concat([raw, raw.iloc[[0]].assign(最新价=float("nan"))], ignore_index=True)
+        source = AKShareSource(
+            client=SimpleNamespace(stock_zh_a_spot_em=lambda: raw), today_fn=lambda: td
+        )
+        report = run_layer2(
+            store,
+            td,
+            sources={"akshare": source},
+            now_fn=lambda: datetime(2026, 7, 6, 15, 35, tzinfo=SHANGHAI_TZ),
+        )
+        assert (report.status, report.verified) == ("warning", False)
+        invalid = next(c for c in report.checks if c.check_id == "layer2_snapshot_invalid_rows")
+        assert invalid.affected_count == 2
+        assert "duplicate keys" in invalid.message
+        assert not any(c.check_id == "layer2_snapshot_incomplete" for c in report.checks)
+
+    @pytest.mark.parametrize("same_source_count", [20, 4, 3])
+    def test_layer2_excludes_same_source_from_independent_coverage(
+        self, tmp_path: Path, same_source_count: int
+    ) -> None:
+        store = DataStore(tmp_path)
+        td = date(2026, 7, 6)
+        canonical = _make_clean_daily_rows(td, count=20)
+        canonical.loc[: same_source_count - 1, "source"] = "akshare"
+        store.write_canonical("daily", canonical)
+        snapshot = canonical.copy()
+        snapshot.loc[0, "close"] += 1.0  # Self-comparison must not trigger a mismatch.
+        report = run_layer2(
+            store,
+            td,
+            sources={"akshare": _FakeVerifySource("akshare", spot_df=snapshot)},
+            now_fn=lambda: datetime(2026, 7, 6, 15, 35, tzinfo=SHANGHAI_TZ),
+        )
+        assert report.status == "warning"
+        assert report.verified is (same_source_count == 3)
+        checks = {c.check_id: c for c in report.checks}
+        assert checks["layer2_same_source_fallback"].details == {
+            "same_source_count": same_source_count
+        }
+        if same_source_count != 3:
+            assert checks["layer2_snapshot_incomplete"].details == {
+                "matched_count": 20 - same_source_count,
+                "canonical_count": 20,
+                "coverage_ratio": (20 - same_source_count) / 20,
+            }
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            pd.DataFrame({"代码": ["600000"], "最新价": [10.0]}),
+            pd.DataFrame([["600000", 10.0, 1000.0]], columns=["代码", "最新价", "最新价"]),
+            pd.DataFrame({"代码": ["600000"], "最新价": [10.0], "成交额": [1000], "日期": ["bad"]}),
+            {"not": "a table"},
+        ],
+    )
+    def test_akshare_malformed_snapshot_warns_in_cli_but_fails_closed_for_daily(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        raw: object,
+    ) -> None:
+        td = date(2026, 7, 6)
+        store = DataStore(tmp_path / "data")
+        store.write_canonical("daily", _make_clean_daily_rows(td))
+        now = datetime(2026, 7, 6, 15, 35, tzinfo=SHANGHAI_TZ)
+        source = AKShareSource(
+            client=SimpleNamespace(stock_zh_a_spot_em=lambda: raw), today_fn=lambda: td
+        )
+        with pytest.raises(QuantError) as exc_info:
+            source.fetch_daily_by_date(td)
+        assert exc_info.value.code == CFG_INVALID
+
+        sources = {"akshare": source}
+        report = run_layer2(store, td, sources=sources, now_fn=lambda: now)
+        assert (report.status, report.verified) == ("warning", False)
+        assert [c.check_id for c in report.checks] == ["layer2_snapshot_invalid"]
+
+        monkeypatch.setenv("QUANT_RUNS_DIR", str(tmp_path / "runs"))
+        args = [
+            "data",
+            "check",
+            "--data-dir",
+            str(store.root),
+            "--date",
+            td.isoformat(),
+            "--layer",
+            "2",
+        ]
+        rc = main(
+            args,
+            source_factory=lambda _cfg, _paths: sources,
+            now_fn=lambda: now,
+        )
+        assert rc == 0
+        assert "status=warning" in capsys.readouterr().out
 
     @pytest.mark.parametrize("matched_count", [0, 10, 16, 17, 18])
     def test_layer2_snapshot_coverage_uses_all_canonical_instruments(

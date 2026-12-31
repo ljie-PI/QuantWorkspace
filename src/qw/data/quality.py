@@ -332,7 +332,7 @@ def _normalize_df_instrument_ids(
 
 
 def _validate_layer2_snapshot(
-    snapshot: pd.DataFrame, trade_date: date, provider_name: str
+    snapshot: pd.DataFrame, trade_date: date
 ) -> tuple[pd.DataFrame | None, str]:
     if not isinstance(snapshot, pd.DataFrame):
         return None, "snapshot is not a table"
@@ -350,12 +350,6 @@ def _validate_layer2_snapshot(
     working = snapshot.loc[dates == trade_date, list(_LAYER2_SNAPSHOT_COLUMNS)]
     if working.empty:
         return None, f"no snapshot rows for {trade_date.isoformat()}"
-    working, dropped = _normalize_df_instrument_ids(working, provider_name=provider_name)
-    if dropped or working["instrument_id"].duplicated().any():
-        return None, "invalid or duplicate (trade_date, instrument_id) snapshot keys"
-    for column in ("close", "turnover_cny"):
-        if working[column].map(_to_finite_float).isna().any():
-            return None, f"invalid {column} in snapshot"
     return working, ""
 
 
@@ -1837,13 +1831,18 @@ class DataQualityChecker:
                 try:
                     snap_df = adapter.fetch_market_spot_snapshot()
                 except QuantError as exc:
-                    if exc.code not in _FALLBACK_ELIGIBLE_ERROR_CODES:
+                    if (
+                        exc.code == CFG_INVALID
+                        and exc.details.get("upstream_payload_invalid") is True
+                    ):
+                        check_id = "layer2_snapshot_invalid"
+                    elif exc.code not in _FALLBACK_ELIGIBLE_ERROR_CODES:
                         raise
                     reason = f"[{exc.code}] {exc.message}"
                 except (ConnectionError, TimeoutError) as exc:
                     reason = f"{type(exc).__name__}: {exc}"
                 else:
-                    working, reason = _validate_layer2_snapshot(snap_df, trade_date, provider_name)
+                    working, reason = _validate_layer2_snapshot(snap_df, trade_date)
                     if working is not None:
                         return provider_name, working, issues
                     check_id = "layer2_snapshot_invalid"
@@ -1928,17 +1927,70 @@ class DataQualityChecker:
             )
         )
 
-        merged = canonical_df.merge(
+        spot_df, dropped = _normalize_df_instrument_ids(spot_df, provider_name=verify_source)
+        duplicate = spot_df["instrument_id"].duplicated(keep=False)
+        spot_df = spot_df.loc[~duplicate].copy()
+        close = spot_df["close"].map(_to_finite_float).astype(float)
+        turnover = spot_df["turnover_cny"].map(_to_finite_float).astype(float)
+        spot_df["close"] = close.where(close > 0)
+        spot_df["turnover_cny"] = turnover.where(turnover >= 0)
+        invalid_metrics = spot_df[["close", "turnover_cny"]].isna().any(axis=1)
+        invalid_count = dropped + int(duplicate.sum()) + int(invalid_metrics.sum())
+        if invalid_count:
+            message = (
+                f"{verify_source} snapshot has {dropped} invalid instrument IDs, "
+                f"{duplicate.sum()} rows with duplicate keys, and "
+                f"{invalid_metrics.sum()} rows with invalid close or turnover_cny; "
+                "comparing remaining valid metrics"
+            )
+            logger.warning("layer2_snapshot_invalid_rows: %s", message)
+            checks.append(
+                QualityCheckItem(
+                    check_id="layer2_snapshot_invalid_rows",
+                    layer="layer2",
+                    severity="warning",
+                    message=message,
+                    affected_count=invalid_count,
+                )
+            )
+
+        same_source = canonical_df["source"] == verify_source
+        same_source_count = int(same_source.sum())
+        if same_source_count:
+            check_id = "layer2_same_source_fallback"
+            message = (
+                f"excluded {same_source_count} canonical rows from {verify_source} "
+                "from independent verification"
+            )
+            logger.warning(
+                "%s: %s",
+                check_id,
+                message,
+                extra={"check_id": check_id, "same_source_count": same_source_count},
+            )
+            checks.append(
+                QualityCheckItem(
+                    check_id=check_id,
+                    layer="layer2",
+                    severity="warning",
+                    message=message,
+                    affected_count=same_source_count,
+                    details={"same_source_count": same_source_count},
+                )
+            )
+        independent = canonical_df.loc[~same_source]
+        merged = independent.merge(
             spot_df[["instrument_id", "close", "turnover_cny"]],
             on="instrument_id",
             how="inner",
             suffixes=("_canonical", "_spot"),
         ).sort_values("instrument_id", kind="mergesort")
 
-        matched_count, canonical_count = len(merged), len(canonical_df)
+        matched_count = int(merged[["close_spot", "turnover_cny_spot"]].notna().all(axis=1).sum())
+        canonical_count = len(canonical_df)
         coverage_ratio = matched_count / canonical_count
-        verified = coverage_ratio >= _LAYER2_MIN_COVERAGE
-        if not verified:
+        sufficient_coverage = coverage_ratio >= _LAYER2_MIN_COVERAGE
+        if not sufficient_coverage:
             details: dict[str, int | float] = {
                 "matched_count": matched_count,
                 "canonical_count": canonical_count,
@@ -1976,6 +2028,7 @@ class DataQualityChecker:
         turn_abs_tol = self.thresholds.spot_turnover_abs_tol_cny
 
         diff_rows: list[dict[str, Any]] = []
+        close_count = turnover_count = 0
         close_mismatch_count = 0
         turnover_mismatch_count = 0
 
@@ -1990,18 +2043,17 @@ class DataQualityChecker:
 
             close_abs_diff: float | None = None
             if canonical_close is not None and spot_close is not None:
+                close_count += 1
                 diff_close = abs(canonical_close - spot_close)
                 close_abs_diff = diff_close
                 if diff_close > close_tol + _FLOAT_ABS_EPS:
                     mismatch_fields.append("close")
                     close_mismatch_count += 1
-            else:
-                mismatch_fields.append("close")
-                close_mismatch_count += 1
 
             turn_abs_diff: float | None = None
             turn_rel_diff: float | None = None
             if canonical_turnover is not None and spot_turnover is not None:
+                turnover_count += 1
                 diff_turn = abs(canonical_turnover - spot_turnover)
                 denom = max(abs(canonical_turnover), abs(spot_turnover))
                 rel_turn = (diff_turn / denom) if denom > 0.0 else 0.0
@@ -2012,9 +2064,6 @@ class DataQualityChecker:
                 if exceeds_rel and exceeds_abs:
                     mismatch_fields.append("turnover_cny")
                     turnover_mismatch_count += 1
-            else:
-                mismatch_fields.append("turnover_cny")
-                turnover_mismatch_count += 1
 
             if mismatch_fields:
                 diff_rows.append(
@@ -2061,14 +2110,14 @@ class DataQualityChecker:
                     sample_uri=report_uri,
                 )
             )
-        else:
+        elif close_count:
             checks.append(
                 QualityCheckItem(
                     check_id="layer2_spot_close_mismatch",
                     layer="layer2",
                     severity="pass",
                     message=(
-                        f"all {len(merged)} overlapping instruments matched raw close "
+                        f"all {close_count} comparable instruments matched raw close "
                         f"within {close_tol:.4f} CNY vs {verify_source}"
                     ),
                     affected_count=0,
@@ -2090,14 +2139,14 @@ class DataQualityChecker:
                     sample_uri=report_uri,
                 )
             )
-        else:
+        elif turnover_count:
             checks.append(
                 QualityCheckItem(
                     check_id="layer2_spot_turnover_mismatch",
                     layer="layer2",
                     severity="pass",
                     message=(
-                        f"all {len(merged)} overlapping instruments matched turnover_cny "
+                        f"all {turnover_count} comparable instruments matched turnover_cny "
                         f"within tolerance vs {verify_source}"
                     ),
                     affected_count=0,
@@ -2110,7 +2159,7 @@ class DataQualityChecker:
             checks=checks,
             report_uri=report_uri,
             persist_log=persist_log,
-            verified=verified,
+            verified=sufficient_coverage and not invalid_count,
         )
 
         if raise_on_mismatch and diff_rows:

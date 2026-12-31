@@ -1181,7 +1181,7 @@ def test_akshare_spot_uses_same_rules_for_bare_and_mic_codes(
 
     client = FakeAKShareClient()
     codes = ["302132", "302132.SZ", "004000", "004000.SZ", "302132.SH", "309800", "201872.SZ"]
-    raw = pd.DataFrame({"代码": codes, "最新价": list(range(1, len(codes) + 1))})
+    raw = pd.DataFrame({"代码": codes, "最新价": list(range(1, len(codes) + 1)), "成交额": 100.0})
     monkeypatch.setattr(client, "stock_zh_a_spot_em", lambda: raw)
     source = AKShareSource(client=client)
     snapshot = source.fetch_market_spot_snapshot()
@@ -1232,7 +1232,7 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
     assert isinstance(source, DataSource)
     assert source.name == "akshare"
 
-    # 1. Full-market post-close spot snapshot (1 call, lots x100, CNY turnover, skips B/NaN)
+    # 1. Full-market post-close spot snapshot (lots x100, skips B shares, preserves missing prices)
     spot_df = source.fetch_market_spot_snapshot()
     assert list(spot_df.columns) == [
         "trade_date",
@@ -1246,7 +1246,13 @@ def test_akshare_spot_hist_dividends_calendar_index_and_industry() -> None:
         "turnover_cny",
         "source",
     ]
-    assert set(spot_df["instrument_id"]) == {"XSHG:600000", "XSHE:000001", "XBSE:430047"}
+    assert set(spot_df["instrument_id"]) == {
+        "XSHG:600000",
+        "XSHE:000001",
+        "XBSE:430047",
+        "XSHG:600111",
+    }
+    assert spot_df.loc[spot_df["instrument_id"] == "XSHG:600111", "close"].isna().all()
     s0 = spot_df.loc[spot_df["instrument_id"] == "XSHG:600000"].iloc[0]
     assert s0["trade_date"] == date(2026, 7, 6)
     assert s0["close"] == pytest.approx(10.2)
