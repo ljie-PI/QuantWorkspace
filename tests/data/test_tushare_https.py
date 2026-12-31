@@ -11,7 +11,13 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 from qw.__main__ import main
-from qw.core.errors import CFG_INVALID, SOURCE_AUTH_FAILED, SOURCE_RATE_LIMITED, QuantError
+from qw.core.errors import (
+    CFG_INVALID,
+    SOURCE_AUTH_FAILED,
+    SOURCE_RATE_LIMITED,
+    SOURCE_UNSUPPORTED,
+    QuantError,
+)
 from qw.data.sources import tushare
 from qw.data.sources.tushare import TushareSource
 from qw.data.store import DataStore
@@ -75,6 +81,45 @@ def test_official_https_request_and_dataframe_shape(
         "fields": "exchange,cal_date,is_open",
     }
     conn.close.assert_called_once()
+
+
+def test_https_pagination_uses_actual_page_length_and_stops_at_explicit_end(
+    fake_https: tuple[Mock, Mock],
+) -> None:
+    _, conn = fake_https
+    fields = ["ts_code", "trade_date", "adj_factor"]
+    rows = [[f"{code}.SH", "20260706", 1.0] for code in range(600000, 600005)]
+    conn.getresponse.side_effect = [
+        _reply({"code": 0, "data": {"fields": fields, "items": rows[:2], "has_more": True}}),
+        _reply({"code": 0, "data": {"fields": fields, "items": rows[2:], "has_more": False}}),
+    ]
+
+    df = TushareSource(token=_SECRET, daily_page_size=3).fetch_adj_factor_by_date(_DAY)
+
+    assert df["instrument_id"].tolist() == [f"XSHG:{code}" for code in range(600000, 600005)]
+    assert [json.loads(call.kwargs["body"])["params"] for call in conn.request.call_args_list] == [
+        {"limit": 3, "offset": 0, "trade_date": "20260706"},
+        {"limit": 3, "offset": 2, "trade_date": "20260706"},
+    ]
+
+
+@pytest.mark.parametrize("has_more", [True, "true"])
+def test_https_pagination_handles_empty_page_with_has_more(
+    fake_https: tuple[Mock, Mock], has_more: bool | str
+) -> None:
+    _, conn = fake_https
+    conn.getresponse.return_value = _reply(
+        {"code": 0, "data": {"fields": ["ts_code"], "items": [], "has_more": has_more}}
+    )
+    source = TushareSource(token=_SECRET)
+    if has_more is True:
+        with pytest.raises(QuantError) as exc:
+            source.fetch_adj_factor_by_date(_DAY)
+        assert exc.value.code == SOURCE_UNSUPPORTED
+        assert exc.value.details["reason"] == "pagination_no_progress"
+    else:
+        assert source.fetch_adj_factor_by_date(_DAY).empty
+    conn.request.assert_called_once()
 
 
 def test_redirect_does_not_read_body_or_send_second_request(fake_https: tuple[Mock, Mock]) -> None:

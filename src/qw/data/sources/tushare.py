@@ -116,6 +116,7 @@ _DIVIDEND_FIELDS = (
     "ts_code,end_date,ann_date,div_proc,stk_div,stk_bo_rate,stk_co_rate,"
     "cash_div,cash_div_tax,record_date,ex_date,pay_date,div_listdate"
 )
+_HAS_MORE_ATTR = "tushare_has_more"
 
 _FINANCIAL_PAGE_SIZE = 100
 _STANDARD_QUARTER_ENDS: frozenset[tuple[int, int]] = frozenset(
@@ -339,9 +340,12 @@ class _TushareHttpsClient:
         ):
             raise _TushareTableError("Tushare returned invalid fields or items")
         try:
-            return pd.DataFrame(rows, columns=columns)
+            frame = pd.DataFrame(rows, columns=columns)
         except (ValueError, TypeError, OverflowError):
             raise _TushareTableError("Tushare returned invalid tabular data") from None
+        if isinstance(has_more := data.get("has_more"), bool):
+            frame.attrs[_HAS_MORE_ATTR] = has_more
+        return frame
 
 
 def _validate_fields[**P, T](
@@ -427,6 +431,39 @@ def _pages_equal(left: pd.DataFrame, right: pd.DataFrame) -> bool:
         _series_values_equal(left.iloc[:, li], right.iloc[:, ri])
         for li, ri in zip(left_order, right_order, strict=True)
     )
+
+
+def _dedupe_market_rows(
+    rows: list[dict[str, Any]], *, endpoint: str, identity_column: str
+) -> list[dict[str, Any]]:
+    by_key: dict[tuple[date, str], dict[str, Any]] = {}
+    for row in rows:
+        key = (row["trade_date"], row[identity_column])
+        retained = by_key.setdefault(key, row)
+        if retained is row:
+            continue
+        for field, value in row.items():
+            if field in ("trade_date", identity_column, "source"):
+                continue
+            if value is None or not math.isfinite(value):
+                continue
+            previous = retained[field]
+            if previous is None or not math.isfinite(previous):
+                retained[field] = value
+            elif value != previous:
+                raise QuantError(
+                    DATA_QUALITY_BLOCKER,
+                    f"conflicting Tushare {endpoint} values for the same business key",
+                    details={
+                        "provider": "tushare",
+                        "endpoint": endpoint,
+                        "trade_date": key[0].isoformat(),
+                        identity_column: key[1],
+                        "field": field,
+                        "values": sorted((previous, value)),
+                    },
+                )
+    return list(by_key.values())
 
 
 def _parse_financial_date(val: Any) -> date | None:
@@ -522,6 +559,9 @@ class TushareSource:
         dividend_page_size: int = 2000,
         namechange_page_size: int = 5000,
         industry_page_size: int = 2000,
+        stk_limit_page_size: int = 5000,
+        daily_page_size: int = 5000,
+        index_daily_page_size: int = 5000,
         max_pages: int = 200,
         backoff_base_sec: float = 1.0,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -566,6 +606,9 @@ class TushareSource:
             ("dividend_page_size", dividend_page_size),
             ("namechange_page_size", namechange_page_size),
             ("industry_page_size", industry_page_size),
+            ("stk_limit_page_size", stk_limit_page_size),
+            ("daily_page_size", daily_page_size),
+            ("index_daily_page_size", index_daily_page_size),
         ):
             if size <= 0:
                 raise QuantError(
@@ -582,6 +625,9 @@ class TushareSource:
         self.dividend_page_size: int = dividend_page_size
         self.namechange_page_size: int = namechange_page_size
         self.industry_page_size: int = industry_page_size
+        self.stk_limit_page_size: int = stk_limit_page_size
+        self.daily_page_size: int = daily_page_size
+        self.index_daily_page_size: int = index_daily_page_size
         self.max_pages: int = max_pages
         self._backoff_base_sec: float = backoff_base_sec
         self._sleep_fn = sleep_fn
@@ -782,6 +828,7 @@ class TushareSource:
         *,
         page_size: int,
         required_columns: Sequence[str] = (),
+        stock: bool = True,
         **kwargs: Any,
     ) -> pd.DataFrame:
         if page_size <= 0:
@@ -800,11 +847,12 @@ class TushareSource:
         prev_page: pd.DataFrame | None = None
         pages: list[pd.DataFrame] = []
         while True:
-            page = self._call_api(endpoint, stock=True, limit=page_size, offset=offset, **kwargs)
+            page = self._call_api(endpoint, stock=stock, limit=page_size, offset=offset, **kwargs)
             page_num += 1
-            if not page.empty:
+            page_length = len(page)
+            if page_length:
                 require_columns(page, self.name, endpoint, required_columns)
-            if prev_page is not None and not page.empty and _pages_equal(page, prev_page):
+            if prev_page is not None and page_length and _pages_equal(page, prev_page):
                 raise QuantError(
                     code=SOURCE_UNSUPPORTED,
                     message=(
@@ -819,11 +867,26 @@ class TushareSource:
                         pages_fetched=page_num,
                     ),
                 )
-            if not page.empty:
+            if page_length:
                 pages.append(page)
             prev_page = page
-            if len(page) < page_size:
+            has_more = page.attrs.get(_HAS_MORE_ATTR)
+            if has_more is False or (has_more is not True and page_length < page_size):
                 break
+            if not page_length:
+                raise QuantError(
+                    code=SOURCE_UNSUPPORTED,
+                    message=(
+                        f"tushare pagination on {endpoint} advertised more rows on an empty page"
+                    ),
+                    details=self._pagination_error_details(
+                        endpoint=endpoint,
+                        reason="pagination_no_progress",
+                        page_size=page_size,
+                        offset=offset,
+                        pages_fetched=page_num,
+                    ),
+                )
             if page_num >= self.max_pages:
                 raise QuantError(
                     code=SOURCE_UNSUPPORTED,
@@ -839,7 +902,7 @@ class TushareSource:
                         pages_fetched=page_num,
                     ),
                 )
-            offset += page_size
+            offset += page_length
         if not pages:
             return pd.DataFrame()
         return pd.concat(pages, ignore_index=True)
@@ -965,15 +1028,20 @@ class TushareSource:
 
     @_validate_fields
     def fetch_daily_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api("daily", stock=True, trade_date=fmt_date(trade_date))
+        raw = self._fetch_paginated(
+            "daily",
+            page_size=self.daily_page_size,
+            required_columns=("ts_code", "trade_date", "open", "high", "low", "close"),
+            trade_date=fmt_date(trade_date),
+        )
         if raw.empty:
             return pd.DataFrame(columns=DAILY_COLS)
 
         rows: list[dict[str, Any]] = []
         for instrument_id, rec in stock_rows(raw, self.name, "daily", "ts_code"):
             td = parse_required_date(rec.get("trade_date"), field="trade_date")
-            vol_lots = to_optional_float(rec.get("vol")) or 0.0
-            amount_k = to_optional_float(rec.get("amount")) or 0.0
+            vol_lots = to_optional_float(rec.get("vol"))
+            amount_k = to_optional_float(rec.get("amount"))
             rows.append(
                 {
                     "trade_date": td,
@@ -983,11 +1051,15 @@ class TushareSource:
                     "low": float(rec["low"]),
                     "close": float(rec["close"]),
                     "pre_close": to_optional_float(rec.get("pre_close")),
-                    "volume_shares": int(round(vol_lots * 100.0)),
-                    "turnover_cny": amount_k * 1000.0,
+                    "volume_shares": vol_lots * 100.0 if vol_lots is not None else None,
+                    "turnover_cny": amount_k * 1000.0 if amount_k is not None else None,
                     "source": self.name,
                 }
             )
+        rows = _dedupe_market_rows(rows, endpoint="daily", identity_column="instrument_id")
+        for row in rows:
+            row["volume_shares"] = round(row["volume_shares"] or 0.0)
+            row["turnover_cny"] = row["turnover_cny"] or 0.0
         df = pd.DataFrame(rows, columns=DAILY_COLS)
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
@@ -995,7 +1067,12 @@ class TushareSource:
 
     @_validate_fields
     def fetch_adj_factor_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api("adj_factor", stock=True, trade_date=fmt_date(trade_date))
+        raw = self._fetch_paginated(
+            "adj_factor",
+            page_size=self.daily_page_size,
+            required_columns=("ts_code", "trade_date", "adj_factor"),
+            trade_date=fmt_date(trade_date),
+        )
         if raw.empty:
             return pd.DataFrame(columns=ADJ_FACTOR_COLS)
 
@@ -1009,6 +1086,7 @@ class TushareSource:
                     "source": self.name,
                 }
             )
+        rows = _dedupe_market_rows(rows, endpoint="adj_factor", identity_column="instrument_id")
         df = pd.DataFrame(rows, columns=ADJ_FACTOR_COLS)
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
@@ -1016,9 +1094,10 @@ class TushareSource:
 
     @_validate_fields
     def fetch_daily_basic_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api(
+        raw = self._fetch_paginated(
             "daily_basic",
-            stock=True,
+            page_size=self.daily_page_size,
+            required_columns=("ts_code", "trade_date"),
             trade_date=fmt_date(trade_date),
             fields=_DAILY_BASIC_FIELDS,
         )
@@ -1042,6 +1121,7 @@ class TushareSource:
                     "source": self.name,
                 }
             )
+        rows = _dedupe_market_rows(rows, endpoint="daily_basic", identity_column="instrument_id")
         df = pd.DataFrame(rows, columns=DAILY_BASIC_COLS)
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
@@ -1049,7 +1129,12 @@ class TushareSource:
 
     @_validate_fields
     def fetch_stk_limit_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api("stk_limit", stock=True, trade_date=fmt_date(trade_date))
+        raw = self._fetch_paginated(
+            "stk_limit",
+            page_size=self.stk_limit_page_size,
+            required_columns=("ts_code", "trade_date", "up_limit", "down_limit"),
+            trade_date=fmt_date(trade_date),
+        )
         if raw.empty:
             return pd.DataFrame(columns=STK_LIMIT_COLS)
 
@@ -1064,6 +1149,7 @@ class TushareSource:
                     "source": self.name,
                 }
             )
+        rows = _dedupe_market_rows(rows, endpoint="stk_limit", identity_column="instrument_id")
         df = pd.DataFrame(rows, columns=STK_LIMIT_COLS)
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
@@ -1071,7 +1157,12 @@ class TushareSource:
 
     @_validate_fields
     def fetch_suspend_by_date(self, trade_date: date) -> pd.DataFrame:
-        raw = self._call_api("suspend_d", stock=True, trade_date=fmt_date(trade_date))
+        raw = self._fetch_paginated(
+            "suspend_d",
+            page_size=self.daily_page_size,
+            required_columns=("ts_code", "trade_date"),
+            trade_date=fmt_date(trade_date),
+        )
         if raw.empty:
             return pd.DataFrame(columns=SUSPEND_COLS)
 
@@ -1089,7 +1180,10 @@ class TushareSource:
                     "source": self.name,
                 }
             )
-        df = pd.DataFrame(rows, columns=SUSPEND_COLS)
+        # A halt and a resumption on the same day are distinct upstream events.
+        df = pd.DataFrame(rows, columns=SUSPEND_COLS).drop_duplicates(
+            subset=["trade_date", "instrument_id", "suspend_type"]
+        )
         return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
             drop=True
         )
@@ -1168,8 +1262,11 @@ class TushareSource:
             return pd.DataFrame(columns=INDEX_DAILY_COLS)
         canonical_id = normalize_instrument_id(index_id)
         ts_code = _to_tushare_code(canonical_id)
-        raw = self._call_api(
+        raw = self._fetch_paginated(
             "index_daily",
+            page_size=self.index_daily_page_size,
+            required_columns=("trade_date", "open", "high", "low", "close"),
+            stock=False,
             ts_code=ts_code,
             start_date=fmt_date(start),
             end_date=fmt_date(end),
@@ -1190,6 +1287,7 @@ class TushareSource:
                     "source": self.name,
                 }
             )
+        rows = _dedupe_market_rows(rows, endpoint="index_daily", identity_column="index_id")
         df = pd.DataFrame(rows, columns=INDEX_DAILY_COLS)
         return df.sort_values("trade_date", kind="mergesort").reset_index(drop=True)
 

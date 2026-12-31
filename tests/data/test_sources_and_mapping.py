@@ -8,7 +8,9 @@ import os
 from datetime import date
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
@@ -75,23 +77,23 @@ class FakeTushareClient:
 
     def daily(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("daily", kwargs)
-        return pd.DataFrame(_load_fixture("tushare_daily.json"))
+        return self._slice_rows(_load_fixture("tushare_daily.json"), kwargs)
 
     def adj_factor(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("adj_factor", kwargs)
-        return pd.DataFrame(_load_fixture("tushare_adj_factor.json"))
+        return self._slice_rows(_load_fixture("tushare_adj_factor.json"), kwargs)
 
     def daily_basic(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("daily_basic", kwargs)
-        return pd.DataFrame(_load_fixture("tushare_daily_basic.json"))
+        return self._slice_rows(_load_fixture("tushare_daily_basic.json"), kwargs)
 
     def stk_limit(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("stk_limit", kwargs)
-        return pd.DataFrame(_load_fixture("tushare_stk_limit.json"))
+        return self._slice_rows(_load_fixture("tushare_stk_limit.json"), kwargs)
 
     def suspend_d(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("suspend_d", kwargs)
-        return pd.DataFrame(_load_fixture("tushare_suspend_d.json"))
+        return self._slice_rows(_load_fixture("tushare_suspend_d.json"), kwargs)
 
     def dividend(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("dividend", kwargs)
@@ -108,7 +110,7 @@ class FakeTushareClient:
 
     def index_daily(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("index_daily", kwargs)
-        return pd.DataFrame(_load_fixture("tushare_index_daily.json"))
+        return self._slice_rows(_load_fixture("tushare_index_daily.json"), kwargs)
 
     def index_member_all(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("index_member_all", kwargs)
@@ -141,7 +143,7 @@ def test_tushare_daily_and_basic_unit_conversions_and_protocol() -> None:
         "turnover_cny",
         "source",
     ]
-    assert client.calls[-1] == ("daily", {"trade_date": "20260706"})
+    assert client.calls[-1] == ("daily", {"trade_date": "20260706", "limit": 5000, "offset": 0})
     row0 = daily_df.loc[daily_df["instrument_id"] == "XSHG:600000"].iloc[0]
     assert row0["trade_date"] == date(2026, 7, 6)
     assert row0["open"] == pytest.approx(10.0)
@@ -743,7 +745,7 @@ def test_tushare_pagination_duplicate_page_when_limit_and_offset_ignored_with_na
     assert exc_info.value.code == errors.SOURCE_UNSUPPORTED
     assert exc_info.value.details["reason"] == "pagination_duplicate_page"
     assert exc_info.value.details["pages_fetched"] == 2
-    assert exc_info.value.details["offset"] == 2
+    assert exc_info.value.details["offset"] == 3
 
 
 def test_tushare_pagination_max_pages_exceeded() -> None:
@@ -948,6 +950,96 @@ def test_tushare_pagination_bool_vs_int_pages_are_not_treated_as_duplicate() -> 
     df = src.fetch_namechange()
     assert client.calls == 3
     assert len(df) == 2
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "method", "size_arg", "conflict_field"),
+    [
+        ("daily", "fetch_daily_by_date", "daily_page_size", "close"),
+        ("adj_factor", "fetch_adj_factor_by_date", "daily_page_size", "adj_factor"),
+        ("daily_basic", "fetch_daily_basic_by_date", "daily_page_size", "pb"),
+        ("stk_limit", "fetch_stk_limit_by_date", "stk_limit_page_size", "up_limit"),
+        ("suspend_d", "fetch_suspend_by_date", "daily_page_size", None),
+        ("index_daily", "fetch_index_daily", "index_daily_page_size", "close"),
+    ],
+)
+def test_tushare_market_pagination_dedupes_and_rejects_bad_pages(
+    endpoint: str, method: str, size_arg: str, conflict_field: str | None
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    template = _load_fixture(f"tushare_{endpoint}.json")[0]
+    dates = [date(2026, 7, day) for day in (6, 7, 8, 9)]
+    codes = ["600000.SH", "600001.SH", "600002.SH", "600003.SH"]
+    is_index = endpoint == "index_daily"
+    if is_index:
+        template.pop("ts_code", None)
+        rows = [dict(template, trade_date=day.strftime("%Y%m%d")) for day in dates]
+    else:
+        rows = [dict(template, ts_code=code, trade_date="20260706") for code in codes]
+
+    api = Mock()
+    source = TushareSource(client=SimpleNamespace(**{endpoint: api}), **{size_arg: 3})
+    fetch = getattr(source, method)
+    args = ("XSHG:000300", dates[0], dates[-1]) if is_index else (dates[0],)
+    first_page = pd.DataFrame([rows[1], rows[0], rows[2]])
+    api.side_effect = [first_page, pd.DataFrame(rows[2:])]
+    result = fetch(*args)
+    if is_index:
+        assert result["trade_date"].tolist() == dates
+        assert result["index_id"].tolist() == ["XSHG:000300"] * len(dates)
+    else:
+        assert result["instrument_id"].tolist() == [f"XSHG:{code[:6]}" for code in codes]
+    assert [(call.kwargs["limit"], call.kwargs["offset"]) for call in api.call_args_list] == [
+        (3, 0), (3, 3)
+    ]
+
+    api.reset_mock()
+    api.side_effect = [first_page, first_page.copy()]
+    with pytest.raises(errors.QuantError) as duplicate:
+        fetch(*args)
+    assert duplicate.value.code == errors.SOURCE_UNSUPPORTED
+    assert duplicate.value.details["reason"] == "pagination_duplicate_page"
+    assert duplicate.value.details["offset"] == 3
+    assert api.call_count == 2
+
+    if conflict_field is not None:
+        api.side_effect = [first_page, pd.DataFrame([dict(rows[2], **{conflict_field: 999.0})])]
+        with pytest.raises(errors.QuantError) as conflict:
+            fetch(*args)
+        assert conflict.value.code == errors.DATA_QUALITY_BLOCKER
+        assert conflict.value.details["field"] == conflict_field
+        assert conflict.value.details["endpoint"] == endpoint
+
+
+def test_tushare_market_pagination_keeps_the_only_finite_values_in_overlapping_rows() -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    first = _load_fixture("tushare_daily.json")[0]
+    other = dict(first, ts_code="600001.SH")
+    api = Mock(
+        side_effect=[
+            pd.DataFrame([dict(first, vol=None, pre_close=None), other]),
+            pd.DataFrame([first]),
+        ]
+    )
+    source = TushareSource(client=SimpleNamespace(daily=api), daily_page_size=2)
+    result = source.fetch_daily_by_date(date(2026, 7, 6)).set_index("instrument_id")
+    assert len(result) == 2
+    assert result.loc["XSHG:600000", "volume_shares"] == 1_234_500
+    assert result.loc["XSHG:600000", "pre_close"] == pytest.approx(9.9)
+
+
+@pytest.mark.parametrize(
+    "size_arg", ["stk_limit_page_size", "daily_page_size", "index_daily_page_size"]
+)
+@pytest.mark.parametrize("bad_page_size", [0, -1])
+def test_tushare_rejects_nonpositive_market_page_sizes(size_arg: str, bad_page_size: int) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    with pytest.raises(errors.QuantError, match=size_arg) as exc_info:
+        TushareSource(client=FakeTushareClient(), **{size_arg: bad_page_size})
+    assert exc_info.value.code == errors.CFG_INVALID
 
 
 @pytest.mark.parametrize("bad_page_size", [0, -1])
