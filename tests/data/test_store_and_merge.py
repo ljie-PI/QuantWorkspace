@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -17,6 +19,7 @@ from qw.core.config import DatasetRouteConfig, SourcesConfig, load_sources_confi
 from qw.core.errors import (
     CFG_INVALID,
     DATA_ADJ_SOURCE_MIXED,
+    DATA_QUALITY_BLOCKER,
     SOURCE_AUTH_FAILED,
     SOURCE_DATA_NOT_READY,
     SOURCE_RATE_LIMITED,
@@ -446,6 +449,88 @@ class TestDuckDBViewsAndCheckpoints:
         assert ("suspend",) not in tables
         with pytest.raises(pa.ArrowInvalid):
             reopened.query("SELECT * FROM suspend")
+
+    def test_suspend_cold_open_propagates_directory_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = DataStore(tmp_path)
+        store.canonical_path("suspend", year=2025).parent.mkdir(parents=True)
+        suspend_dir = store.canonical_path("suspend")
+        iterdir = Path.iterdir
+
+        def denied_iterdir(path: Path) -> Iterator[Path]:
+            if path == suspend_dir:
+                raise PermissionError("cannot enumerate suspend directory")
+            return iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", denied_iterdir)
+        with pytest.raises(PermissionError, match="cannot enumerate suspend directory"):
+            DataStore(tmp_path)
+
+    @pytest.mark.parametrize("damaged", [False, True], ids=["create-conflict", "drop-conflict"])
+    def test_suspend_cold_open_propagates_physical_table_conflict(
+        self, tmp_path: Path, damaged: bool
+    ) -> None:
+        store = DataStore(tmp_path)
+        store.write_canonical("suspend", _sample_suspend_row(date(2025, 12, 31)))
+        with store.duckdb_connection() as con:
+            con.execute("DROP VIEW suspend")
+            con.execute("CREATE TABLE suspend (sentinel INT)")
+        if damaged:
+            store.canonical_path("suspend", year=2025).write_bytes(b"corrupt")
+
+        with pytest.raises(duckdb.Error, match="suspend"):
+            DataStore(tmp_path)
+
+    @pytest.mark.parametrize("damage", ["bad-footer", "missing-column"])
+    def test_suspend_write_keeps_result_when_historical_partition_is_damaged(
+        self, tmp_path: Path, damage: str
+    ) -> None:
+        store = DataStore(tmp_path)
+        store.write_canonical("suspend", _sample_suspend_row(date(2025, 12, 31)))
+        historical = store.canonical_path("suspend", year=2025)
+        if damage == "bad-footer":
+            historical.write_bytes(b"corrupt")
+        else:
+            table = pq.ParquetFile(historical).read().drop(["instrument_id"])
+            pq.write_table(table, historical)
+
+        day = date(2026, 1, 5)
+        result = store.write_canonical("suspend", _sample_suspend_row(day))
+        assert result.inserted_rows == 1
+        written = pq.read_table(store.canonical_path("suspend", year=day.year))
+        assert written["suspend_timing"].to_pylist() == ["14:00-14:30"]
+        with store.duckdb_connection() as con:
+            assert ("suspend",) not in con.execute("SHOW TABLES").fetchall()
+        if damage == "bad-footer":
+            with pytest.raises(pa.ArrowInvalid):
+                store.query("SELECT * FROM suspend")
+        else:
+            with pytest.raises(QuantError) as exc_info:
+                store.query("SELECT * FROM suspend")
+            assert exc_info.value.code == DATA_QUALITY_BLOCKER
+
+    def test_suspend_write_does_not_skip_damaged_target_on_view_refresh(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = DataStore(tmp_path)
+        store.write_canonical("suspend", _sample_suspend_row(date(2025, 12, 31)))
+        store.canonical_path("suspend", year=2025).write_bytes(b"corrupt")
+        day = date(2026, 1, 5)
+        target = store.canonical_path("suspend", year=day.year)
+        read_schema = pq.read_schema
+
+        def unreadable_target_schema(path: Path) -> pa.Schema:
+            if path == target:
+                raise OSError("cannot read target suspend partition schema")
+            return read_schema(path)
+
+        monkeypatch.setattr(pq, "read_schema", unreadable_target_schema)
+        with pytest.raises(OSError, match="cannot read target suspend partition schema"):
+            store.write_canonical("suspend", _sample_suspend_row(day))
+        assert pq.read_table(target).num_rows == 1
+        with store.duckdb_connection() as con:
+            assert ("suspend",) not in con.execute("SHOW TABLES").fetchall()
 
     def test_suspend_view_reflects_external_schema_upgrade_and_new_year(
         self, tmp_path: Path
@@ -1233,8 +1318,43 @@ def _sample_daily_row(td: date, inst: str, close: float, src: str) -> pd.DataFra
     )
 
 
+def _sample_suspend_row(day: date) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "trade_date": [day],
+            "instrument_id": ["XSHG:600000"],
+            "suspend_type": ["S"],
+            "suspend_timing": ["14:00-14:30"],
+            "source": ["tushare"],
+        }
+    )
+
+
 class TestDataSyncAndUpdate:
     """Seam 6: resumable backfill sync(), daily update(), fallback routing, and missing_policy."""
+
+    def test_suspend_sync_completes_checkpoint_despite_damaged_historical_partition(
+        self, tmp_path: Path
+    ) -> None:
+        cfg = SourcesConfig(
+            datasets={
+                "trade_cal": DatasetRouteConfig(primary="tushare", fallback=[]),
+                "suspend": DatasetRouteConfig(primary="tushare", fallback=[]),
+            }
+        )
+        store = DataStore(tmp_path, sources_config=cfg)
+        store.write_canonical("trade_cal", _sample_trade_cal())
+        store.write_canonical("suspend", _sample_suspend_row(date(2025, 12, 31)))
+        store.canonical_path("suspend", year=2025).write_bytes(b"corrupt")
+        day = date(2026, 7, 6)
+        source = _FakeDataSource("tushare", suspend_by_date={day: _sample_suspend_row(day)})
+
+        report = sync(store, {"tushare": source}, cfg, day, day, datasets=["suspend"])
+        checkpoint = store.get_checkpoint("suspend", day.isoformat())
+        assert checkpoint is not None
+        assert (checkpoint.status, checkpoint.row_count) == ("completed", 1)
+        assert report.steps[0].row_count == 1
+        assert pq.read_table(store.canonical_path("suspend", year=day.year)).num_rows == 1
 
     def test_resumable_backfill_skips_completed_checkpoints_and_archives_raw(
         self,
