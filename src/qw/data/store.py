@@ -306,6 +306,7 @@ CANONICAL_SPECS: dict[str, DatasetSpec] = {
                 ("trade_date", pa.date32()),
                 ("instrument_id", pa.string()),
                 ("suspend_type", pa.string()),
+                ("suspend_timing", pa.string()),
                 ("source", pa.string()),
             ]
         ),
@@ -688,6 +689,13 @@ def _df_to_arrow_table(df: pd.DataFrame, schema: pa.Schema) -> pa.Table:
 def _arrow_to_df(table: pa.Table) -> pd.DataFrame:
     df: pd.DataFrame = table.to_pandas()
     return df
+
+
+def _read_suspend_parquet(path: Path) -> pa.Table:
+    table = pq.read_table(path)
+    if "suspend_timing" not in table.column_names:
+        table = table.append_column("suspend_timing", pa.nulls(table.num_rows, type=pa.string()))
+    return table.select(CANONICAL_SPECS["suspend"].columns)
 
 
 def _read_parquet_strict(path: Path, *, dataset: str) -> pa.Table:
@@ -1526,6 +1534,22 @@ class DataStore:
             )
             return
 
+        if spec.name == "suspend":
+            has_timing = any("suspend_timing" in pq.read_schema(path).names for path in files)
+            cols_sql = ", ".join(
+                "CAST(NULL AS VARCHAR) AS suspend_timing"
+                if col == "suspend_timing" and not has_timing
+                else col
+                for col in spec.columns
+            )
+            file_list_sql = ", ".join(f"'{_sql_quote_path(p)}'" for p in files)
+            con.execute(
+                f"CREATE OR REPLACE VIEW {spec.name} AS "
+                f"SELECT {cols_sql} FROM read_parquet([{file_list_sql}], "
+                f"hive_partitioning=false, union_by_name=true)"
+            )
+            return
+
         if spec.partitioned_by_year:
             glob_expr = _sql_quote_path(
                 self.canonical_dir / spec.name / "year=*" / "part.parquet"
@@ -1863,6 +1887,8 @@ class DataStore:
         working = df.copy()
         if spec.has_source and "source" not in working.columns and clean_source is not None:
             working["source"] = clean_source
+        if spec.name == "suspend" and "suspend_timing" not in working.columns:
+            working["suspend_timing"] = None
 
         if spec.name == "financial_pit":
             if "report_type" not in working.columns:
@@ -2102,6 +2128,8 @@ class DataStore:
                 existing_df = _financial_arrow_to_df(
                     unified_existing, overflow_uint64=overflow_u64
                 )
+            elif spec.name == "suspend":
+                existing_df = _arrow_to_df(_read_suspend_parquet(target))
             else:
                 existing_df = _arrow_to_df(pq.read_table(target))
             existing_rows = [
@@ -2786,9 +2814,14 @@ class DataStore:
                 raw_table = _read_parquet_strict(files[0], dataset="quality_log")
                 df = _quality_log_arrow_to_df(raw_table)
             else:
-                tables = [pq.read_table(path) for path in files]
+                read_part = _read_suspend_parquet if spec.name == "suspend" else pq.read_table
+                tables = [read_part(path) for path in files]
                 combined = pa.concat_tables(tables) if len(tables) > 1 else tables[0]
                 df = _arrow_to_df(combined)
+                if spec.name == "suspend":
+                    df["suspend_timing"] = pd.Series(
+                        combined["suspend_timing"].to_pylist(), dtype=object
+                    )
 
             if spec.date_column is not None and (
                 start_date is not None or end_date is not None

@@ -343,12 +343,7 @@ def _materialize_universe_and_industry(
         CREATE OR REPLACE TEMP TABLE cs_suspend_day AS
         SELECT
             instrument_id,
-            BOOL_OR(
-                suspend_type IS NULL
-                OR trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL}) = ''
-                OR upper(trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL}))
-                    NOT IN {_RESUMPTION_UPPER_SQL}
-            ) AS is_explicit_suspend,
+            BOOL_OR(is_full_day_suspended(suspend_type, suspend_timing)) AS is_explicit_suspend,
             BOOL_OR(
                 suspend_type IS NOT NULL
                 AND upper(trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL}))

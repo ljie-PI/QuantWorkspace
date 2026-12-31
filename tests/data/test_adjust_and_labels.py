@@ -11,6 +11,11 @@ import pytest
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import QualityLogRecord
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._pit_helpers import (
+    is_full_day_suspended,
+    is_intraday_suspended,
+    is_open_suspended,
+)
 from qw.data.adjust import (
     UNAVAILABLE_DELISTED_BEFORE_ENTRY,
     UNAVAILABLE_DELISTED_NO_TERMINAL,
@@ -63,6 +68,30 @@ def _append_layer1_log(
             report_uri=None,
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("stype", "timing", "expected"),
+    [
+        ("S", None, (True, True, False)),
+        ("S", "09:30-10:00", (False, True, True)),
+        ("S", "14:00-14:30", (False, False, True)),
+        ("S", "09:00-09:30", (False, False, True)),
+        ("S", "14:00-14:30,09:30-10:00", (False, True, True)),
+        ("S", "12:00-15:00,09:00-12:30", (True, True, False)),
+        ("S", "09:30-10:00,invalid", (True, True, False)),
+        ("S", "14:30-14:00", (True, True, False)),
+        ("R", "invalid", (False, False, False)),
+    ],
+)
+def test_suspension_classification(
+    stype: str, timing: str | None, expected: tuple[bool, bool, bool]
+) -> None:
+    assert (
+        is_full_day_suspended(stype, timing),
+        is_open_suspended(stype, timing),
+        is_intraday_suspended(stype, timing),
+    ) == expected
 
 
 class TestPitAdjustedBars:
@@ -1007,6 +1036,21 @@ class TestTerminalValuePolicyDelistingAndSuspension:
         store.write_canonical("adj_factor", pd.DataFrame(adj_rows))
 
         avail_exit = datetime(exit_d.year, exit_d.month, exit_d.day, 16, 30, 0, tzinfo=SHANGHAI_TZ)
+        store.write_canonical(
+            "suspend",
+            pd.DataFrame(
+                [
+                    {
+                        "trade_date": open_dates[i],
+                        "instrument_id": inst,
+                        "suspend_type": "S",
+                        "suspend_timing": "09:30-10:00",
+                        "source": "tushare",
+                    }
+                    for i, inst in [(3, "XSHG:600001"), (4, "XSHG:600002")]
+                ]
+            ),
+        )
         _append_layer1_log(
             store,
             exit_d,
@@ -1022,14 +1066,14 @@ class TestTerminalValuePolicyDelistingAndSuspension:
         assert lbl["instrument_id"].tolist() == ["XSHG:600001", "XSHG:600002", "XSHG:600003"]
         by_id = lbl.set_index("instrument_id")
 
-        # 600001: 20 consecutive suspended sessions -> stale_suspended at open_dates[3] close=11.5
+        # 600001: the opening halt on day 3 does not disqualify its traded close of 11.5.
         assert by_id.loc["XSHG:600001", "status"] == "stale_suspended"
         assert by_id.loc["XSHG:600001", "terminal_date"] == open_dates[3]
         assert abs(float(by_id.loc["XSHG:600001", "gross_return"]) - (11.5 / 10.0 - 1.0)) < 1e-10
         assert by_id.loc["XSHG:600001", "label_available_time"] == avail_exit
         assert by_id.loc["XSHG:600001", "availability_basis"] == "estimated"
 
-        # 600002: 19 consecutive suspended sessions (< 20) -> unavailable, NOT 0.0, NOT dropped
+        # 600002: the opening halt on day 4 doesn't extend the suspension streak to 20 days.
         assert by_id.loc["XSHG:600002", "status"] == "unavailable"
         assert by_id.loc["XSHG:600002", "unavailable_reason"] == UNAVAILABLE_EXIT_NOT_TRADABLE
         assert pd.isna(by_id.loc["XSHG:600002", "gross_return"])
@@ -1303,8 +1347,17 @@ class TestTerminalValuePolicyDelistingAndSuspension:
         lbl = compute_holding_period_labels(store, decision_date=d0, holding_sessions=1)
         assert lbl.empty
 
-    def test_entry_exit_adj_missing_exit_out_of_calendar_and_suspend_table_s_vs_r(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(
+        ("entry_halt", "exit_halt", "reason"),
+        [
+            ("14:00-14:30", "14:00-14:30", None),
+            ("09:30-10:00", "14:00-14:30", UNAVAILABLE_ENTRY_NOT_TRADABLE),
+            ("14:00-14:30", "09:30-10:00", UNAVAILABLE_EXIT_NOT_TRADABLE),
+            ("14:00-14:30", "invalid", UNAVAILABLE_EXIT_NOT_TRADABLE),
+        ],
+    )
+    def test_entry_exit_adj_missing_exit_out_of_calendar_and_suspend_timing(
+        self, tmp_path: Path, entry_halt: str, exit_halt: str, reason: str | None
     ) -> None:
         store = DataStore(tmp_path / "data_store")
         open_dates = _seed_trade_cal(store, date(2024, 5, 6), date(2024, 5, 10))
@@ -1319,7 +1372,7 @@ class TestTerminalValuePolicyDelistingAndSuspension:
         # 600001: missing entry adj_factor -> entry_adj_factor_missing
         # 600002: missing exit adj_factor -> exit_adj_factor_missing
         # 600003: suspend_type='S' on entry_date despite daily bar -> entry_not_tradable
-        # 600004: suspend_type='R' (resumption) on entry_date & exit_date -> status='ok'
+        # 600004: entry and exit depend on whether the intervals cover the open.
         store.write_canonical(
             "stock_basic",
             pd.DataFrame(
@@ -1414,13 +1467,15 @@ class TestTerminalValuePolicyDelistingAndSuspension:
                     {
                         "trade_date": d1,
                         "instrument_id": "XSHG:600004",
-                        "suspend_type": "R",
+                        "suspend_type": "S",
+                        "suspend_timing": entry_halt,
                         "source": "tushare",
                     },
                     {
                         "trade_date": d2,
                         "instrument_id": "XSHG:600004",
-                        "suspend_type": "R",
+                        "suspend_type": "S",
+                        "suspend_timing": exit_halt,
                         "source": "tushare",
                     },
                 ]
@@ -1436,7 +1491,7 @@ class TestTerminalValuePolicyDelistingAndSuspension:
         )
 
         lbl = compute_holding_period_labels(
-            store, decision_date=d0, holding_sessions=1
+            store, decision_date=d0, holding_sessions=1, long_suspend_sessions=2
         ).set_index("instrument_id")
 
         assert lbl.loc["XSHG:600001", "status"] == "unavailable"
@@ -1448,8 +1503,11 @@ class TestTerminalValuePolicyDelistingAndSuspension:
         assert lbl.loc["XSHG:600003", "status"] == "unavailable"
         assert lbl.loc["XSHG:600003", "unavailable_reason"] == UNAVAILABLE_ENTRY_NOT_TRADABLE
 
-        assert lbl.loc["XSHG:600004", "status"] == "ok"
-        assert lbl.loc["XSHG:600004", "gross_return"] == pytest.approx(0.10, rel=1e-12)
+        assert lbl.loc["XSHG:600004", "status"] == ("ok" if reason is None else "unavailable")
+        if reason is None:
+            assert lbl.loc["XSHG:600004", "gross_return"] == pytest.approx(0.10, rel=1e-12)
+        else:
+            assert lbl.loc["XSHG:600004", "unavailable_reason"] == reason
 
     def test_early_delisting_strictly_half_open_ignores_bar_on_delist_date(
         self, tmp_path: Path

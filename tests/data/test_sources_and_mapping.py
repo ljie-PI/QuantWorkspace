@@ -191,7 +191,13 @@ def test_tushare_daily_and_basic_unit_conversions_and_protocol() -> None:
     assert up_600000 == pytest.approx(10.89)
 
     susp_df = source.fetch_suspend_by_date(date(2026, 7, 6))
-    assert list(susp_df.columns) == ["trade_date", "instrument_id", "suspend_type", "source"]
+    assert list(susp_df.columns) == [
+        "trade_date",
+        "instrument_id",
+        "suspend_type",
+        "suspend_timing",
+        "source",
+    ]
     assert susp_df.iloc[0]["instrument_id"] == "XSHG:600111"
     assert susp_df.iloc[0]["suspend_type"] == "S"
 
@@ -217,6 +223,27 @@ def test_tushare_daily_and_basic_unit_conversions_and_protocol() -> None:
     with pytest.raises(errors.QuantError) as exc_info:
         source.fetch_market_spot_snapshot()
     assert exc_info.value.code == errors.SOURCE_UNSUPPORTED
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tushare_suspend_merges_duplicate_rows_across_pages_independent_of_order(
+    reverse: bool,
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    rows = _load_fixture("tushare_suspend_d.json")
+    if reverse:
+        rows.reverse()
+    client = SimpleNamespace(suspend_d=lambda **kwargs: FakeTushareClient._slice_rows(rows, kwargs))
+    result = TushareSource(client=client, daily_page_size=2).fetch_suspend_by_date(date(2026, 7, 6))
+    states = result[["instrument_id", "suspend_type", "suspend_timing"]]
+    assert list(states.itertuples(index=False, name=None)) == [
+        ("XSHG:600111", "S", None),
+        ("XSHG:600112", "S", "09:30-10:00,14:00-14:30"),
+        ("XSHG:600113", "R", None),
+        ("XSHG:600114", "S", None),
+        ("XSHG:600115", "S", None),
+    ]
 
 
 def test_tushare_stock_basic_admission_and_duplicate_rows(

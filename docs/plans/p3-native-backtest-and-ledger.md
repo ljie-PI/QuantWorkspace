@@ -121,7 +121,7 @@ tests/
 ### 2.4 无前视保守日 bar 撮合器（`matcher.py`）
 
 针对 `T-1` 盘后决策、`T` 日开盘执行的日频主路径（撮合器入参严格仅接收开盘可见字段，不接收当日全天 `high`/`low`/`close`/`volume`）：
-- **开盘停牌拦截**：复用 Phase 1 `qw.data._pit_helpers.is_open_suspended(suspend_type, suspend_timing)`，全天停牌、早盘临停（如 `09:30-10:00`）或当日无有效开盘行情 → 买卖一律拒单（`REJECT_SUSPENDED`）；仅午后临时停牌（如 `14:00-14:30`）且 `09:30` 正常开盘有成交时不事后取消早盘委托。
+- **开盘停牌拦截**：复用 Phase 1 `qw.data._pit_helpers.is_open_suspended(suspend_type, suspend_timing)`。非复牌记录的任一时段满足 `start <= 09:30 < end`，或时段缺失（含旧数据）/无法解析，均按开盘停牌拒绝买卖（`REJECT_SUSPENDED`）；无有效开盘行情也拒单。仅午后临停（如 `14:00-14:30`）不事后取消原本可在 `09:30` 成交的委托。不要用 `is_full_day_suspended` 代替开盘判定。
 - **无前视一字板拦截（严格禁止看全天 `low`/`high` 倒推开盘成交！）**：
   - 当日为无涨跌幅限制新股（`up_limit is None` / `down_limit is None`）时跳过触板拦截；
   - 将未复权 `open` 与 `up_limit` / `down_limit` 统一以 `Decimal` `ROUND_HALF_UP` 量化至 `0.01` 元（A 股最小申报变动单位）后**精确比较**（**禁止使用 `0.01` 元容差**，避免错杀低于涨停价 1 分钱如 `10.99` vs `11.00` 的正常开盘买单）：

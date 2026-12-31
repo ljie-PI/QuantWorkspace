@@ -80,6 +80,97 @@ def _make_weekdays(start: date, count: int) -> list[date]:
 
 
 class TestIndustryCrossSection:
+    def test_suspend_queries_handle_legacy_and_intraday_partitions(self, tmp_path: Path) -> None:
+        legacy_day = date(2025, 12, 31)
+        current_day = date(2026, 1, 5)
+        dates = [legacy_day, current_day, date(2026, 1, 6), date(2026, 1, 7), date(2026, 1, 8)]
+        inst = "XSHG:600001"
+        _write_dataset(
+            tmp_path,
+            "trade_cal",
+            [{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in dates],
+        )
+        for year in (2025, 2026):
+            _write_dataset(
+                tmp_path,
+                "daily",
+                [
+                    {
+                        "trade_date": d,
+                        "instrument_id": inst,
+                        "source": "tushare",
+                        "open": 10.0,
+                        "high": 11.0,
+                        "low": 9.0,
+                        "close": 10.5,
+                        "pre_close": 10.0,
+                        "volume_shares": 1000,
+                        "turnover_cny": 10500.0,
+                    }
+                    for d in dates
+                    if d.year == year
+                ],
+                year=year,
+            )
+        _write_dataset(
+            tmp_path,
+            "suspend",
+            [
+                {
+                    "trade_date": legacy_day,
+                    "instrument_id": inst,
+                    "suspend_type": "S",
+                    "source": "tushare",
+                },
+            ],
+            year=2025,
+            schema=pa.schema(
+                [
+                    ("trade_date", pa.date32()),
+                    ("instrument_id", pa.string()),
+                    ("suspend_type", pa.string()),
+                    ("source", pa.string()),
+                ]
+            ),
+        )
+        legacy = query_stock_overview(tmp_path, inst, end_date=legacy_day, today=legacy_day)
+        assert [bar.bar_status for bar in legacy.bars] == ["suspended"]
+
+        timings = ["14:00-14:30", "09:30-10:00", "dirty", "09:00-15:00"]
+        _write_dataset(
+            tmp_path,
+            "suspend",
+            [
+                {
+                    "trade_date": d,
+                    "instrument_id": inst,
+                    "suspend_type": "S",
+                    "suspend_timing": timing,
+                    "source": "tushare",
+                }
+                for d, timing in zip(dates[1:], timings, strict=True)
+            ],
+            year=2026,
+        )
+        stock = query_stock_overview(tmp_path, inst, today=dates[-1])
+        assert [bar.bar_status for bar in stock.bars] == [
+            "suspended", "traded", "traded", "suspended", "suspended"
+        ]
+        assert stock.bars[1].raw_close == 10.5
+        assert not stock.bars[1].is_resumption
+
+        health = query_health_inspection(tmp_path, today=dates[-1])
+        counts = [point.confirmed_suspended_count for point in health.coverage_points]
+        assert counts == [1, 0, 0, 1, 1]
+        cross = query_industry_cross_section(tmp_path, trade_date=current_day, today=dates[-1])
+        assert cross.industries[0].traded_count == 1
+        assert cross.industries[0].confirmed_suspended_count == 0
+        drill = query_industry_drilldown(
+            tmp_path, UNCLASSIFIED_INDUSTRY, trade_date=current_day, today=dates[-1]
+        )
+        assert drill.rows[0].bar_status == "traded"
+        assert not drill.rows[0].is_resumption
+
     def test_default_date_dual_exchange_dedup_and_missing_calendar_fallback(
         self, tmp_path: Path
     ) -> None:

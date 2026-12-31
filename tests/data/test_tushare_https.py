@@ -152,10 +152,10 @@ def test_suspend_pagination_preserves_halts_in_the_canonical_store(
     persisted = store.read_canonical("suspend")
 
     expected = [
-        (_DAY, "XSHG:600000", "S", "tushare"),
-        (_DAY, "XSHG:600001", "R", "tushare"),
-        (_DAY, "XSHG:600002", "UNKNOWN", "tushare"),
-        (_DAY, "XSHG:600003", "S", "tushare"),
+        (_DAY, "XSHG:600000", "S", None, "tushare"),
+        (_DAY, "XSHG:600001", "R", None, "tushare"),
+        (_DAY, "XSHG:600002", "S", None, "tushare"),
+        (_DAY, "XSHG:600003", "S", None, "tushare"),
     ]
     assert list(persisted.itertuples(index=False, name=None)) == expected
     assert list(fetched.itertuples(index=False, name=None)) == expected

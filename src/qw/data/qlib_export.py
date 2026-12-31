@@ -23,7 +23,7 @@ from qw.core.run_log import SHANGHAI_TZ
 from qw.data._canonical_io import canonical_read_guard, store_workflow
 from qw.data._pit_helpers import (
     coerce_optional_date,
-    is_suspend_type,
+    is_full_day_suspended,
     to_finite_float,
     validate_date,
 )
@@ -404,7 +404,7 @@ def _is_bar_suspended(
     bar: dict[str, Any],
     suspended_keys: set[tuple[str, date]],
 ) -> bool:
-    """Return True if ``(inst_id, td)`` is suspended by ``suspend`` table or zero/missing volume."""
+    """Return True for full-day suspensions or zero/missing volume."""
     if (inst_id, td) in suspended_keys:
         return True
     vol_shares = to_finite_float(bar.get("volume_shares"))
@@ -823,7 +823,7 @@ def _export_qlib_unlocked(
             td_s = coerce_optional_date(rec.get("trade_date"))
             if td_s is None or td_s > resolved_end:
                 continue
-            if is_suspend_type(rec.get("suspend_type")):
+            if is_full_day_suspended(rec.get("suspend_type"), rec.get("suspend_timing")):
                 suspended_keys.add((str(rec["instrument_id"]), td_s))
 
     # Read stock_basic life spans to enforce [list_date, delist_date) when populated
@@ -1004,7 +1004,7 @@ def _export_qlib_unlocked(
             pos = cal_idx - start_idx
             td = cal_dates[cal_idx]
 
-            # Suspended days (suspend table hit OR volume_shares <= 0 / missing):
+            # Full-day suspensions or volume_shares <= 0 / missing:
             # leave ALL 15 exported fields as NaN and do not advance prev_valid_tr_close.
             if _is_bar_suspended(inst_id, td, bar, suspended_keys):
                 continue

@@ -13,7 +13,12 @@ from qw.core.calendar import TradingCalendar
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import Board
 from qw.data._canonical_io import canonical_read_guard
-from qw.data._pit_helpers import coerce_optional_date, is_null, is_suspend_type, validate_date
+from qw.data._pit_helpers import (
+    coerce_optional_date,
+    is_full_day_suspended,
+    is_null,
+    validate_date,
+)
 from qw.data.store import DataStore
 
 EXCLUDE_DELISTED: Final[str] = "delisted"
@@ -120,7 +125,7 @@ def _load_suspended_on_date(store: DataStore, trade_date: date) -> tuple[set[str
     suspended_by_table: set[str] = set()
     if not suspend_df.empty:
         for rec in suspend_df.to_dict(orient="records"):
-            if is_suspend_type(rec.get("suspend_type")):
+            if is_full_day_suspended(rec.get("suspend_type"), rec.get("suspend_timing")):
                 suspended_by_table.add(str(rec["instrument_id"]))
 
     daily_today = store.read_canonical("daily", start_date=trade_date, end_date=trade_date)

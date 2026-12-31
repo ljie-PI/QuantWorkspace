@@ -328,6 +328,49 @@ class TestDuckDBViewsAndCheckpoints:
         assert int(agg["cnt"].iloc[0]) == 2
         assert int(agg["vol"].iloc[0]) == 220_000
 
+    def test_suspend_legacy_partitions_read_and_merge_with_new_schema(self, tmp_path: Path) -> None:
+        legacy_day, current_day = date(2025, 12, 31), date(2026, 1, 5)
+        store = DataStore(tmp_path)
+        legacy = store.canonical_path("suspend", year=2025)
+        legacy.parent.mkdir(parents=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "trade_date": [legacy_day],
+                    "instrument_id": ["XSHG:600000"],
+                    "suspend_type": ["S"],
+                    "source": ["tushare"],
+                }
+            ),
+            legacy,
+        )
+        stored = DataStore(tmp_path)
+        assert stored.read_canonical("suspend")["suspend_timing"].tolist() == [None]
+        projected = stored.query(
+            "SELECT suspend_timing, typeof(suspend_timing) AS dtype FROM suspend"
+        )
+        assert projected["dtype"].tolist() == ["VARCHAR"]
+        assert projected["suspend_timing"].isna().all()
+
+        current = {
+            "trade_date": current_day,
+            "instrument_id": "XSHG:600000",
+            "suspend_type": "S",
+            "suspend_timing": "14:00-14:30",
+            "source": "tushare",
+        }
+        stored.write_canonical("suspend", pd.DataFrame([current]))
+        for result in (
+            stored.read_canonical("suspend"),
+            stored.query("SELECT * FROM suspend ORDER BY trade_date"),
+        ):
+            assert pd.isna(result.iloc[0]["suspend_timing"])
+            assert result.iloc[1]["suspend_timing"] == "14:00-14:30"
+
+        incoming = {**current, "trade_date": legacy_day, "instrument_id": "XSHG:600001"}
+        stored.write_canonical("suspend", pd.DataFrame([incoming]))
+        assert pq.read_table(legacy)["suspend_timing"].to_pylist() == [None, "14:00-14:30"]
+
     def test_sync_checkpoints_upsert_query_and_clear(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
 

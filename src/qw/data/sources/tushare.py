@@ -34,7 +34,7 @@ from qw.core.errors import (
 )
 from qw.core.models import EndpointCapability, derive_board, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
-from qw.data._pit_helpers import is_suspend_type
+from qw.data._pit_helpers import is_suspend_type, normalize_suspend_timing
 from qw.data.financial_pit_policy import (
     FINANCIAL_REPORT_TYPE_PRIORITY,
     SUPPORTED_FINANCIAL_REPORT_TYPES,
@@ -1204,29 +1204,30 @@ class TushareSource:
         if raw.empty:
             return pd.DataFrame(columns=SUSPEND_COLS)
 
-        rows: list[dict[str, Any]] = []
+        timings_by_key: dict[tuple[date, str], set[str | None]] = {}
         for instrument_id, rec in stock_rows(raw, self.name, "suspend", "ts_code"):
-            stype = rec.get("suspend_type")
-            suspend_type = (
-                str(stype).strip().upper() if stype is not None and not pd.isna(stype) else "S"
-            )
-            rows.append(
-                {
-                    "trade_date": parse_required_date(rec.get("trade_date"), field="trade_date"),
-                    "instrument_id": instrument_id,
-                    "suspend_type": suspend_type or "S",
-                    "source": self.name,
-                }
-            )
-        keys = ["trade_date", "instrument_id"]
-        df = pd.DataFrame(rows, columns=SUSPEND_COLS)
-        df["_is_halt"] = df["suspend_type"].map(is_suspend_type)
-        # Break ties within the same status class by normalized type, not page order.
-        return (
-            df.sort_values([*keys, "_is_halt", "suspend_type"], ascending=[True, True, False, True])
-            .drop_duplicates(subset=keys)[SUSPEND_COLS]
-            .reset_index(drop=True)
-        )
+            td = parse_required_date(rec.get("trade_date"), field="trade_date")
+            timings = timings_by_key.setdefault((td, instrument_id), set())
+            if is_suspend_type(rec.get("suspend_type")):
+                timings.add(normalize_suspend_timing(rec.get("suspend_timing")))
+
+        rows = [
+            {
+                "trade_date": td,
+                "instrument_id": instrument_id,
+                "suspend_type": "S" if timings else "R",
+                "suspend_timing": (
+                    ",".join(sorted(t for t in timings if t is not None))
+                    if timings and None not in timings
+                    else None
+                ),
+                "source": self.name,
+            }
+            for (td, instrument_id), timings in sorted(timings_by_key.items())
+        ]
+        result = pd.DataFrame(rows, columns=SUSPEND_COLS)
+        result["suspend_timing"] = pd.Series([row["suspend_timing"] for row in rows], dtype=object)
+        return result
 
     @_validate_fields
     def fetch_dividends(self, start: date, end: date) -> pd.DataFrame:

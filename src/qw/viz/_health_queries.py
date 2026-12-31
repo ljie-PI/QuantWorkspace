@@ -54,15 +54,6 @@ _HEALTH_TABLES: Final[tuple[str, ...]] = (
     "revisions_log",
 )
 
-_PYTHON_WHITESPACE_CODEPOINTS: Final[tuple[int, ...]] = tuple(
-    cp for cp in range(0x110000) if chr(cp).isspace()
-)
-_DUCKDB_WHITESPACE_SQL: Final[str] = " || ".join(
-    f"chr({cp})" for cp in _PYTHON_WHITESPACE_CODEPOINTS
-)
-_RESUMPTION_UPPER_SQL: Final[str] = "('R', 'RESUME', 'RESUMED', '复牌')"
-
-
 @dataclass(frozen=True)
 class HealthCoveragePoint:
     """Single session's daily coverage and deduplicated confirmed suspension counts."""
@@ -235,23 +226,17 @@ def _load_coverage_subpanel(
                 zero_vol_by_date[td] = int(zv_cnt)
 
     # Deduplicated confirmed suspension count per date:
-    # UNION of explicit suspend rows (is_suspend_type=True) and zero-volume daily bars.
+    # UNION of full-day suspensions and zero-volume daily bars.
     confirmed_susp_by_date: dict[date, int] = {}
     if has_suspend:
         if has_daily:
-            susp_sql = f"""
+            susp_sql = """
                 WITH explicit_susp AS (
                     SELECT DISTINCT trade_date, instrument_id
                     FROM suspend
                     WHERE trade_date >= ? AND trade_date <= ?
                       AND instrument_id IS NOT NULL
-                      AND (
-                          suspend_type IS NULL
-                          OR trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL}) = ''
-                          OR upper(
-                              trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL})
-                          ) NOT IN {_RESUMPTION_UPPER_SQL}
-                      )
+                      AND is_full_day_suspended(suspend_type, suspend_timing)
                 ),
                 zero_vol AS (
                     SELECT DISTINCT trade_date, instrument_id
@@ -272,18 +257,12 @@ def _load_coverage_subpanel(
             """
             susp_params: list[Any] = [win_lo, win_hi, win_lo, win_hi]
         else:
-            susp_sql = f"""
+            susp_sql = """
                 SELECT trade_date, COUNT(DISTINCT instrument_id) AS cnt
                 FROM suspend
                 WHERE trade_date >= ? AND trade_date <= ?
                   AND instrument_id IS NOT NULL
-                  AND (
-                      suspend_type IS NULL
-                      OR trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL}) = ''
-                      OR upper(
-                          trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL})
-                      ) NOT IN {_RESUMPTION_UPPER_SQL}
-                  )
+                  AND is_full_day_suspended(suspend_type, suspend_timing)
                 GROUP BY trade_date
             """
             susp_params = [win_lo, win_hi]

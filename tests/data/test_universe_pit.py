@@ -339,8 +339,12 @@ class TestUniverseSTAndSuspension:
         assert bool(u_after.loc["XSHG:600102", "in_tradable"]) is True
         assert u_after.loc["XSHG:600102", "exclude_reasons"] == ()
 
+    @pytest.mark.parametrize(
+        ("timing", "tradable"),
+        [(None, False), ("09:30-10:00", True), ("14:00-14:30", True), ("invalid", False)],
+    )
     def test_dual_suspension_checks_suspend_table_missing_bar_zero_vol_and_resumption(
-        self, tmp_path: Path
+        self, tmp_path: Path, timing: str | None, tradable: bool
     ) -> None:
         store = DataStore(tmp_path / "data_store")
         open_dates = _seed_trade_cal(store, date(2024, 1, 2), date(2024, 1, 10))
@@ -364,7 +368,7 @@ class TestUniverseSTAndSuspension:
             ),
         )
 
-        # 600001: normal bar on target, but marked suspend_type='S' in suspend table -> suspended
+        # 600001: normal bar on target; only full-day suspension excludes it.
         # 600002: missing daily row on target (no suspend record) -> suspended
         # 600003: daily row on target with volume_shares == 0 -> suspended
         # 600004: normal bar on target + suspend_type='R' (resumption) -> tradable!
@@ -391,6 +395,7 @@ class TestUniverseSTAndSuspension:
                         "trade_date": target,
                         "instrument_id": "XSHG:600001",
                         "suspend_type": "S",
+                        "suspend_timing": timing,
                         "source": "tushare",
                     },
                     {
@@ -406,11 +411,14 @@ class TestUniverseSTAndSuspension:
         policy = UniversePolicy(min_listed_sessions=1, min_adv_cny=0.0)
         u = build_universe(store, target, policy=policy).set_index("instrument_id")
 
-        for sid in ("XSHG:600001", "XSHG:600002", "XSHG:600003"):
+        for sid in ("XSHG:600002", "XSHG:600003"):
             assert bool(u.loc[sid, "in_research"]) is True
             assert bool(u.loc[sid, "in_tradable"]) is False
             assert EXCLUDE_SUSPENDED in u.loc[sid, "exclude_reasons"]
 
+        assert bool(u.loc["XSHG:600001", "in_research"]) is True
+        assert bool(u.loc["XSHG:600001", "in_tradable"]) is tradable
+        assert u.loc["XSHG:600001", "exclude_reasons"] == (() if tradable else (EXCLUDE_SUSPENDED,))
         assert bool(u.loc["XSHG:600004", "in_tradable"]) is True
         assert u.loc["XSHG:600004", "exclude_reasons"] == ()
 
