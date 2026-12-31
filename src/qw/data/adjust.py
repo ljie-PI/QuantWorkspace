@@ -16,8 +16,9 @@ from qw.core.run_log import SHANGHAI_TZ
 from qw.data._canonical_io import canonical_read_guard
 from qw.data._pit_helpers import (
     coerce_optional_date,
+    is_full_day_suspended,
     is_null,
-    is_suspend_type,
+    is_open_suspended,
     to_finite_float,
     validate_date,
 )
@@ -436,11 +437,16 @@ def compute_holding_period_labels(
         end_date=exit_date,
         instrument_ids=target_ids,
     )
-    suspended_keys: set[tuple[str, date]] = set()
+    full_day_suspended_keys: set[tuple[str, date]] = set()
+    open_suspended_keys: set[tuple[str, date]] = set()
     if not suspend_df.empty:
         for rec in suspend_df.to_dict(orient="records"):
-            if is_suspend_type(rec.get("suspend_type")):
-                suspended_keys.add((str(rec["instrument_id"]), rec["trade_date"]))
+            key = (str(rec["instrument_id"]), rec["trade_date"])
+            stype, timing = rec.get("suspend_type"), rec.get("suspend_timing")
+            if is_full_day_suspended(stype, timing):
+                full_day_suspended_keys.add(key)
+            if key[1] in (entry_date, exit_date) and is_open_suspended(stype, timing):
+                open_suspended_keys.add(key)
 
     holding_calendar_dates = cal.range(entry_date, exit_date)
     qa_cache: dict[date, QualityLogRecord | None] = {
@@ -455,7 +461,7 @@ def compute_holding_period_labels(
         return rec is not None and rec.status == "blocked"
 
     def _is_actively_traded(inst_id: str, td: date) -> bool:
-        if (inst_id, td) in suspended_keys:
+        if (inst_id, td) in full_day_suspended_keys:
             return False
         return _bar_has_positive_volume(bar_lookup.get((inst_id, td)))
 
@@ -520,7 +526,11 @@ def compute_holding_period_labels(
         entry_raw_open = (
             _to_valid_positive_float(entry_bar["raw_open"]) if entry_bar is not None else None
         )
-        if not _is_actively_traded(inst_id, entry_date) or entry_raw_open is None:
+        if (
+            (inst_id, entry_date) in open_suspended_keys
+            or not _bar_has_positive_volume(entry_bar)
+            or entry_raw_open is None
+        ):
             rows.append(_unavailable(inst_id, UNAVAILABLE_ENTRY_NOT_TRADABLE))
             continue
 
@@ -549,7 +559,11 @@ def compute_holding_period_labels(
         exit_raw_open = (
             _to_valid_positive_float(exit_bar["raw_open"]) if exit_bar is not None else None
         )
-        if _is_actively_traded(inst_id, exit_date) and exit_raw_open is not None:
+        if (
+            (inst_id, exit_date) not in open_suspended_keys
+            and _bar_has_positive_volume(exit_bar)
+            and exit_raw_open is not None
+        ):
             assert exit_bar is not None
             exit_tr_open = _to_valid_positive_float(exit_bar["tr_open"])
             if exit_tr_open is None:

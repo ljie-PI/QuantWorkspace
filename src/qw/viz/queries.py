@@ -23,11 +23,13 @@ from zoneinfo import ZoneInfo
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
+from duckdb.func import SPECIAL
 
 from qw.core.errors import CFG_INVALID, DATA_QUALITY_BLOCKER, QuantError
 from qw.data._canonical_io import canonical_read_guard
 from qw.data._pit_helpers import (
     coerce_optional_date,
+    is_full_day_suspended,
     is_null,
     is_suspend_type,
     to_finite_float,
@@ -573,16 +575,30 @@ def _register_standard_dataset(
 ) -> bool:
     """Register a standard canonical dataset view; return True if Parquet file(s) exist."""
     files = enumerate_canonical_files(canonical_dir, dataset)
+    if dataset == "suspend":
+        con.create_function(
+            "is_suspend_type", is_suspend_type, ["VARCHAR"], "BOOLEAN", null_handling=SPECIAL
+        )
+        con.create_function(
+            "is_full_day_suspended",
+            is_full_day_suspended,
+            ["VARCHAR", "VARCHAR"],
+            "BOOLEAN",
+            null_handling=SPECIAL,
+        )
     if not files:
         _register_typed_empty_view(con, dataset)
         return False
 
     spec = CANONICAL_SPECS[dataset]
     expected_cols = list(spec.schema.names)
+    optional_cols = {"suspend_timing"} if dataset == "suspend" else set()
+    all_cols: set[str] = set()
     for path in files:
         schema = _read_parquet_schema_strict(dataset, path)
         present = set(schema.names)
-        missing = [col for col in expected_cols if col not in present]
+        all_cols.update(present)
+        missing = [col for col in expected_cols if col not in present and col not in optional_cols]
         if missing:
             raise QuantError(
                 code=DATA_QUALITY_BLOCKER,
@@ -594,7 +610,10 @@ def _register_standard_dataset(
             )
 
     file_list_sql = ", ".join(_sql_quote_path(p) for p in files)
-    select_cols = ", ".join(f'"{col}"' for col in expected_cols)
+    select_cols = ", ".join(
+        f'"{col}"' if col in all_cols else f'CAST(NULL AS VARCHAR) AS "{col}"'
+        for col in expected_cols
+    )
     con.execute(
         f'CREATE OR REPLACE TEMP VIEW "{dataset}" AS '
         f"SELECT {select_cols} FROM read_parquet([{file_list_sql}], union_by_name=true)"
@@ -1432,11 +1451,11 @@ def query_stock_overview(
             if td is not None and td not in limit_by_date:
                 limit_by_date[td] = (to_finite_float(raw_up), to_finite_float(raw_down))
 
-        # Fetch suspend records; evaluate via shared is_suspend_type (resumption != suspended).
+        # A partial halt is neither a full-day suspension nor a resumption.
         suspend_flags: dict[date, tuple[bool, bool]] = {}  # (is_suspended, is_resumption)
-        for raw_td, raw_stype in con.execute(
+        for raw_td, raw_stype, timing in con.execute(
             """
-            SELECT trade_date, suspend_type
+            SELECT trade_date, suspend_type, suspend_timing
             FROM suspend
             WHERE instrument_id = ? AND trade_date >= ? AND trade_date <= ?
             ORDER BY trade_date ASC
@@ -1447,10 +1466,10 @@ def query_stock_overview(
             if td is None:
                 continue
             prev_susp, prev_res = suspend_flags.get(td, (False, False))
-            if is_suspend_type(raw_stype):
-                suspend_flags[td] = (True, prev_res)
-            else:
-                suspend_flags[td] = (prev_susp, True)
+            suspend_flags[td] = (
+                prev_susp or is_full_day_suspended(raw_stype, timing),
+                prev_res or not is_suspend_type(raw_stype),
+            )
 
         # Fetch daily_basic valuation & turnover_rate (never substitute daily.turnover_cny).
         basic_by_date: dict[date, tuple[float | None, ...]] = {}

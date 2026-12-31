@@ -53,7 +53,6 @@ _PYTHON_WHITESPACE_CODEPOINTS: Final[tuple[int, ...]] = tuple(
 _DUCKDB_WHITESPACE_SQL: Final[str] = " || ".join(
     f"chr({cp})" for cp in _PYTHON_WHITESPACE_CODEPOINTS
 )
-_RESUMPTION_UPPER_SQL: Final[str] = "('R', 'RESUME', 'RESUMED', '复牌')"
 _FINANCIAL_PIT_LEGACY_OPTIONAL_COLUMNS: Final[frozenset[str]] = frozenset({"report_type"})
 
 _CROSS_SECTION_TABLES: Final[tuple[str, ...]] = (
@@ -339,21 +338,13 @@ def _materialize_universe_and_industry(
     )
 
     con.execute(
-        f"""
+        """
         CREATE OR REPLACE TEMP TABLE cs_suspend_day AS
         SELECT
             instrument_id,
-            BOOL_OR(
-                suspend_type IS NULL
-                OR trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL}) = ''
-                OR upper(trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL}))
-                    NOT IN {_RESUMPTION_UPPER_SQL}
-            ) AS is_explicit_suspend,
-            BOOL_OR(
-                suspend_type IS NOT NULL
-                AND upper(trim(CAST(suspend_type AS VARCHAR), {_DUCKDB_WHITESPACE_SQL}))
-                    IN {_RESUMPTION_UPPER_SQL}
-            ) AS is_resumption
+            BOOL_OR(is_suspend_type(suspend_type)) AS is_observed_halt,
+            BOOL_OR(is_full_day_suspended(suspend_type, suspend_timing)) AS is_explicit_suspend,
+            BOOL_OR(NOT is_suspend_type(suspend_type)) AS is_resumption
         FROM suspend
         WHERE trade_date = ?
           AND instrument_id IS NOT NULL
@@ -410,7 +401,7 @@ def _materialize_universe_and_industry(
             FROM (
                 SELECT instrument_id FROM cs_daily_day
                 UNION
-                SELECT instrument_id FROM cs_suspend_day WHERE is_explicit_suspend = TRUE
+                SELECT instrument_id FROM cs_suspend_day WHERE is_observed_halt = TRUE
             )
             """
         )

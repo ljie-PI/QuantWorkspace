@@ -2920,9 +2920,14 @@ def test_export_qlib_layer1_blocked_date_always_rejected_even_with_allow_unverif
 # ---------------------------------------------------------------------------
 
 
-def test_export_qlib_suspension_masking_table_and_zero_volume(tmp_path: Path) -> None:
-    """Suspend-table hits and volume_shares <= 0 rows produce NaN across all 15 bins without
-    triggering DATA_QUALITY_BLOCKER, while resumption ('R') rows export normally."""
+@pytest.mark.parametrize(
+    ("suspend_type", "timing"),
+    [("R", None), ("S", "09:30-10:00"), ("S", "14:00-14:30")],
+)
+def test_export_qlib_suspension_masking_table_and_zero_volume(
+    tmp_path: Path, suspend_type: str, timing: str | None
+) -> None:
+    """Mask full-day suspensions and zero-volume bars, but keep traded partial halts."""
     dates = _CAL_DATES[:4]
     store = DataStore(tmp_path / "data_store")
     store.write_canonical(
@@ -2997,7 +3002,7 @@ def test_export_qlib_suspension_masking_table_and_zero_volume(tmp_path: Path) ->
                     "turnover_cny": 0.0,
                     "source": "tushare",
                 },
-                # d3: resumption ('R') with positive volume -> exported normally!
+                # d3: resumption or partial halt with volume -> exported normally!
                 {
                     "trade_date": dates[3],
                     "instrument_id": "XSHG:600000",
@@ -3079,7 +3084,8 @@ def test_export_qlib_suspension_masking_table_and_zero_volume(tmp_path: Path) ->
                 {
                     "trade_date": dates[3],
                     "instrument_id": "XSHG:600000",
-                    "suspend_type": "R",
+                    "suspend_type": suspend_type,
+                    "suspend_timing": timing,
                     "source": "tushare",
                 },
             ]
@@ -3141,7 +3147,7 @@ def test_export_qlib_suspension_masking_table_and_zero_volume(tmp_path: Path) ->
         assert not math.isnan(float(arr[0])), f"d0 active bar should be finite for {fld}"
         assert math.isnan(float(arr[1])), f"d1 suspend_type=S must be NaN for {fld}"
         assert math.isnan(float(arr[2])), f"d2 volume==0 must be NaN for {fld}"
-        assert not math.isnan(float(arr[3])), f"d3 resumption ('R') should be finite for {fld}"
+        assert math.isfinite(float(arr[3])), f"d3 traded bar should be finite for {fld}"
 
     # All-suspended stock SZ000001 exports cleanly as all-NaN, in all.txt, out of cn_tradable.txt
     sz_dir = out_dir / "features" / "sz000001"

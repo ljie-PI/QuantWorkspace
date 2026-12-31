@@ -70,7 +70,13 @@ DAILY_BASIC_COLS: list[str] = [
     "source",
 ]
 STK_LIMIT_COLS: list[str] = ["trade_date", "instrument_id", "up_limit", "down_limit", "source"]
-SUSPEND_COLS: list[str] = ["trade_date", "instrument_id", "suspend_type", "source"]
+SUSPEND_COLS: list[str] = [
+    "trade_date",
+    "instrument_id",
+    "suspend_type",
+    "suspend_timing",
+    "source",
+]
 DIVIDEND_COLS: list[str] = [
     "instrument_id",
     "end_date",

@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -277,6 +278,34 @@ class TestCanonicalParquetAndPartitions:
         assert exc_int.value.code == CFG_INVALID
 
 
+_SUSPEND_VIEW_SCHEMA = [
+    ("trade_date", "DATE"),
+    ("instrument_id", "VARCHAR"),
+    ("suspend_type", "VARCHAR"),
+    ("suspend_timing", "VARCHAR"),
+    ("source", "VARCHAR"),
+]
+
+
+def _publish_suspend_partition(root: Path, day: date, timing: str | None = None) -> Path:
+    path = root / "canonical" / "suspend" / f"year={day.year}" / "part.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.table(
+        {
+            "trade_date": [day],
+            "instrument_id": ["XSHG:600000"],
+            "suspend_type": ["S"],
+            "source": ["tushare"],
+        }
+    )
+    if timing is not None:
+        table = table.add_column(3, "suspend_timing", pa.array([timing]))
+    replacement = path.with_suffix(".tmp")
+    pq.write_table(table, replacement)
+    replacement.replace(path)
+    return path
+
+
 class TestDuckDBViewsAndCheckpoints:
     """Seam 3: DuckDB qw.duckdb canonical views and sync_checkpoints persistence."""
 
@@ -327,6 +356,148 @@ class TestDuckDBViewsAndCheckpoints:
         agg = reopened.query("SELECT COUNT(*) AS cnt, SUM(volume_shares) AS vol FROM daily")
         assert int(agg["cnt"].iloc[0]) == 2
         assert int(agg["vol"].iloc[0]) == 220_000
+
+    def test_suspend_legacy_partitions_read_and_merge_with_new_schema(self, tmp_path: Path) -> None:
+        legacy_day, current_day = date(2025, 12, 31), date(2026, 1, 5)
+        legacy = _publish_suspend_partition(tmp_path, legacy_day)
+        stored = DataStore(tmp_path)
+        assert stored.read_canonical("suspend")["suspend_timing"].tolist() == [None]
+
+        current = {
+            "trade_date": current_day,
+            "instrument_id": "XSHG:600000",
+            "suspend_type": "S",
+            "suspend_timing": "14:00-14:30",
+            "source": "tushare",
+        }
+        stored.write_canonical("suspend", pd.DataFrame([current]))
+        assert stored.read_canonical("suspend")["suspend_timing"].tolist() == [None, "14:00-14:30"]
+
+        incoming = {**current, "trade_date": legacy_day, "instrument_id": "XSHG:600001"}
+        stored.write_canonical("suspend", pd.DataFrame([incoming]))
+        assert pq.read_table(legacy)["suspend_timing"].to_pylist() == [None, "14:00-14:30"]
+
+    @pytest.mark.parametrize(
+        "timings", [(None,), ("09:30-10:00",), (None, "14:00-14:30")],
+        ids=["legacy", "current", "mixed"],
+    )
+    def test_suspend_view_is_persisted_at_cold_open(
+        self, tmp_path: Path, timings: tuple[str | None, ...]
+    ) -> None:
+        days = (date(2024, 12, 31), date(2025, 1, 2))[:len(timings)]
+        for day, timing in zip(days, timings, strict=True):
+            _publish_suspend_partition(tmp_path, day, timing)
+
+        store = DataStore(tmp_path)
+        select = "SELECT * FROM suspend ORDER BY trade_date"
+        with store.duckdb_connection() as con:
+            assert ("suspend",) in con.execute("SHOW TABLES").fetchall()
+            cursor = con.execute(select)
+            assert [(field[0], str(field[1])) for field in cursor.description] == (
+                _SUSPEND_VIEW_SCHEMA
+            )
+            assert cursor.fetchall() == [
+                (day, "XSHG:600000", "S", timing, "tushare")
+                for day, timing in zip(days, timings, strict=True)
+            ]
+        result = store.query(select)
+        assert result.columns.tolist() == [name for name, _ in _SUSPEND_VIEW_SCHEMA]
+        assert result["trade_date"].dt.date.tolist() == list(days)
+        assert [None if pd.isna(timing) else timing for timing in result["suspend_timing"]] == (
+            list(timings)
+        )
+
+    def test_suspend_first_write_replaces_typed_empty_view_with_dynamic_view(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        with store.duckdb_connection() as con:
+            cursor = con.execute("SELECT * FROM suspend")
+            assert [(field[0], str(field[1])) for field in cursor.description] == (
+                _SUSPEND_VIEW_SCHEMA
+            )
+            assert cursor.fetchall() == []
+
+        day, following_year = date(2024, 12, 31), date(2025, 1, 2)
+        store.write_canonical("suspend", _sample_suspend_row(day))
+        select = "SELECT trade_date, suspend_timing FROM suspend ORDER BY trade_date"
+        with store.duckdb_connection() as con:
+            assert ("suspend",) in con.execute("SHOW TABLES").fetchall()
+            assert con.execute(select).fetchall() == [(day, "14:00-14:30")]
+            _publish_suspend_partition(tmp_path, following_year)
+            assert con.execute(select).fetchall() == [(day, "14:00-14:30"), (following_year, None)]
+
+    def test_suspend_view_reflects_external_schema_upgrade_and_new_year(
+        self, tmp_path: Path
+    ) -> None:
+        old_day, new_day = date(2024, 12, 31), date(2025, 1, 2)
+        _publish_suspend_partition(tmp_path, old_day)
+        store = DataStore(tmp_path)
+        select = "SELECT trade_date, suspend_timing FROM suspend ORDER BY trade_date"
+        expected = [(old_day, "09:30-10:00"), (new_day, "14:00-14:30")]
+        with store.duckdb_connection() as con:
+            assert con.execute(select).fetchall() == [(old_day, None)]
+            _publish_suspend_partition(tmp_path, old_day, "09:30-10:00")
+            assert con.execute(select).fetchall() == expected[:1]
+            _publish_suspend_partition(tmp_path, new_day, "14:00-14:30")
+            assert con.execute(select).fetchall() == expected
+
+        refreshed = store.query(select)
+        rows = list(zip(refreshed["trade_date"].dt.date, refreshed["suspend_timing"], strict=True))
+        assert rows == expected
+
+    @pytest.mark.parametrize(
+        ("missing", "nested"),
+        [
+            ("trade_date", False),
+            ("instrument_id", False),
+            ("suspend_type", False),
+            ("source", False),
+            pytest.param("instrument_id", True, id="nested-instrument_id"),
+        ],
+    )
+    @pytest.mark.parametrize("empty", [False, True], ids=["rows", "no-row-groups"])
+    def test_suspend_view_rejects_missing_required_column(
+        self, tmp_path: Path, missing: str, nested: bool, empty: bool
+    ) -> None:
+        _publish_suspend_partition(tmp_path, date(2024, 12, 31))
+        store = DataStore(tmp_path)
+        path = _publish_suspend_partition(tmp_path, date(2025, 1, 2), "14:00-14:30")
+        malformed = pq.ParquetFile(path).read().drop([missing])
+        if nested:
+            malformed = malformed.append_column(
+                "meta", pa.array([{"instrument_id": "XSHG:600000"}])
+            )
+        if empty:
+            with pq.ParquetWriter(path, malformed.schema):
+                pass
+        else:
+            pq.write_table(malformed, path)
+
+        with store.duckdb_connection() as con:
+            for sql in (
+                "SELECT * FROM suspend",
+                "SELECT * FROM suspend WHERE instrument_id = 'XSHG:600000'",
+                "SELECT * FROM suspend WHERE instrument_id = 'XSHE:000001'",
+                "SELECT count(*) FROM suspend WHERE instrument_id = 'XSHE:000001'",
+            ):
+                with pytest.raises(duckdb.Error, match="missing required column") as exc:
+                    con.execute(sql).fetchall()
+                assert missing in str(exc.value)
+                assert str(path) in str(exc.value)
+
+    def test_suspend_view_accepts_present_required_column_with_null_value(
+        self, tmp_path: Path
+    ) -> None:
+        day = date(2025, 1, 2)
+        path = _publish_suspend_partition(tmp_path, day)
+        table = pq.ParquetFile(path).read().set_column(
+            3, "source", pa.array([None], type=pa.string())
+        )
+        pq.write_table(table, path)
+
+        with DataStore(tmp_path).duckdb_connection() as con:
+            assert con.execute("SELECT trade_date, source FROM suspend").fetchall() == [(day, None)]
 
     def test_sync_checkpoints_upsert_query_and_clear(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
@@ -1077,6 +1248,18 @@ def _sample_daily_row(td: date, inst: str, close: float, src: str) -> pd.DataFra
             "volume_shares": [100_000],
             "turnover_cny": [close * 100_000],
             "source": [src],
+        }
+    )
+
+
+def _sample_suspend_row(day: date) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "trade_date": [day],
+            "instrument_id": ["XSHG:600000"],
+            "suspend_type": ["S"],
+            "suspend_timing": ["14:00-14:30"],
+            "source": ["tushare"],
         }
     )
 
