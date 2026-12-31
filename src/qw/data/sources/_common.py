@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Hashable, Mapping, Sequence
 from datetime import date, datetime, timedelta
@@ -10,6 +11,7 @@ from typing import Any
 
 import pandas as pd
 
+from qw._tushare_token import TOKEN_ENV
 from qw.core.errors import CFG_INVALID, QuantError
 from qw.core.models import normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
@@ -115,10 +117,13 @@ def _replace_token_match(match: re.Match[str]) -> str:
 
 def redact_token(text: str, token: str | None = None) -> str:
     """Redact quoted/unquoted ``token=...`` patterns and any explicit secret value."""
-    redacted = _TOKEN_ASSIGN_RE.sub(_replace_token_match, text)
     if token:
-        redacted = redacted.replace(token, "***REDACTED***")
-    return redacted
+        text = text.replace(token, "***REDACTED***")
+    return _TOKEN_ASSIGN_RE.sub(_replace_token_match, text)
+
+
+def redact_env_token(text: str) -> str:
+    return redact_token(text, os.environ.get(TOKEN_ENV, "").strip())
 
 
 def parse_optional_date(val: Any) -> date | None:

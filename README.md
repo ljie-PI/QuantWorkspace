@@ -29,6 +29,10 @@ QuantWorkspace 与 Qlib 采用**上游单向文件契约解耦**：
   盘前风控 → 统一 TargetFilePackage → 单券商通道 (QMT 内置 / PTrade) → 盘后对账 & 告警
 ```
 
+## Tushare 凭据
+
+从运行 `qw` 的目录将 [`.env.example`](.env.example) 复制为 `.env`，只填写 `TUSHARE_TOKEN`；也可设置同名进程环境变量，非空环境变量优先。不要提交实际凭据。只有请求 Tushare 数据时才会读取凭据；请求通过 TLS 1.2+ 直连 `https://api.tushare.pro/`，不使用环境代理。
+
 ## 文档导航
 
 - 领域词汇与核心不变量：[`CONTEXT.md`](CONTEXT.md)

@@ -978,55 +978,22 @@ def test_tushare_rate_limit_backoff_error_classification_and_token_redaction(
     assert sleeps == [50.0]
 
 
-def test_tushare_injected_client_does_not_read_env_token_and_get_client_redacts_token(
+def test_tushare_injected_client_does_not_resolve_credentials(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import importlib
-    import types
-
     from qw.data.sources import tushare as tushare_mod
     from qw.data.sources.tushare import TushareSource
 
-    # HV-6: injected client must never read TUSHARE_TOKEN from environment
-    class ForbiddenEnv:
-        def get(self, key: str, default: str = "") -> str:
-            if key == "TUSHARE_TOKEN":
-                raise AssertionError("TushareSource(client=...) must not read TUSHARE_TOKEN")
-            return default
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("TUSHARE_TOKEN=synthetic_unused_token\n", encoding="utf-8")
 
-    monkeypatch.setattr(tushare_mod.os, "environ", ForbiddenEnv())
+    def forbid_resolution(explicit: str | None) -> str:
+        pytest.fail("an injected client must not resolve Tushare credentials")
+
+    monkeypatch.setattr(tushare_mod, "resolve_tushare_token", forbid_resolution)
     injected_src = TushareSource(client=FakeTushareClient())
     assert len(injected_src.fetch_adj_factor_by_date(date(2026, 7, 6))) == 2
-    monkeypatch.undo()
-
-    # Missing token when no client injected -> SOURCE_AUTH_FAILED
-    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
-    no_tok_src = TushareSource()
-    with pytest.raises(errors.QuantError) as exc_info:
-        no_tok_src.fetch_daily_by_date(date(2026, 7, 6))
-    assert exc_info.value.code == errors.SOURCE_AUTH_FAILED
-
-    # HV-3: ts.pro_api(token) raising with token in message MUST redact token
-    secret = "INIT_FAILURE_SECRET_TOKEN_12345"
-    fake_ts = types.SimpleNamespace(__version__="1.4.0")
-
-    def boom_pro_api(tok: str) -> Any:
-        raise RuntimeError(f"pro_api failed for token={tok}")
-
-    fake_ts.pro_api = boom_pro_api
-    real_import = importlib.import_module
-    monkeypatch.setattr(
-        importlib,
-        "import_module",
-        lambda name, package=None: fake_ts if name == "tushare" else real_import(name, package),
-    )
-
-    init_fail_src = TushareSource(token=secret)
-    with pytest.raises(errors.QuantError) as init_exc:
-        init_fail_src.fetch_daily_by_date(date(2026, 7, 6))
-    assert init_exc.value.code == errors.SOURCE_AUTH_FAILED
-    assert secret not in str(init_exc.value)
-    assert "***REDACTED***" in str(init_exc.value)
 
 
 class FakeAKShareClient:
@@ -1449,29 +1416,21 @@ def test_probe_handles_tushare_denied_b_share_note_minimal_samples_and_redaction
     assert manifest.providers["tushare"].datasets["daily"].status == "verified"
 
 
-def test_lazy_sdk_imports_raise_cfg_invalid_when_optional_extras_missing(
+def test_lazy_akshare_sdk_import_raises_cfg_invalid_when_optional_extra_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import importlib
 
     from qw.data.sources.akshare import AKShareSource
-    from qw.data.sources.tushare import TushareSource
 
     real_import = importlib.import_module
 
     def fake_import(name: str, package: str | None = None) -> Any:
-        if name in ("tushare", "akshare"):
+        if name == "akshare":
             raise ImportError(f"simulated missing optional package: {name}")
         return real_import(name, package)
 
     monkeypatch.setattr(importlib, "import_module", fake_import)
-
-    ts_src = TushareSource(token="dummy_token_for_import_check")
-    assert ts_src.sdk_version is None
-    with pytest.raises(errors.QuantError) as ts_exc:
-        ts_src.fetch_daily_by_date(date(2026, 7, 6))
-    assert ts_exc.value.code == errors.CFG_INVALID
-    assert "dummy_token_for_import_check" not in str(ts_exc.value)
 
     ak_src = AKShareSource()
     assert ak_src.sdk_version is None

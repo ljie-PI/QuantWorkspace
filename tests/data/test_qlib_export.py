@@ -1681,7 +1681,7 @@ def test_cli_check_blocks_on_layer1_blocker_and_layer2_spot_mismatch(
     store.write_canonical("daily", bad_daily, source="tushare")
     store.write_canonical("adj_factor", tables["adj_factor"], source="tushare")
 
-    monkeypatch.setenv("QUANT_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("QUANT_DATA_DIR", str(tmp_path / "not-the-cli-data-dir"))
     monkeypatch.setenv("QUANT_RUNS_DIR", str(runs_dir))
 
     primary = _SyntheticPrimarySource(**tables)
@@ -1689,10 +1689,20 @@ def test_cli_check_blocks_on_layer1_blocker_and_layer2_spot_mismatch(
     ak = _SyntheticAkshareSource(day_spot)
 
     def _factory(cfg: SourcesConfig, paths: RuntimePathsConfig) -> dict[str, DataSource]:
+        assert paths.data_dir == data_dir
         return {"tushare": primary, "akshare": ak}
 
     rc_l1 = main(
-        ["data", "check", "--date", target_date.isoformat(), "--layer", "1"],
+        [
+            "data",
+            "check",
+            "--data-dir",
+            str(data_dir),
+            "--date",
+            target_date.isoformat(),
+            "--layer",
+            "1",
+        ],
         source_factory=_factory,
         now_fn=lambda: now_dt,
     )
@@ -1712,7 +1722,16 @@ def test_cli_check_blocks_on_layer1_blocker_and_layer2_spot_mismatch(
     ak._spot_df = mismatch_spot
 
     rc_l2 = main(
-        ["data", "check", "--date", target_date.isoformat(), "--layer", "2"],
+        [
+            "data",
+            "check",
+            "--data-dir",
+            str(data_dir),
+            "--date",
+            target_date.isoformat(),
+            "--layer",
+            "2",
+        ],
         source_factory=_factory,
         now_fn=lambda: now_dt,
     )
@@ -1741,7 +1760,7 @@ def test_cli_redacts_tushare_token_on_auth_error(
 
     failing_primary = _SyntheticPrimarySource(
         **tables,
-        fail_auth_message=f"invalid token={secret_token}",
+        fail_auth_message=f"access denied for credential {secret_token}",
     )
     ak = _SyntheticAkshareSource(tables["daily"].head(1))
 
@@ -1773,6 +1792,10 @@ def test_cli_redacts_tushare_token_on_auth_error(
     assert metas[0].error_code == SOURCE_AUTH_FAILED
     raw_meta_text = next(runs_dir.glob("*/run_meta.json")).read_text(encoding="utf-8")
     assert secret_token not in raw_meta_text
+    key = f"{cal_dates[0].isoformat()}_{cal_dates[1].isoformat()}"
+    checkpoint = DataStore(data_dir).get_checkpoint("stock_basic", key)
+    assert checkpoint is not None and checkpoint.status == "failed"
+    assert checkpoint.note is not None and secret_token not in checkpoint.note
 
 
 # ---------------------------------------------------------------------------
