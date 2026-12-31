@@ -55,6 +55,11 @@ _DEFAULT_VERIFY_SOURCES: tuple[str, ...] = ("akshare",)
 _LAYER2_MIN_COVERAGE = 0.85
 _LAYER2_SNAPSHOT_COLUMNS = ("trade_date", "instrument_id", "close", "turnover_cny")
 _LAYER1_VIEWS: tuple[str, ...] = ("daily", "adj_factor", "dividend", "trade_cal")
+_INVALID_OHLC_SQL = """
+    open IS NULL OR high IS NULL OR low IS NULL OR close IS NULL
+    OR NOT isfinite(open) OR NOT isfinite(high) OR NOT isfinite(low) OR NOT isfinite(close)
+    OR low <= 0 OR high < GREATEST(open, close) OR low > LEAST(open, close)
+"""
 _FALLBACK_ELIGIBLE_ERROR_CODES: frozenset[str] = frozenset(
     {
         SOURCE_UNSUPPORTED,
@@ -98,6 +103,38 @@ class _PendingLayer1Check:
     affected_count: int = 0
     sample_df: pd.DataFrame | None = None
     sample_filename: str | None = None
+
+
+def _market_anomaly_checks(
+    rows: pd.DataFrame, check_id: str, trade_date: date
+) -> list[_PendingLayer1Check]:
+    if rows.empty:
+        return [_PendingLayer1Check(check_id, "pass", "no anomalies")]
+
+    checks: list[_PendingLayer1Check] = []
+    levels: tuple[tuple[str, CheckSeverity], ...] = (("BLOCK", "blocker"), ("WARN", "warning"))
+    for label, severity in levels:
+        sample = rows.loc[rows["severity"] == label]
+        if not sample.empty:
+            suffix = "_warning" if severity == "warning" else ""
+            row_check_id = check_id + suffix
+            checks.append(
+                _PendingLayer1Check(
+                    row_check_id,
+                    severity,
+                    f"{len(sample)} row(s) flagged by {check_id} on {trade_date.isoformat()}",
+                    len(sample),
+                    sample,
+                    f"{row_check_id}_{trade_date:%Y%m%d}.csv",
+                )
+            )
+    skipped = rows.loc[rows["severity"] == "NOT_COMPARED"]
+    if not skipped.empty:
+        counts = ", ".join(
+            f"{reason}: {n}" for reason, n in skipped["reason"].value_counts().items()
+        )
+        checks.append(_PendingLayer1Check("transition_not_compared", "pass", counts, len(skipped)))
+    return checks
 
 
 @dataclass
@@ -450,7 +487,6 @@ class DataQualityChecker:
         items: list[QualityCheckItem] = []
         written_files: dict[str, Path] = {}
         consolidated_frames: list[pd.DataFrame] = []
-        consolidated_seen: set[str] = set()
 
         for pending in pending_checks:
             sample_uri: str | None = None
@@ -460,16 +496,16 @@ class DataQualityChecker:
                 and pending.sample_filename is not None
             ):
                 if pending.sample_filename not in written_files:
-                    written_files[pending.sample_filename] = _atomic_write_csv(
-                        pending.sample_df,
-                        self.artifacts_dir / pending.sample_filename,
-                    )
-                sample_uri = str(written_files[pending.sample_filename])
-                if pending.sample_filename not in consolidated_seen:
-                    consolidated_seen.add(pending.sample_filename)
                     tagged = pending.sample_df.copy()
                     tagged.insert(0, "check_id", pending.check_id)
+                    tagged["severity"] = "BLOCK" if pending.severity == "blocker" else "WARN"
+                    tagged["rule"] = tagged["reason"] if "reason" in tagged else pending.check_id
+                    written_files[pending.sample_filename] = _atomic_write_csv(
+                        tagged,
+                        self.artifacts_dir / pending.sample_filename,
+                    )
                     consolidated_frames.append(tagged)
+                sample_uri = str(written_files[pending.sample_filename])
 
             items.append(
                 QualityCheckItem(
@@ -580,7 +616,7 @@ class DataQualityChecker:
         self, con: duckdb.DuckDBPyConnection, trade_date: date
     ) -> _PendingLayer1Check:
         bad_df = con.execute(
-            """
+            f"""
             SELECT
                 trade_date,
                 instrument_id,
@@ -594,14 +630,7 @@ class DataQualityChecker:
                 'ohlc_order_or_non_finite' AS reason
             FROM daily
             WHERE trade_date = ?
-              AND (
-                  open IS NULL OR high IS NULL OR low IS NULL OR close IS NULL
-                  OR NOT isfinite(open) OR NOT isfinite(high)
-                  OR NOT isfinite(low) OR NOT isfinite(close)
-                  OR low <= 0
-                  OR high < GREATEST(open, close)
-                  OR low > LEAST(open, close)
-              )
+              AND ({_INVALID_OHLC_SQL})
             ORDER BY instrument_id
             """,
             [trade_date],
@@ -631,78 +660,40 @@ class DataQualityChecker:
 
     def _layer1_check_avg_price_unit(
         self, con: duckdb.DuckDBPyConnection, trade_date: date
-    ) -> _PendingLayer1Check:
-        bad_df = con.execute(
-            """
-            SELECT
-                trade_date,
-                instrument_id,
-                open,
-                high,
-                low,
-                close,
-                volume_shares,
-                turnover_cny,
-                CASE
-                    WHEN volume_shares IS NOT NULL AND volume_shares > 0
-                    THEN turnover_cny / CAST(volume_shares AS DOUBLE)
-                    ELSE NULL
-                END AS avg_price,
-                source,
-                CASE
-                    WHEN volume_shares IS NULL OR volume_shares < 0 THEN 'negative_or_null_volume'
+    ) -> list[_PendingLayer1Check]:
+        rows = con.execute(
+            f"""
+            WITH avg_prices AS (
+                SELECT *, volume_shares AS volume, turnover_cny AS amount,
+                       CASE WHEN volume_shares > 0 THEN turnover_cny / volume_shares END
+                           AS avg_price
+                FROM daily WHERE trade_date = ?
+            ),
+            classified AS (
+                SELECT *, CASE
+                    WHEN volume_shares IS NULL OR NOT isfinite(volume_shares) OR volume_shares < 0
+                        THEN 'negative_or_non_finite_volume'
                     WHEN turnover_cny IS NULL OR NOT isfinite(turnover_cny) OR turnover_cny < 0
                         THEN 'negative_or_non_finite_turnover'
-                    WHEN volume_shares = 0 AND turnover_cny > 0
-                        THEN 'zero_volume_with_positive_turnover'
-                    ELSE 'avg_price_outside_low_high_band'
+                    WHEN (volume_shares = 0) <> (turnover_cny = 0)
+                        THEN 'volume_amount_single_zero'
+                    WHEN {_INVALID_OHLC_SQL} THEN 'ohlc_order_or_non_finite'
+                    WHEN avg_price < 0.5 * low OR avg_price > 2.0 * high
+                        THEN 'avg_price_outside_hard_band'
+                    WHEN avg_price < 0.99 * low OR avg_price > 1.01 * high
+                        THEN 'avg_price_outside_ohlc_band'
                 END AS reason
-            FROM daily
-            WHERE trade_date = ?
-              AND (
-                  volume_shares IS NULL
-                  OR volume_shares < 0
-                  OR turnover_cny IS NULL
-                  OR NOT isfinite(turnover_cny)
-                  OR turnover_cny < 0
-                  OR (volume_shares = 0 AND turnover_cny > 0)
-                  OR (
-                      volume_shares > 0
-                      AND (
-                          low IS NULL OR high IS NULL
-                          OR NOT isfinite(low) OR NOT isfinite(high)
-                          OR low <= 0 OR high <= 0
-                          OR (turnover_cny / CAST(volume_shares AS DOUBLE)) < low * 0.99
-                          OR (turnover_cny / CAST(volume_shares AS DOUBLE)) > high * 1.01
-                      )
-                  )
-              )
+                FROM avg_prices
+            )
+            SELECT *, CASE WHEN reason = 'avg_price_outside_ohlc_band'
+                          THEN 'WARN' ELSE 'BLOCK' END AS severity
+            FROM classified WHERE reason IS NOT NULL
             ORDER BY instrument_id
             """,
             [trade_date],
         ).fetchdf()
 
-        if bad_df.empty:
-            return _PendingLayer1Check(
-                check_id="layer1_avg_price_unit",
-                severity="pass",
-                message=(
-                    "all active bars satisfy turnover_cny / volume_shares in "
-                    "[low * 0.99, high * 1.01]"
-                ),
-            )
-
-        return _PendingLayer1Check(
-            check_id="layer1_avg_price_unit",
-            severity="blocker",
-            message=(
-                f"{len(bad_df)} row(s) failed anti-unit-confusion average-price check "
-                f"on {trade_date.isoformat()}"
-            ),
-            affected_count=len(bad_df),
-            sample_df=bad_df,
-            sample_filename=f"layer1_avg_price_unit_{trade_date.strftime('%Y%m%d')}.csv",
-        )
+        return _market_anomaly_checks(rows, "layer1_avg_price_unit", trade_date)
 
     def _layer1_check_coverage_drop(
         self,
@@ -917,234 +908,112 @@ class DataQualityChecker:
         )
 
     def _layer1_check_ex_dividend_consistency(
-        self, con: duckdb.DuckDBPyConnection, trade_date: date
+        self, con: duckdb.DuckDBPyConnection, trade_date: date, *, has_trade_cal: bool
     ) -> list[_PendingLayer1Check]:
-        ex_df = con.execute(
-            """
-            WITH ex_events_cte AS (
-                SELECT
-                    instrument_id,
-                    ex_date,
-                    SUM(COALESCE(cash_div_per_share, 0.0)) AS cash_div_per_share,
-                    SUM(COALESCE(bonus_ratio, 0.0)) AS bonus_ratio,
-                    BOOL_OR(
-                        (cash_div_per_share IS NOT NULL AND NOT isfinite(cash_div_per_share))
-                        OR (bonus_ratio IS NOT NULL AND NOT isfinite(bonus_ratio))
-                        OR COALESCE(cash_div_per_share, 0.0) < 0
-                        OR COALESCE(bonus_ratio, 0.0) < 0
-                    ) AS has_invalid_div
-                FROM dividend
-                WHERE ex_date = ?
-                GROUP BY instrument_id, ex_date
+        if has_trade_cal:
+            prior = con.execute(
+                """
+                SELECT MAX(trade_date) FROM trade_cal
+                WHERE trade_date < $day AND is_open
+                  AND EXISTS (SELECT 1 FROM trade_cal WHERE trade_date = $day AND is_open)
+                """,
+                {"day": trade_date},
+            ).fetchone()
+        else:
+            prior = con.execute(
+                "SELECT MAX(trade_date) FROM daily WHERE trade_date < ?", [trade_date]
+            ).fetchone()
+        prev_day = prior[0] if prior is not None else None
+        rows = con.execute(
+            f"""
+            WITH ex_events AS (
+                SELECT instrument_id,
+                       SUM(cash_div_per_share) AS cash_div_per_share,
+                       SUM(bonus_ratio) AS bonus_ratio,
+                       COUNT(end_date) > COUNT(DISTINCT end_date) AS duplicate_dividend_key,
+                       BOOL_OR(end_date IS NULL OR instrument_id IS NULL OR TRIM(instrument_id) = ''
+                               OR cash_div_per_share IS NULL OR NOT isfinite(cash_div_per_share)
+                               OR cash_div_per_share < 0 OR bonus_ratio IS NULL
+                               OR NOT isfinite(bonus_ratio) OR bonus_ratio < 0) AS invalid_dividend
+                FROM dividend WHERE ex_date = $day GROUP BY instrument_id
             ),
-            prev_daily_cte AS (
-                SELECT
-                    d.instrument_id,
-                    d.trade_date AS prev_daily_date,
-                    d.close AS prev_close,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY d.instrument_id ORDER BY d.trade_date DESC
-                    ) AS rn
-                FROM daily d
-                INNER JOIN ex_events_cte e ON d.instrument_id = e.instrument_id
-                WHERE d.trade_date < ?
+            traded_bars AS (
+                SELECT instrument_id, trade_date, close, pre_close, volume_shares, a.adj_factor
+                FROM daily LEFT JOIN adj_factor a USING (instrument_id, trade_date)
+                WHERE trade_date IN ($day, $prev_day) AND volume_shares > 0
+                  AND turnover_cny IS NOT NULL AND isfinite(turnover_cny) AND turnover_cny > 0
+                  AND NOT ({_INVALID_OHLC_SQL})
             ),
-            prev_adj_cte AS (
-                SELECT
-                    a.instrument_id,
-                    a.trade_date AS prev_adj_date,
-                    a.adj_factor AS adj_prev,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY a.instrument_id ORDER BY a.trade_date DESC
-                    ) AS rn
-                FROM adj_factor a
-                INNER JOIN ex_events_cte e ON a.instrument_id = e.instrument_id
-                WHERE a.trade_date < ?
+            ratios AS (
+                SELECT CAST($day AS DATE) AS trade_date, $prev_day AS prev_open_day, instrument_id,
+                       t.close, t.pre_close, t.volume_shares, p.close AS prev_close,
+                       p.adj_factor AS adj_prev, t.adj_factor AS adj_curr,
+                       e.cash_div_per_share, e.bonus_ratio, e.invalid_dividend,
+                       e.duplicate_dividend_key,
+                       adj_curr / NULLIF(adj_prev, 0) AS actual_ratio,
+                       prev_close / NULLIF(t.pre_close, 0) AS reference_ratio,
+                       prev_close * (1 + COALESCE(e.bonus_ratio, 0)) /
+                           NULLIF(prev_close - COALESCE(e.cash_div_per_share, 0), 0)
+                           AS theoretical_ratio,
+                       prev_close / NULLIF(actual_ratio, 0) AS expected_pre_close
+                FROM (SELECT * FROM traded_bars WHERE trade_date = $day) t
+                FULL JOIN ex_events e USING (instrument_id)
+                LEFT JOIN (SELECT * FROM traded_bars WHERE trade_date = $prev_day) p
+                    USING (instrument_id)
             ),
-            curr_adj_cte AS (
-                SELECT
-                    a.instrument_id,
-                    a.adj_factor AS adj_curr
-                FROM adj_factor a
-                INNER JOIN ex_events_cte e ON a.instrument_id = e.instrument_id
-                WHERE a.trade_date = ?
+            classified AS (
+                SELECT *, CASE
+                    WHEN duplicate_dividend_key THEN 'duplicate_dividend_primary_key'
+                    WHEN invalid_dividend OR NOT isfinite(cash_div_per_share)
+                        OR NOT isfinite(bonus_ratio) THEN 'invalid_dividend_values'
+                    WHEN cash_div_per_share >= prev_close THEN 'prev_close_le_cash_div_per_share'
+                    WHEN close IS NOT NULL AND
+                        (adj_curr IS NULL OR NOT isfinite(adj_curr) OR adj_curr <= 0)
+                        THEN 'missing_or_invalid_current_adj_factor'
+                    WHEN close IS NULL THEN 'no_valid_current_trade'
+                    WHEN pre_close IS NOT NULL AND (NOT isfinite(pre_close) OR pre_close <= 0)
+                        THEN 'invalid_pre_close'
+                    WHEN $prev_day IS NULL THEN 'no_previous_open_day'
+                    WHEN prev_close IS NULL THEN 'no_valid_previous_trade'
+                    WHEN adj_prev IS NULL OR NOT isfinite(adj_prev) OR adj_prev <= 0
+                        THEN 'missing_or_invalid_previous_adj_factor'
+                    WHEN pre_close IS NULL THEN 'invalid_pre_close'
+                    WHEN theoretical_ratio > 1 AND
+                        (actual_ratio < 1 - $tol OR reference_ratio < 1 - $tol)
+                        THEN 'reverse_ex_dividend_adjustment'
+                    WHEN actual_ratio <= 0 OR NOT isfinite(actual_ratio)
+                        OR expected_pre_close IS NULL OR NOT isfinite(expected_pre_close)
+                        OR ABS(expected_pre_close - pre_close) >
+                            GREATEST(0.01, pre_close * $tol) + {_FLOAT_ABS_EPS}
+                        THEN 'price_factor_mismatch'
+                    WHEN theoretical_ratio > 1 AND (
+                        (actual_ratio = 1 AND reference_ratio = 1) OR
+                        GREATEST(ABS(actual_ratio - theoretical_ratio),
+                                 ABS(reference_ratio - theoretical_ratio))
+                            > theoretical_ratio * $tol
+                    ) THEN 'non_standard_ex_dividend'
+                    WHEN theoretical_ratio = 1 AND (
+                        (actual_ratio > 1 + {_FLOAT_REL_EPS} AND reference_ratio > 1) OR
+                        (actual_ratio < 1 - {_FLOAT_REL_EPS} AND reference_ratio < 1)
+                    )
+                        THEN 'unexplained_adj_with_matching_pre_close'
+                END AS reason
+                FROM ratios
             )
-            SELECT
-                e.ex_date AS trade_date,
-                e.instrument_id,
-                e.cash_div_per_share,
-                e.bonus_ratio,
-                e.has_invalid_div,
-                pd.prev_daily_date,
-                pd.prev_close,
-                pa.prev_adj_date,
-                pa.adj_prev,
-                ca.adj_curr
-            FROM ex_events_cte e
-            LEFT JOIN prev_daily_cte pd ON e.instrument_id = pd.instrument_id AND pd.rn = 1
-            LEFT JOIN prev_adj_cte pa ON e.instrument_id = pa.instrument_id AND pa.rn = 1
-            LEFT JOIN curr_adj_cte ca ON e.instrument_id = ca.instrument_id
-            ORDER BY e.instrument_id
+            SELECT * EXCLUDE (invalid_dividend, duplicate_dividend_key),
+                   CASE
+                       WHEN reason IN ('no_valid_current_trade', 'no_previous_open_day',
+                                       'no_valid_previous_trade') THEN 'NOT_COMPARED'
+                       WHEN reason IN ('non_standard_ex_dividend',
+                                       'unexplained_adj_with_matching_pre_close') THEN 'WARN'
+                       ELSE 'BLOCK'
+                   END AS severity
+            FROM classified WHERE reason IS NOT NULL
+            ORDER BY instrument_id
             """,
-            [trade_date, trade_date, trade_date, trade_date],
+            {"day": trade_date, "prev_day": prev_day, "tol": self.thresholds.adj_ratio_rel_tol},
         ).fetchdf()
-
-        if ex_df.empty:
-            return [
-                _PendingLayer1Check(
-                    check_id="layer1_ex_dividend_consistency",
-                    severity="pass",
-                    message=f"no ex-dividend events on {trade_date.isoformat()}",
-                )
-            ]
-
-        tol = self.thresholds.adj_ratio_rel_tol
-        blocker_rows: list[dict[str, Any]] = []
-        warning_rows: list[dict[str, Any]] = []
-
-        for row in ex_df.to_dict(orient="records"):
-            inst = str(row["instrument_id"])
-            cash_div_f = _to_finite_float(row["cash_div_per_share"])
-            bonus_f = _to_finite_float(row["bonus_ratio"])
-            has_invalid_div = bool(row["has_invalid_div"])
-            prev_daily_date = _coerce_row_date(row["prev_daily_date"])
-            prev_adj_date = _coerce_row_date(row["prev_adj_date"])
-            prev_close_f = _to_finite_float(row["prev_close"])
-            adj_prev_f = _to_finite_float(row["adj_prev"])
-            adj_curr_f = _to_finite_float(row["adj_curr"])
-
-            base_rec: dict[str, Any] = {
-                "trade_date": trade_date,
-                "instrument_id": inst,
-                "severity": "",
-                "cash_div_per_share": cash_div_f,
-                "bonus_ratio": bonus_f,
-                "prev_daily_date": prev_daily_date,
-                "prev_adj_date": prev_adj_date,
-                "prev_close": prev_close_f,
-                "adj_prev": adj_prev_f,
-                "adj_curr": adj_curr_f,
-                "actual_ratio": None,
-                "theoretical_ratio": None,
-                "rel_diff": None,
-                "reason": "",
-            }
-
-            if (
-                has_invalid_div
-                or cash_div_f is None
-                or bonus_f is None
-                or cash_div_f < 0.0
-                or bonus_f < 0.0
-            ):
-                base_rec["severity"] = "blocker"
-                base_rec["reason"] = "invalid_dividend_values"
-                blocker_rows.append(base_rec)
-                continue
-
-            # Detect genuinely missing prior-day daily history (e.g. first day of store).
-            if prev_daily_date is None:
-                if adj_curr_f is None or adj_curr_f <= 0.0:
-                    base_rec["severity"] = "blocker"
-                    base_rec["reason"] = "missing_or_invalid_ex_date_adj_factor"
-                    blocker_rows.append(base_rec)
-                else:
-                    base_rec["severity"] = "warning"
-                    base_rec["reason"] = "missing_prior_day_history_for_ex_div_check"
-                    warning_rows.append(base_rec)
-                continue
-
-            if prev_adj_date is None or prev_adj_date < prev_daily_date:
-                base_rec["severity"] = "blocker"
-                base_rec["reason"] = "missing_prev_day_adj_factor"
-                blocker_rows.append(base_rec)
-                continue
-
-            if adj_curr_f is None or adj_curr_f <= 0.0:
-                base_rec["severity"] = "blocker"
-                base_rec["reason"] = "missing_or_invalid_ex_date_adj_factor"
-                blocker_rows.append(base_rec)
-                continue
-
-            if adj_prev_f is None or adj_prev_f <= 0.0:
-                base_rec["severity"] = "blocker"
-                base_rec["reason"] = "invalid_prior_adj_factor"
-                blocker_rows.append(base_rec)
-                continue
-
-            if prev_close_f is None or prev_close_f <= 0.0:
-                base_rec["severity"] = "blocker"
-                base_rec["reason"] = "invalid_prev_close"
-                blocker_rows.append(base_rec)
-                continue
-
-            denom = prev_close_f - cash_div_f
-            if denom <= 0.0:
-                base_rec["severity"] = "blocker"
-                base_rec["reason"] = "prev_close_le_cash_div_per_share"
-                blocker_rows.append(base_rec)
-                continue
-
-            actual_ratio = adj_curr_f / adj_prev_f
-            theoretical_ratio = (prev_close_f * (1.0 + bonus_f)) / denom
-            rel_diff = abs(actual_ratio - theoretical_ratio) / theoretical_ratio
-            base_rec["actual_ratio"] = round(actual_ratio, 8)
-            base_rec["theoretical_ratio"] = round(theoretical_ratio, 8)
-            base_rec["rel_diff"] = round(rel_diff, 8)
-
-            if rel_diff > tol + _FLOAT_REL_EPS:
-                base_rec["severity"] = "blocker"
-                base_rec["reason"] = "adj_ratio_mismatch"
-                blocker_rows.append(base_rec)
-
-        combined_rows = [*blocker_rows, *warning_rows]
-        if not combined_rows:
-            return [
-                _PendingLayer1Check(
-                    check_id="layer1_ex_dividend_consistency",
-                    severity="pass",
-                    message=(
-                        f"all {len(ex_df)} ex-dividend event(s) on {trade_date.isoformat()} "
-                        f"matched theoretical adj_factor multiplier within {tol:.4%}"
-                    ),
-                )
-            ]
-
-        sample_df = pd.DataFrame(combined_rows)
-        sample_filename = f"layer1_ex_dividend_consistency_{trade_date.strftime('%Y%m%d')}.csv"
-        pending: list[_PendingLayer1Check] = []
-
-        if blocker_rows:
-            pending.append(
-                _PendingLayer1Check(
-                    check_id="layer1_ex_dividend_consistency",
-                    severity="blocker",
-                    message=(
-                        f"{len(blocker_rows)} ex-dividend instrument(s) failed adj_factor "
-                        f"consistency check (tol={tol:.4%}) on {trade_date.isoformat()}"
-                    ),
-                    affected_count=len(blocker_rows),
-                    sample_df=sample_df,
-                    sample_filename=sample_filename,
-                )
-            )
-
-        if warning_rows:
-            pending.append(
-                _PendingLayer1Check(
-                    check_id="layer1_ex_dividend_missing_history",
-                    severity="warning",
-                    message=(
-                        f"{len(warning_rows)} ex-dividend instrument(s) lacked prior day "
-                        f"history on {trade_date.isoformat()}"
-                    ),
-                    affected_count=len(warning_rows),
-                    sample_df=sample_df,
-                    sample_filename=sample_filename,
-                )
-            )
-
-        return pending
+        return _market_anomaly_checks(rows, "layer1_ex_dividend_consistency", trade_date)
 
     def _availability_datasets(self) -> tuple[str, ...]:
         """Datasets whose sync checkpoints surface availability warnings in Layer 1."""
@@ -1238,7 +1107,7 @@ class DataQualityChecker:
                 )
                 pending.extend(daily_cal_checks)
                 pending.append(self._layer1_check_ohlc_order(con, trade_date))
-                pending.append(self._layer1_check_avg_price_unit(con, trade_date))
+                pending.extend(self._layer1_check_avg_price_unit(con, trade_date))
                 pending.extend(
                     self._layer1_check_coverage_drop(
                         con,
@@ -1248,7 +1117,11 @@ class DataQualityChecker:
                     )
                 )
                 pending.append(self._layer1_check_pk_unique(con, trade_date))
-                pending.extend(self._layer1_check_ex_dividend_consistency(con, trade_date))
+                pending.extend(
+                    self._layer1_check_ex_dividend_consistency(
+                        con, trade_date, has_trade_cal=has_trade_cal
+                    )
+                )
 
             pending.extend(self._layer1_check_dataset_availability(trade_date, distinct_stocks))
 

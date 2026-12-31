@@ -968,6 +968,10 @@ def _export_qlib_unlocked(
                 active_policy.min_listed_sessions,
             )
 
+    # A partial overwrite must not retain the previous export's success marker.
+    manifest_path = out_root / "export_manifest.json"
+    manifest_path.unlink(missing_ok=True)
+
     # Financial PIT export reuses the already prepared/validated in-memory payload after
     # ALL daily in-memory validation and gates, before writing daily pieces.
     financial_result: QlibFinancialExportResult | None = None
@@ -1088,6 +1092,7 @@ def _export_qlib_unlocked(
             fld: np.full(span_len, np.nan, dtype="<f4") for fld in QLIB_BENCHMARK_FIELDS
         }
         prev_valid_close: float | None = None
+        prev_calendar_index = -2
 
         for cal_idx, bar in indexed_idx_rows:
             pos = cal_idx - start_idx
@@ -1107,9 +1112,10 @@ def _export_qlib_unlocked(
             idx_arrays["low"][pos] = np.float32(l_val)
             idx_arrays["close"][pos] = np.float32(c_val)
             idx_arrays["factor"][pos] = np.float32(1.0)
-            if prev_valid_close is not None and prev_valid_close > 0.0:
+            if prev_valid_close is not None and prev_calendar_index == cal_idx - 1:
                 idx_arrays["change"][pos] = np.float32(c_val / prev_valid_close - 1.0)
             prev_valid_close = c_val
+            prev_calendar_index = cal_idx
 
         bench_feat_dir = _ensure_exact_lowercase_dir(features_root, lower_idx)
         for fld in QLIB_BENCHMARK_FIELDS:
@@ -1170,9 +1176,7 @@ def _export_qlib_unlocked(
         out_root / "instruments" / "benchmarks.txt",
     )
 
-    financial_exported = bool(
-        financial_result is not None and financial_result.instrument_count > 0
-    )
+    financial_exported = financial_result is not None and bool(financial_result.files_written)
     manifest = QlibExportManifest(
         schema_version=QLIB_SCHEMA_VERSION,
         exported_at=exported_at,
@@ -1198,10 +1202,7 @@ def _export_qlib_unlocked(
             else {}
         ),
     )
-    manifest_path = _atomic_write_text(
-        manifest.model_dump_json(indent=2) + "\n",
-        out_root / "export_manifest.json",
-    )
+    _atomic_write_text(manifest.model_dump_json(indent=2) + "\n", manifest_path)
 
     return QlibExportResult(
         output_dir=out_root,

@@ -519,7 +519,7 @@ class TestInvalidationMatrix:
             assert store.current_generation("market", d) == g_pre[d] + 1
         assert store.current_generation("market", days[6]) == g_pre[days[6]]
 
-    def test_daily_and_adj_factor_independent_ex_div_nearest_predecessor_long_suspension(
+    def test_daily_and_adj_factor_do_not_fan_out_across_long_suspension(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
@@ -554,30 +554,20 @@ class TestInvalidationMatrix:
         )
         store.write_canonical("dividend", pd.DataFrame([_div_row(d_ex)]))
 
-        # 1) Updating daily on d0 must bump d_ex (long suspension nearest predecessor!)
-        g_ex_0 = store.current_generation("market", d_ex)
-        res1 = store.write_canonical("daily", pd.DataFrame([_daily_row(d0, close=12.0, vol=0.0)]))
-        assert d_ex in res1.bumped_market_dates
-        assert store.current_generation("market", d_ex) == g_ex_0 + 1
-
-        # 2) Closer daily row on d8 changes nearest predecessor (d0 -> d8) -> bumps d_ex
-        g_ex_1 = store.current_generation("market", d_ex)
-        res2 = store.write_canonical("daily", pd.DataFrame([_daily_row(d8, close=12.5)]))
-        assert d_ex in res2.bumped_market_dates
-        assert store.current_generation("market", d_ex) == g_ex_1 + 1
-
-        # 3) Now updating daily on d0 does NOT bump d_ex (nearest daily predecessor is d8, not d0!)
-        g_ex_2 = store.current_generation("market", d_ex)
-        res3 = store.write_canonical("daily", pd.DataFrame([_daily_row(d0, close=13.0, vol=0.0)]))
-        assert d_ex not in res3.bumped_market_dates
-        assert store.current_generation("market", d_ex) == g_ex_2
-
-        # 4) Independence: adj_factor STILL only has d0 < d_ex (no d8 in adj_factor!),
-        # so updating adj_factor on d0 MUST STILL bump d_ex!
-        g_ex_3 = store.current_generation("market", d_ex)
-        res4 = store.write_canonical("adj_factor", pd.DataFrame([_adj_row(d0, factor=1.01)]))
-        assert d_ex in res4.bumped_market_dates
-        assert store.current_generation("market", d_ex) == g_ex_3 + 1
+        generation = store.current_generation("market", d_ex)
+        daily = store.write_canonical("daily", pd.DataFrame([_daily_row(d0, close=12.0, vol=0.0)]))
+        factors = store.write_canonical("adj_factor", pd.DataFrame([_adj_row(d0, factor=1.01)]))
+        assert daily.bumped_market_dates == factors.bumped_market_dates == (d0,)
+        assert store.current_generation("market", d_ex) == generation
+        nearby = store.write_canonical("daily", pd.DataFrame([_daily_row(d8, close=12.5)]))
+        assert nearby.bumped_market_dates == (d8, d_ex)
+        far_generation = store.current_generation("market", d_ex)
+        calendar = store.write_canonical(
+            "trade_cal",
+            pd.DataFrame([{"exchange": "XSHG", "trade_date": days[1], "is_open": False}]),
+        )
+        assert calendar.bumped_market_dates == tuple(days[:7])
+        assert store.current_generation("market", d_ex) == far_generation
 
     def test_adj_factor_trailing_five_window_and_sixth_day_untouched(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
@@ -635,13 +625,13 @@ class TestInvalidationMatrix:
         )
         assert res_same_or.bumped_market_dates == ()
 
-        # Inserting an explicit closed day (2026-07-04) bumps 2026-07-04 only, no fanout!
+        # A newly explicit closed day only affects itself and neighboring open sessions.
         d_closed = date(2026, 7, 4)
         res_closed = store.write_canonical(
             "trade_cal",
             pd.DataFrame([{"exchange": "XSHG", "trade_date": d_closed, "is_open": False}]),
         )
-        assert res_closed.bumped_market_dates == (d_closed,)
+        assert res_closed.bumped_market_dates == (days[2], d_closed, days[3])
 
         # Flipping days[2] (2026-07-03) from open -> closed changes trailing-5 inputs of days[3..6],
         # INCLUDING days[6] which is NOT in local trade_cal (only in observed_market_dates)!
@@ -653,7 +643,7 @@ class TestInvalidationMatrix:
         assert days[2] in res_flip.bumped_market_dates
         assert days[6] in res_flip.bumped_market_dates
         assert days[0] not in res_flip.bumped_market_dates
-        assert days[1] not in res_flip.bumped_market_dates
+        assert days[1] in res_flip.bumped_market_dates
         assert store.current_generation("market", days[6]) == g_pre_flip[days[6]] + 1
 
     def test_four_extended_market_tables_bump_day_only_no_fanout(self, tmp_path: Path) -> None:

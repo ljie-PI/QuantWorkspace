@@ -7,6 +7,7 @@ import math
 import numbers
 import re
 import uuid
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -937,23 +938,9 @@ def _aggregate_trade_cal_states(df: pd.DataFrame) -> dict[date, str]:
     return states
 
 
-def _trailing_five_coverage_inputs(
-    target_date: date,
-    cal_states: dict[date, str],
-    daily_counts: dict[date, int],
-) -> tuple[tuple[date, int], ...]:
-    """Compute exact trailing-5 coverage inputs for ``target_date`` matching ``quality.py``."""
-    if cal_states:
-        open_prior = sorted(
-            (d for d, st in cal_states.items() if st == "open" and d < target_date),
-            reverse=True,
-        )[:5]
-        return tuple((d, daily_counts.get(d, 0)) for d in open_prior)
-    daily_prior = sorted(
-        (d for d, cnt in daily_counts.items() if cnt > 0 and d < target_date),
-        reverse=True,
-    )[:5]
-    return tuple((d, daily_counts[d]) for d in daily_prior)
+def _trailing_five_dates(sessions: list[date], target: date) -> list[date]:
+    stop = bisect_left(sessions, target)
+    return sessions[max(0, stop - 5) : stop]
 
 
 def _extract_arrow_dates_strict(
@@ -2303,7 +2290,6 @@ class DataStore:
                 if inserted > 0 or updated > 0:
                     affected_keys = self._compute_affected_generation_keys(
                         spec,
-                        target,
                         existing_df,
                         merged_df,
                         changed_rows,
@@ -2433,66 +2419,17 @@ class DataStore:
         tbl = pq.read_table(cal_path, columns=["trade_date", "is_open"])
         return _aggregate_trade_cal_states(_arrow_to_df(tbl))
 
-    def _read_daily_distinct_counts_unlocked(
-        self,
-        *,
-        override_target: Path | None = None,
-        override_df: pd.DataFrame | None = None,
-    ) -> dict[date, int]:
-        insts_by_date: dict[date, set[str]] = {}
-        override_resolved = override_target.resolve() if override_target is not None else None
+    def _read_daily_dates_unlocked(self) -> set[date]:
+        dates: set[date] = set()
         for path in self.canonical_files("daily"):
-            if override_resolved is not None and path.resolve() == override_resolved:
-                continue
             tbl = pq.read_table(path, columns=["trade_date", "instrument_id"])
-            for d_val, inst_val in zip(
-                tbl.column("trade_date").to_pylist(),
-                tbl.column("instrument_id").to_pylist(),
-                strict=True,
-            ):
-                d = _coerce_optional_date(d_val)
-                if d is not None and inst_val is not None:
-                    insts_by_date.setdefault(d, set()).add(str(inst_val))
-        if override_df is not None and not override_df.empty:
-            for d_val, inst_val in zip(
-                override_df["trade_date"].tolist(),
-                override_df["instrument_id"].tolist(),
-                strict=True,
-            ):
-                d = _coerce_optional_date(d_val)
-                if d is not None and not _is_null(inst_val):
-                    insts_by_date.setdefault(d, set()).add(str(inst_val))
-        return {d: len(insts) for d, insts in insts_by_date.items() if insts}
-
-    def _read_dataset_dates_by_instrument_unlocked(
-        self,
-        dataset: str,
-        instruments: set[str],
-    ) -> dict[str, set[date]]:
-        dates_by_inst: dict[str, set[date]] = {inst: set() for inst in instruments}
-        if not instruments:
-            return dates_by_inst
-        for path in self.canonical_files(dataset):
-            tbl = pq.read_table(path, columns=["trade_date", "instrument_id"])
-            for d_val, inst_val in zip(
-                tbl.column("trade_date").to_pylist(),
-                tbl.column("instrument_id").to_pylist(),
-                strict=True,
-            ):
-                if inst_val is None:
-                    continue
-                inst_str = str(inst_val)
-                if inst_str not in dates_by_inst:
-                    continue
-                d = _coerce_optional_date(d_val)
-                if d is not None:
-                    dates_by_inst[inst_str].add(d)
-        return dates_by_inst
+            days = tbl.column("trade_date").filter(tbl.column("instrument_id").is_valid())
+            dates.update(d for d in days.unique().to_pylist() if d is not None)
+        return dates
 
     def _compute_affected_generation_keys(
         self,
         spec: DatasetSpec,
-        target: Path,
         existing_df: pd.DataFrame,
         merged_df: pd.DataFrame,
         changed_rows: Sequence[tuple[dict[str, Any] | None, dict[str, Any]]],
@@ -2538,87 +2475,42 @@ class DataStore:
             if not effective_changed:
                 return set()
             bumped = set(effective_changed)
-            min_d = min(effective_changed)
-            observed = self._observed_market_dates_set_unlocked()
-            future_targets = [t for t in observed if t > min_d]
-            if future_targets:
-                daily_counts = self._read_daily_distinct_counts_unlocked()
-                for t in future_targets:
-                    pre_in = _trailing_five_coverage_inputs(t, pre_cal, daily_counts)
-                    post_in = _trailing_five_coverage_inputs(t, post_cal, daily_counts)
-                    if pre_in != post_in:
-                        bumped.add(t)
+            pre_open = sorted(d for d, st in pre_cal.items() if st == "open")
+            post_open = sorted(d for d, st in post_cal.items() if st == "open")
+            for d in effective_changed:
+                width = 5 if (pre_cal.get(d) == "open") != (post_cal.get(d) == "open") else 1
+                for sessions in (pre_open, post_open):
+                    i = bisect_left(sessions, d)
+                    j = bisect_right(sessions, d)
+                    bumped.update(sessions[max(0, i - 1) : i])
+                    bumped.update(sessions[j : j + width])
+            pre_coverage = pre_open if pre_cal else sorted(self._read_daily_dates_unlocked())
+            for t in self._observed_market_dates_set_unlocked() - bumped:
+                if _trailing_five_dates(pre_coverage, t) != _trailing_five_dates(post_open, t):
+                    bumped.add(t)
             return {("market", d.isoformat()) for d in bumped}
 
         if spec.name in ("daily", "adj_factor"):
             changed_dates: set[date] = set()
-            changed_by_inst: dict[str, set[date]] = {}
             for _, new_row in changed_rows:
                 d = _coerce_optional_date(new_row.get("trade_date"))
-                inst = new_row.get("instrument_id")
                 if d is not None:
                     changed_dates.add(d)
-                    if not _is_null(inst):
-                        changed_by_inst.setdefault(str(inst), set()).add(d)
             if not changed_dates:
                 return set()
 
             bumped = set(changed_dates)
-            min_d = min(changed_dates)
-            observed = self._observed_market_dates_set_unlocked()
-            future_targets = [t for t in observed if t > min_d]
-            if future_targets:
-                cal_states = self._read_trade_cal_states_unlocked()
-                pre_daily = self._read_daily_distinct_counts_unlocked()
-                post_daily = (
-                    self._read_daily_distinct_counts_unlocked(
-                        override_target=target,
-                        override_df=merged_df,
-                    )
-                    if spec.name == "daily"
-                    else pre_daily
-                )
-                for t in future_targets:
-                    pre_in = _trailing_five_coverage_inputs(t, cal_states, pre_daily)
-                    post_in = _trailing_five_coverage_inputs(t, cal_states, post_daily)
-                    window_dates = {x for x, _ in pre_in} | {x for x, _ in post_in}
-                    if pre_in != post_in or (changed_dates & window_dates):
-                        bumped.add(t)
-
-            # Independent nearest-earlier-record ex-dividend fanout (no is_open/vol/value filter)
-            if changed_by_inst:
-                div_events: list[tuple[str, date]] = []
-                for path in self.canonical_files("dividend"):
-                    tbl = pq.read_table(path, columns=["instrument_id", "ex_date"])
-                    for inst_val, ex_val in zip(
-                        tbl.column("instrument_id").to_pylist(),
-                        tbl.column("ex_date").to_pylist(),
-                        strict=True,
-                    ):
-                        if inst_val is None:
-                            continue
-                        inst_str = str(inst_val)
-                        inst_changed = changed_by_inst.get(inst_str)
-                        if not inst_changed:
-                            continue
-                        ex_d = _coerce_optional_date(ex_val)
-                        if ex_d is not None and ex_d > min(inst_changed):
-                            div_events.append((inst_str, ex_d))
-                if div_events:
-                    matched_insts = {inst for inst, _ in div_events}
-                    pre_dates_by_inst = self._read_dataset_dates_by_instrument_unlocked(
-                        spec.name, matched_insts
-                    )
-                    for inst_str, ex_d in div_events:
-                        inst_changed = changed_by_inst[inst_str]
-                        pre_dates = pre_dates_by_inst[inst_str]
-                        post_dates = pre_dates | inst_changed
-                        pre_nearest = max((x for x in pre_dates if x < ex_d), default=None)
-                        post_nearest = max((x for x in post_dates if x < ex_d), default=None)
-                        if post_nearest != pre_nearest or (
-                            pre_nearest is not None and pre_nearest in inst_changed
-                        ):
-                            bumped.add(ex_d)
+            cal_states = self._read_trade_cal_states_unlocked()
+            if cal_states:
+                sessions = sorted(d for d, st in cal_states.items() if st == "open")
+            else:
+                daily_dates = self._read_daily_dates_unlocked()
+                if spec.name == "daily":
+                    daily_dates.update(changed_dates)
+                sessions = sorted(daily_dates)
+            for t in self._observed_market_dates_set_unlocked() - bumped:
+                if changed_dates.intersection(_trailing_five_dates(sessions, t)):
+                    bumped.add(t)
 
             return {("market", d.isoformat()) for d in bumped}
 

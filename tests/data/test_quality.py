@@ -136,13 +136,21 @@ def _make_clean_daily_rows(
                 "high": high_p,
                 "low": low_p,
                 "close": close,
-                "pre_close": open_p,
+                "pre_close": close,
                 "volume_shares": vol,
                 "turnover_cny": turnover,
                 "source": source,
             }
         )
     return pd.DataFrame(rows)
+
+
+def _write_clean_layer1_bars(store: DataStore, bars: pd.DataFrame) -> None:
+    store.write_canonical("daily", bars)
+    store.write_canonical(
+        "adj_factor",
+        bars[["trade_date", "instrument_id", "source"]].assign(adj_factor=1.0),
+    )
 
 
 class TestLayer1HardQualityChecks:
@@ -156,8 +164,10 @@ class TestLayer1HardQualityChecks:
         td_live = date(2026, 7, 6)
         td_hist = date(2026, 7, 3)
 
-        store.write_canonical("daily", _make_clean_daily_rows(td_hist, count=6))
-        store.write_canonical("daily", _make_clean_daily_rows(td_live, count=6))
+        bars = pd.concat(
+            [_make_clean_daily_rows(td_hist, count=6), _make_clean_daily_rows(td_live, count=6)]
+        )
+        _write_clean_layer1_bars(store, bars)
 
         live_clock = datetime(2026, 7, 6, 15, 35, 0, tzinfo=SHANGHAI_TZ)
         checker = DataQualityChecker(
@@ -256,6 +266,47 @@ class TestLayer1HardQualityChecks:
         sample_df = pd.read_csv(Path(avg_check.sample_uri or ""))
         assert set(sample_df["instrument_id"]) == {"XSHG:600001", "XSHG:600002"}
 
+    def test_avg_price_hard_and_soft_bounds_have_row_level_diagnostics(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        day = date(2026, 7, 6)
+        volume = 100
+        prices = [1.0, 1000.0, 0.01, 4.99, 20.01, 0, 5, 20, 9.9, 10.1, 0, 10, math.inf]
+        bars = _make_clean_daily_rows(day, count=len(prices)).assign(
+            open=10.0,
+            high=10.0,
+            low=10.0,
+            close=10.0,
+            volume_shares=volume,
+            turnover_cny=[p * volume for p in prices],
+        )
+        bars.loc[10, "volume_shares"] = 0  # valid double zero
+        bars.loc[11, "open"] = 11  # invalid OHLC
+        store.write_canonical("daily", bars)
+        store.write_canonical(
+            "adj_factor",
+            bars[["trade_date", "instrument_id", "source"]].assign(adj_factor=1.0),
+        )
+        report = run_layer1(store, day, now_fn=lambda: datetime(2026, 7, 7, tzinfo=SHANGHAI_TZ))
+        assert report.status == "blocked"
+        rows = pd.read_csv(Path(report.report_uri or ""))
+        blocks = rows.loc[rows["check_id"] == "layer1_avg_price_unit"]
+        warns = rows.loc[rows["check_id"] == "layer1_avg_price_unit_warning"]
+        assert blocks["severity"].tolist() == ["BLOCK"] * 8
+        assert set(blocks["reason"]) == {
+            "avg_price_outside_hard_band",
+            "volume_amount_single_zero",
+            "ohlc_order_or_non_finite",
+            "negative_or_non_finite_turnover",
+        }
+        assert warns["severity"].tolist() == ["WARN"] * 2
+        assert set(warns["rule"]) == {"avg_price_outside_ohlc_band"}
+        assert warns[["low", "high", "avg_price", "volume", "amount"]].values.tolist() == [
+            [10, 10, 5, 100, 500],
+            [10, 10, 20, 100, 2000],
+        ]
+
     def test_ohlc_inversion_and_non_finite_prices_trigger_blocker(
         self, tmp_path: Path
     ) -> None:
@@ -302,12 +353,12 @@ class TestLayer1HardQualityChecks:
         clock = datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ)
 
         # Day 1 (0 prior days): must pass without false positive
-        store.write_canonical("daily", _make_clean_daily_rows(prior_dates[0], count=20))
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(prior_dates[0], count=20))
         r0 = run_layer1(store, prior_dates[0], now_fn=lambda: clock)
         assert r0.status == "pass"
 
         # Day 2 (1 prior day, < 5 prior days): same count -> must pass without false positive
-        store.write_canonical("daily", _make_clean_daily_rows(prior_dates[1], count=20))
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(prior_dates[1], count=20))
         r1 = run_layer1(store, prior_dates[1], now_fn=lambda: clock)
         assert r1.status == "pass"
 
@@ -383,7 +434,9 @@ class TestLayer1HardQualityChecks:
 
         # Three stocks with prev_close = 10.00, 10.50, 11.00
         store.write_canonical("daily", _make_clean_daily_rows(prev_td, count=3, base_price=10.0))
-        store.write_canonical("daily", _make_clean_daily_rows(ex_td, count=3, base_price=10.0))
+        today = _make_clean_daily_rows(ex_td, count=3, base_price=10.0)
+        today["pre_close"] = [9.5 / 1.5, 10.0, 11.0]
+        store.write_canonical("daily", today)
 
         # Stock 0 (prev_close=10.0): cash_div=0.50, bonus_ratio=0.5
         #   theoretical = (10.0 * 1.5) / (10.0 - 0.5) = 15.0 / 9.5 = 1.5789473684
@@ -464,6 +517,16 @@ class TestLayer1HardQualityChecks:
         sample_df = pd.read_csv(Path(ex_check.sample_uri or ""))
         assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600002"}
 
+        today.loc[0, "pre_close"] = 10.0  # Both unchanged despite the positive event.
+        store.write_canonical("daily", today)
+        store.write_canonical("dividend", div_edge.assign(cash_div_per_share=0.0))
+        warn_report = run_layer1(store, ex_td, now_fn=lambda: clock)
+        assert warn_report.status == "warning"
+        row = pd.read_csv(Path(warn_report.report_uri or "")).iloc[0]
+        assert (row["severity"], row["reason"]) == ("WARN", "non_standard_ex_dividend")
+        assert row["actual_ratio"] == row["reference_ratio"] == 1.0
+        assert row["theoretical_ratio"] == pytest.approx(15.0 / 9.5)
+
     def test_empty_daily_date_is_blocked(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
         td = date(2026, 7, 6)
@@ -523,12 +586,12 @@ class TestLayer1HardQualityChecks:
         assert set(sample_df["reason"]) == {"null_or_blank_primary_key"}
         assert set(sample_df["dataset"]) == {"daily", "adj_factor"}
 
-    def test_ex_dividend_first_day_no_prior_history_emits_warning_not_blocker(
-        self, tmp_path: Path
-    ) -> None:
+    def test_ex_dividend_first_day_empty_pre_close_is_not_compared(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
         ex_td = date(2026, 7, 6)
-        store.write_canonical("daily", _make_clean_daily_rows(ex_td, count=2, base_price=10.0))
+        store.write_canonical(
+            "daily", _make_clean_daily_rows(ex_td, count=2).assign(pre_close=None)
+        )
         store.write_canonical(
             "adj_factor",
             pd.DataFrame(
@@ -563,16 +626,122 @@ class TestLayer1HardQualityChecks:
             ex_td,
             now_fn=lambda: datetime(2026, 7, 6, 15, 30, 0, tzinfo=SHANGHAI_TZ),
         )
-        assert report.status == "warning"
-        assert report.blocker_count == 0
-        assert report.warning_count == 1
-        warn_check = next(
-            c for c in report.checks if c.check_id == "layer1_ex_dividend_missing_history"
-        )
-        assert warn_check.severity == "warning"
-        assert warn_check.affected_count == 1
+        assert report.status == "pass"
+        skipped = next(c for c in report.checks if c.check_id == "transition_not_compared")
+        assert skipped.affected_count == 2
+        assert "no_previous_open_day" in skipped.message
 
-    def test_ex_dividend_prev_adj_date_gap_blocked_and_cooccurring_warning_retained(
+    def test_bad_turnover_does_not_anchor_the_next_open_day(self, tmp_path: Path) -> None:
+        store = DataStore(tmp_path)
+        prev, today = date(2026, 7, 3), date(2026, 7, 6)
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [{"exchange": "XSHG", "trade_date": d, "is_open": True} for d in (prev, today)]
+            ),
+        )
+        store.write_canonical(
+            "daily", _make_clean_daily_rows(prev, count=3).assign(turnover_cny=[0, -1, math.inf])
+        )
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(today, count=3))
+
+        assert run_layer1(store, prev).status == "blocked"
+        report = run_layer1(store, today)
+        assert report.status == "pass"
+        skipped = next(c for c in report.checks if c.check_id == "transition_not_compared")
+        assert skipped.affected_count == 3
+        assert "no_valid_previous_trade" in skipped.message
+
+    def test_first_day_blocks_explicit_invalid_pre_close_but_accepts_null(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        day = date(2026, 7, 6)
+        bars = _make_clean_daily_rows(day, count=5)
+        store.write_canonical(
+            "adj_factor",
+            bars[["trade_date", "instrument_id", "source"]].assign(adj_factor=1.0),
+        )
+        rows = bars.to_dict("records")
+        for row, value in zip(rows, [None, 0.0, -1.0, math.nan, math.inf], strict=True):
+            row["pre_close"] = value
+        part = store.canonical_path("daily", year=2026)
+        part.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.Table.from_pylist(rows, schema=CANONICAL_SPECS["daily"].schema), part)
+
+        report = run_layer1(store, day)
+        assert report.status == "blocked"
+        skipped = next(c for c in report.checks if c.check_id == "transition_not_compared")
+        assert skipped.affected_count == 1
+        sample = pd.read_csv(Path(report.report_uri or ""))
+        assert sample["reason"].tolist() == ["invalid_pre_close"] * 4
+        assert sample["instrument_id"].tolist() == bars["instrument_id"].iloc[1:].tolist()
+
+    def test_market_transitions_validate_factors_even_without_dividend(
+        self, tmp_path: Path
+    ) -> None:
+        store = DataStore(tmp_path)
+        prev, closed, day = (date(2026, 7, d) for d in (3, 5, 6))
+        store.write_canonical(
+            "trade_cal",
+            pd.DataFrame(
+                [
+                    {"exchange": "XSHG", "trade_date": d, "is_open": d != closed}
+                    for d in (prev, closed, day)
+                ]
+            ),
+        )
+        before = _make_clean_daily_rows(prev, count=5)
+        before.loc[0, ["open", "low", "close", "high", "turnover_cny"]] = [1, 1, 1, 1, 100_000]
+        before.loc[4, ["volume_shares", "turnover_cny"]] = [0, 0]
+        dirty = _make_clean_daily_rows(closed, count=5, base_price=30)
+        today = _make_clean_daily_rows(day, count=5)
+        today["pre_close"] = [0.99, 10.5, 11.0 / 0.9, 11.5 / 1.12, None]
+        store.write_canonical("daily", pd.concat([before, dirty, today]))
+
+        def clock() -> datetime:
+            return datetime(2026, 7, 7, tzinfo=SHANGHAI_TZ)
+
+        empty = run_layer1(store, day, now_fn=clock)
+        assert empty.status == "blocked"
+        factor_check = next(
+            c for c in empty.checks if c.check_id == "layer1_ex_dividend_consistency"
+        )
+        assert factor_check.affected_count == 5
+
+        factors = ["trade_date", "instrument_id", "source"]
+        store.write_canonical("adj_factor", before[factors].assign(adj_factor=1.0))
+        store.write_canonical(
+            "adj_factor", today[factors].assign(adj_factor=[1.0, 1.2, 0.9, 1.12, 1.0])
+        )
+        dividend = pd.DataFrame(
+            {
+                "instrument_id": today.loc[[2, 4], "instrument_id"],
+                "end_date": date(2025, 12, 31),
+                "ex_date": day,
+                "cash_div_per_share": 0.5,
+                "bonus_ratio": 0.0,
+                "source": "tushare",
+            }
+        )
+        spec = CANONICAL_SPECS["dividend"]
+        duplicated = pd.concat([dividend, dividend.iloc[[1]]])
+        pq.write_table(
+            pa.Table.from_pylist(duplicated.to_dict("records"), schema=spec.schema),
+            store.canonical_path("dividend"),
+        )
+        report = run_layer1(store, day, now_fn=clock)
+        rows = pd.read_csv(Path(report.report_uri or ""))
+        assert rows["reason"].tolist() == [
+            "price_factor_mismatch",
+            "reverse_ex_dividend_adjustment",
+            "duplicate_dividend_primary_key",
+            "unexplained_adj_with_matching_pre_close",
+        ]
+        assert set(rows["prev_open_day"]) == {prev.isoformat()}
+        assert rows["severity"].tolist() == ["BLOCK", "BLOCK", "BLOCK", "WARN"]
+
+    def test_previous_factor_gap_blocks_but_suspension_is_not_compared(
         self, tmp_path: Path
     ) -> None:
         store = DataStore(tmp_path)
@@ -581,23 +750,30 @@ class TestLayer1HardQualityChecks:
         ex_td = date(2026, 7, 6)
 
         # Stock 0 traded on td_m2, td_m1, ex_td, but adj_factor is MISSING on td_m1 (gap!)
-        # Stock 1 only has bars starting on ex_td (no prior history -> warning)
+        # Stock 1 only has bars starting on ex_td (no prior history -> not compared)
         # Stock 2 has normal history and passes
         d_m2 = _make_clean_daily_rows(td_m2, count=3, base_price=10.0)
         d_m2 = d_m2.loc[d_m2["instrument_id"] != "XSHG:600001"]
         d_m1 = _make_clean_daily_rows(td_m1, count=3, base_price=10.0)
         d_m1 = d_m1.loc[d_m1["instrument_id"] != "XSHG:600001"]
         d_ex = _make_clean_daily_rows(ex_td, count=3, base_price=10.0)
+        d_ex["pre_close"] = [10.0, None, 11.0]
         store.write_canonical("daily", pd.concat([d_m2, d_m1, d_ex], ignore_index=True))
 
         store.write_canonical(
             "adj_factor",
             pd.DataFrame(
                 {
-                    "trade_date": [td_m2, ex_td, ex_td],
-                    "instrument_id": ["XSHG:600000", "XSHG:600000", "XSHG:600001"],
-                    "adj_factor": [2.0, 2.1, 1.5],
-                    "source": ["tushare"] * 3,
+                    "trade_date": [td_m2, ex_td, ex_td, td_m1, ex_td],
+                    "instrument_id": [
+                        "XSHG:600000",
+                        "XSHG:600000",
+                        "XSHG:600001",
+                        "XSHG:600002",
+                        "XSHG:600002",
+                    ],
+                    "adj_factor": [2.0, 2.1, 1.5, 1.0, 1.0],
+                    "source": ["tushare"] * 5,
                 }
             ),
         )
@@ -626,25 +802,19 @@ class TestLayer1HardQualityChecks:
         )
         assert report.status == "blocked"
         assert report.blocker_count == 1
-        assert report.warning_count == 1
+        assert report.warning_count == 0
 
         blocker_check = next(
             c for c in report.checks if c.check_id == "layer1_ex_dividend_consistency"
         )
-        warn_check = next(
-            c for c in report.checks if c.check_id == "layer1_ex_dividend_missing_history"
-        )
+        skipped = next(c for c in report.checks if c.check_id == "transition_not_compared")
         assert blocker_check.severity == "blocker"
         assert blocker_check.affected_count == 1
-        assert warn_check.severity == "warning"
-        assert warn_check.affected_count == 1
+        assert skipped.affected_count == 1
+        assert "no_valid_previous_trade" in skipped.message
 
         sample_df = pd.read_csv(Path(blocker_check.sample_uri or ""))
-        assert set(sample_df["instrument_id"]) == {"XSHG:600000", "XSHG:600001"}
-        by_inst = sample_df.set_index("instrument_id")
-        assert by_inst.loc["XSHG:600000", "reason"] == "missing_prev_day_adj_factor"
-        assert by_inst.loc["XSHG:600000", "severity"] == "blocker"
-        assert by_inst.loc["XSHG:600001", "severity"] == "warning"
+        assert sample_df["reason"].tolist() == ["missing_or_invalid_previous_adj_factor"]
 
     def test_ex_dividend_prior_daily_exists_but_no_prior_adj_factor_is_blocker(
         self, tmp_path: Path
@@ -699,7 +869,10 @@ class TestLayer1HardQualityChecks:
         )
         assert ex_check.severity == "blocker"
         sample_df = pd.read_csv(Path(ex_check.sample_uri or ""))
-        assert sample_df["reason"].tolist() == ["missing_prev_day_adj_factor"]
+        assert set(sample_df["reason"]) == {
+            "missing_or_invalid_previous_adj_factor",
+            "missing_or_invalid_current_adj_factor",
+        }
 
     def test_trade_cal_anchors_coverage_ignores_stray_closed_day_and_flags_closed_bars(
         self, tmp_path: Path
@@ -767,7 +940,7 @@ class TestLayer1CheckpointAvailability:
     ) -> None:
         store = DataStore(tmp_path)
         td = date(2026, 7, 6)
-        store.write_canonical("daily", _make_clean_daily_rows(td, count=5))
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(td, count=5))
         store.record_checkpoint(
             "stk_limit",
             td.isoformat(),
@@ -827,7 +1000,7 @@ class TestLayer1CheckpointAvailability:
     ) -> None:
         store = DataStore(tmp_path)
         td = date(2026, 7, 6)
-        store.write_canonical("daily", _make_clean_daily_rows(td, count=5))
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(td, count=5))
         store.record_checkpoint(
             "stk_limit",
             td.isoformat(),
@@ -865,7 +1038,7 @@ class TestLayer1CheckpointAvailability:
     ) -> None:
         store = DataStore(tmp_path)
         td = date(2026, 7, 6)
-        store.write_canonical("daily", _make_clean_daily_rows(td, count=3))
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(td, count=3))
         store.write_canonical(
             "stk_limit",
             pd.DataFrame(
@@ -2251,9 +2424,9 @@ class TestLayer3AnomalyReview:
         sources_cfg = load_sources_config()
         prev_td = date(2026, 7, 3)
         td = date(2026, 7, 6)
-        store.write_canonical("daily", _make_clean_daily_rows(prev_td, count=4))
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(prev_td, count=4))
         curr_df = _make_clean_daily_rows(td, count=4)
-        store.write_canonical("daily", curr_df)
+        _write_clean_layer1_bars(store, curr_df)
 
         verify_src = _FakeVerifySource("akshare", spot_df=curr_df.assign(source="akshare"))
         checker = DataQualityChecker(
@@ -2382,9 +2555,9 @@ class TestPhase16QualityEvidencePersistence:
         store = DataStore(tmp_path)
         td = date(2026, 7, 6)
         clock = datetime(2026, 7, 6, 16, 0, tzinfo=SHANGHAI_TZ)
-        store.write_canonical("daily", _make_clean_daily_rows(td, count=2))
+        _write_clean_layer1_bars(store, _make_clean_daily_rows(td, count=2))
         expected_gen = store.current_generation("market", td)
-        assert expected_gen == 1
+        assert expected_gen == 2
 
         # Default thresholds
         rep_default = run_layer1(store, td, now_fn=lambda: clock)

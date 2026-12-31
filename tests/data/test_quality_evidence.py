@@ -37,7 +37,7 @@ def _expected_market_fingerprint(adj_ratio_rel_tol: float, coverage_drop_thresho
         "coverage_drop_threshold": cov.hex(),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return f"market-layer1-v1:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
+    return f"market-layer1-v2:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
 
 
 class TestPolicyFingerprint:
@@ -349,9 +349,9 @@ class TestQualityLogRecordAndReportModels:
         [
             ("market", "financial-pit-layer1-v1"),
             ("market", "market-layer1-v0:" + "a" * 64),
-            ("market", "market-layer1-v1:" + "A" * 64),
-            ("market", "market-layer1-v1:short"),
-            ("market", "market-layer1-v1:" + "a" * 64 + "\n"),
+            ("market", "market-layer1-v2:" + "A" * 64),
+            ("market", "market-layer1-v2:short"),
+            ("market", "market-layer1-v2:" + "a" * 64 + "\n"),
             ("financial_pit", policy_fingerprint("market")),
             ("financial_pit", "financial-pit-layer1-v0"),
             ("financial_pit", "financial-pit-layer1-v1\n"),
