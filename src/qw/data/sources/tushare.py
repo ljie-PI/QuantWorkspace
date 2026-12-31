@@ -96,7 +96,7 @@ _AUTH_KEYWORDS: tuple[str, ...] = (
 )
 
 _RATE_LIMIT_KEYWORDS: tuple[str, ...] = (
-    "每分钟最多访问",
+    "每分钟",
     "频率",
     "限流",
     "频繁",
@@ -584,6 +584,7 @@ class TushareSource:
         index_daily_page_size: int = 5000,
         max_pages: int = 200,
         backoff_base_sec: float = 1.0,
+        rate_limit_backoff_secs: tuple[float, ...] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
         today_fn: Callable[[], date] = today_shanghai,
@@ -621,6 +622,18 @@ class TushareSource:
             raise QuantError(
                 code=CFG_INVALID,
                 message=f"retry_times must be >= 0, got {self.retry_times}",
+            )
+        self._rate_limit_backoff_secs = (
+            cfg.rate_limit_backoff_secs
+            if rate_limit_backoff_secs is None
+            else rate_limit_backoff_secs
+        )
+        if not self._rate_limit_backoff_secs or any(
+            not math.isfinite(delay) or delay < 0 for delay in self._rate_limit_backoff_secs
+        ):
+            raise QuantError(
+                code=CFG_INVALID,
+                message="rate_limit_backoff_secs must be nonempty with finite, nonnegative delays",
             )
         for label, size in (
             ("dividend_page_size", dividend_page_size),
@@ -775,7 +788,11 @@ class TushareSource:
                 is_network = isinstance(exc, (TimeoutError, ConnectionError))
                 retryable = is_rate_limited or is_network
                 if retryable and attempt < attempts - 1:
-                    delay = self._backoff_base_sec * (2**attempt)
+                    if is_rate_limited:
+                        delays = self._rate_limit_backoff_secs
+                        delay = delays[min(attempt, len(delays) - 1)]
+                    else:
+                        delay = self._backoff_base_sec * (2**attempt)
                     logger.warning(
                         "tushare %s transient/rate-limit error (attempt %d/%d): %s; "
                         "retrying in %.2fs",

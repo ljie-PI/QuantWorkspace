@@ -149,7 +149,7 @@ def test_redirect_does_not_read_body_or_send_second_request(fake_https: tuple[Mo
             lambda: [_reply({"code": -1, "msg": f"rate limit: {_RAW_DETAIL}"})] * 2,
             SOURCE_RATE_LIMITED,
             "rate_limit_exhausted",
-            [1.0],
+            [5.0],
         ),
         (
             lambda: [TimeoutError(_RAW_DETAIL)] * 2,

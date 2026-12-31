@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 
 from qw.core import errors
-from qw.core.config import load_capabilities_manifest
+from qw.core.config import TushareSourceConfig, load_capabilities_manifest
 from qw.core.models import EndpointCapability
 from qw.data.sources.base import DataSource
 
@@ -1060,6 +1060,35 @@ def test_tushare_pagination_invalid_page_size_fails_fast_without_api_calls(
     assert client.calls == []
 
 
+@pytest.mark.parametrize("network_error", [TimeoutError, ConnectionError])
+def test_tushare_network_retries_keep_short_exponential_backoff(
+    network_error: type[Exception],
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    frame = pd.DataFrame(_load_fixture("tushare_adj_factor.json"))
+    api = Mock(side_effect=[network_error("offline transient")] * 3 + [frame])
+    sleeps: list[float] = []
+    source = TushareSource(
+        client=SimpleNamespace(adj_factor=api),
+        backoff_base_sec=0.25,
+        rate_limit_backoff_secs=(12.0,),
+        sleep_fn=sleeps.append,
+    )
+    assert len(source.fetch_adj_factor_by_date(date(2026, 7, 6))) == len(frame)
+    assert sleeps == [0.25, 0.5, 1.0]
+    assert api.call_count == 4
+
+
+@pytest.mark.parametrize("delays", [(), (-1.0,), (float("nan"),), (float("inf"),)])
+def test_tushare_rejects_invalid_explicit_rate_limit_backoff(delays: tuple[float, ...]) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    with pytest.raises(errors.QuantError, match="rate_limit_backoff_secs") as exc:
+        TushareSource(client=FakeTushareClient(), rate_limit_backoff_secs=delays)
+    assert exc.value.code == errors.CFG_INVALID
+
+
 def test_tushare_rate_limit_backoff_error_classification_and_token_redaction(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1085,17 +1114,15 @@ def test_tushare_rate_limit_backoff_error_classification_and_token_redaction(
             self.attempts += 1
             if self.attempts <= self.fail_times:
                 raise RuntimeError(
-                    f'抱歉，您每分钟最多访问该接口200次 (token="{secret}")'
+                    f'抱歉，该接口每分钟限额为200次 (token="{secret}")'
                 )
             return pd.DataFrame(_load_fixture("tushare_adj_factor.json"))
 
-    # Case 1: succeeds on 3rd attempt after exponential backoff (1.0s, 2.0s) and never leaks token
-    flaky = FlakyRateLimitClient(fail_times=2)
+    # Case 1: succeeds after crossing the minute window and never leaks the token.
+    flaky = FlakyRateLimitClient(fail_times=3)
     src = TushareSource(
         token=secret,
         client=flaky,
-        retry_times=3,
-        backoff_base_sec=1.0,
         sleep_fn=fake_sleep,
         clock_fn=fake_clock,
     )
@@ -1103,7 +1130,7 @@ def test_tushare_rate_limit_backoff_error_classification_and_token_redaction(
     with caplog.at_level(logging.WARNING):
         df = src.fetch_adj_factor_by_date(date(2026, 7, 6))
     assert len(df) == 2
-    assert sleeps == [1.0, 2.0]
+    assert sleeps == [5.0, 20.0, 40.0]
     assert secret not in caplog.text
     assert "***REDACTED***" in caplog.text
 
@@ -1113,8 +1140,7 @@ def test_tushare_rate_limit_backoff_error_classification_and_token_redaction(
     src_limited = TushareSource(
         token=secret,
         client=always_limited,
-        retry_times=2,
-        backoff_base_sec=0.5,
+        config=TushareSourceConfig(rate_limit_backoff_secs=(0.5, 1.5)),
         sleep_fn=fake_sleep,
         clock_fn=fake_clock,
     )
@@ -1122,7 +1148,7 @@ def test_tushare_rate_limit_backoff_error_classification_and_token_redaction(
         src_limited.fetch_adj_factor_by_date(date(2026, 7, 6))
     assert exc_info.value.code == errors.SOURCE_RATE_LIMITED
     assert exc_info.value.details["reason"] == "rate_limit_exhausted"
-    assert sleeps == [0.5, 1.0]
+    assert sleeps == [0.5, 1.5, 1.5]
     assert secret not in str(exc_info.value)
     assert secret not in json.dumps(exc_info.value.details)
 
@@ -1135,7 +1161,7 @@ def test_tushare_rate_limit_backoff_error_classification_and_token_redaction(
 
         def index_member_all(self, **kwargs: Any) -> pd.DataFrame:
             self.calls += 1
-            raise RuntimeError(f"没有接口访问权限 trade_date=20260429 token='{secret}'")
+            raise RuntimeError(f"抱歉，您没有访问该接口的权限 trade_date=20260429 token='{secret}'")
 
     auth_client = AuthWithDate429Client()
     src_auth = TushareSource(
