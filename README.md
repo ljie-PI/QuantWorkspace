@@ -39,15 +39,15 @@ QuantWorkspace 与 Qlib 采用**上游单向文件契约解耦**：
 uv run --no-project --no-env-file python scripts/validate_phase1.py --help
 ```
 
-[Phase 1 验证指南](docs/phase1-validation.md)涵盖离线测试、隔离的在线验证与预演、只读可视化和独立 Qlib 读回。
+[Phase 1 验证指南](https://github.com/ljie-PI/QuantWorkspace/blob/987a4272674eca15dc2b22380f5172398688aef2/docs/phase1-validation.md)涵盖离线测试、隔离的在线验证与预演、只读可视化和独立 Qlib 读回。
 
 ## 文档导航
 
 - 领域词汇与核心不变量：[`CONTEXT.md`](CONTEXT.md)
 - 系统架构设计（v3.0 个人实盘精简版）：[`docs/quant-workspace.md`](docs/quant-workspace.md)
-- 架构决策记录（ADR）：[`docs/adr/`](docs/adr/)
+- 架构决策记录（ADR）：[`docs/adr.md`](docs/adr.md)
 - 分阶段实施方案（Phase 1–4）：[`docs/plans/README.md`](docs/plans/README.md)
-  - [Phase 1：多源数据底座与 Qlib 单向导出](docs/plans/p1-data-and-qlib-bridge.md)
+  - [Phase 1：多源数据底座与 Qlib 单向导出](https://github.com/ljie-PI/QuantWorkspace/blob/987a4272674eca15dc2b22380f5172398688aef2/docs/plans/p1-data-and-qlib-bridge.md)
   - [Phase 2：Qlib 上游桥接、统计防坑与组合构建](docs/plans/p2-research-validation-and-portfolio.md)
   - [Phase 3：A 股规则库、事件账本与原生日频回测](docs/plans/p3-native-backtest-and-ledger.md)
   - [Phase 4：模拟盘与单券商目标文件实盘执行](docs/plans/p4-paper-and-live-execution.md)
@@ -55,4 +55,4 @@ uv run --no-project --no-env-file python scripts/validate_phase1.py --help
 ## 当前状态
 
 Phase 1 已提供数据采集、质检、Qlib 导出和只读可视化入口；进入 Phase 2 前仍须满足
-[Phase 1.6 出口门禁](docs/plans/p1.6-data-hardening-readiness-and-viz.md#exit-gates)。
+[Phase 1.6 出口门禁](https://github.com/ljie-PI/QuantWorkspace/blob/987a4272674eca15dc2b22380f5172398688aef2/docs/plans/p1.6-data-hardening-readiness-and-viz.md#exit-gates)。

@@ -1,6 +1,6 @@
 # QuantWorkspace Domain Context
 
-> 依据 `docs/agents/domain.md` 维护。变更若与 `docs/adr/` 冲突，必须显式提出而非静默覆盖。
+> 依据 `docs/agents/domain.md` 维护。变更若与 [`docs/adr.md`](docs/adr.md) 冲突，必须显式提出而非静默覆盖。
 
 ## 1. 系统边界与核心模块
 
@@ -28,7 +28,7 @@ QuantWorkspace 是一个**个人 A 股日频实盘（现金账户、纯多头、
 - **`report_period`（报告期）**：财务报表所覆盖的会计季度标识，规范格式为 `YYYY0Q`（如 `202401`–`202404`，对应标准季末 `03-31`、`06-30`、`09-30`、`12-31`）。
 - **`ann_date`（公告披露日）**：某版本财报实际对外公告的自然日（原始披露取首次公告日，更正/重述取更正公告日），区别于报表期末日。
 - **`effective_date`（有效可见日）**：写入 Qlib PIT 二进制索引、供研究与回测决策首次读取该财报版本的日期。默认 `shift=+1` 取公告后的下一开市日（早于日历首个开市日的原 `ann_date` 仅作旧行为兼容，不代表已验证为交易日）；独立导出显式 `shift=0` 则原样返回 `ann_date`，它是自然日，不必是交易日。
-- **闭市自然日例外**：显式仅更新 `financial_pit` 可在闭市自然日采集并按该自然日质检；不构造开市 session，也不改披露生效日的交易日规则。统一快照仍以最后开市日作为财报截止日，独立财报导出可显式选自然日，见 [ADR-0006 Amendment](docs/adr/0006-financial-pit-and-qlib-binary-bridge.md#amendment-2026-12-29-generation-bound-data-readiness)。
+- **闭市自然日例外**：显式仅更新 `financial_pit` 可在闭市自然日采集并按该自然日质检；不构造开市 session，也不改披露生效日的交易日规则。统一快照仍以最后开市日作为财报截止日，独立财报导出可显式选自然日，见 [ADR-0006 Amendment](docs/adr.md#amendment-2026-12-29-generation-bound-data-readiness)。
 - **`metric_kind`（指标口径）**：财报指标的会计与复权语义分类，取值为 `flow_ytd`（年初至今累计流量，如利润表/现金流量表项）、`stock_point`（期末时点存量，如资产负债表项）、`ratio`（无量纲小数比率，如 ROE/毛利率）或 `per_share_raw`（未复权每股指标，禁止直接除以复权价）。
 - **`signals.parquet`**：研究层与下游组合/回测/实盘之间的唯一信号契约表，必含 `decision_date`、`instrument_id`、`score`、`model_version`、`signal_id`。
 - **`AccountSnapshot`**：账户在某一时点的真实资金、冻结资金、持仓股数、`sellable_shares`（T+1 可卖量）、`today_bought`、应收分红与净值（NAV）。
@@ -46,9 +46,9 @@ QuantWorkspace 是一个**个人 A 股日频实盘（现金账户、纯多头、
 
 ## 4. 关键架构决策（ADRs）
 
-- [`docs/adr/0001-lean-personal-live-architecture.md`](docs/adr/0001-lean-personal-live-architecture.md)：从 24 模块机构蓝图重构为 5 模块个人实盘架构
-- [`docs/adr/0002-qlib-upstream-file-decoupling.md`](docs/adr/0002-qlib-upstream-file-decoupling.md)：Qlib 作为独立上游研究环境，通过文件契约解耦
-- [`docs/adr/0003-multi-source-data-and-adjustment-policy.md`](docs/adr/0003-multi-source-data-and-adjustment-policy.md)：多源数据架构（Tushare 2,000 积分 + AKShare）、原价/复权分离与分层质检
-- [`docs/adr/0004-native-backtest-drop-backtrader.md`](docs/adr/0004-native-backtest-drop-backtrader.md)：放弃 Backtrader，采用原生 A 股日频回测引擎 + 三道校验
-- [`docs/adr/0005-single-broker-target-file-live-execution.md`](docs/adr/0005-single-broker-target-file-live-execution.md)：收敛为单券商半自动目标仓位文件跟随（QMT 内置 / PTrade），砍掉双通道自动容灾
-- [`docs/adr/0006-financial-pit-and-qlib-binary-bridge.md`](docs/adr/0006-financial-pit-and-qlib-binary-bridge.md)：财报 PIT 单源禁混、保守披露偏移、总额优先口径与零 `pyqlib` 依赖二进制桥接
+- [ADR-0001](docs/adr.md#adr-0001)：从 24 模块机构蓝图重构为 5 模块个人实盘架构
+- [ADR-0002](docs/adr.md#adr-0002)：Qlib 作为独立上游研究环境，通过文件契约解耦
+- [ADR-0003](docs/adr.md#adr-0003)：多源数据架构（Tushare 2,000 积分 + AKShare）、原价/复权分离与分层质检
+- [ADR-0004](docs/adr.md#adr-0004)：放弃 Backtrader，采用原生 A 股日频回测引擎 + 三道校验
+- [ADR-0005](docs/adr.md#adr-0005)：收敛为单券商半自动目标仓位文件跟随（QMT 内置 / PTrade），砍掉双通道自动容灾
+- [ADR-0006](docs/adr.md#adr-0006)：财报 PIT 单源禁混、保守披露偏移、总额优先口径与零 `pyqlib` 依赖二进制桥接
