@@ -4,10 +4,12 @@ import importlib
 import json
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from qw.__main__ import build_parser
@@ -29,6 +31,45 @@ def validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     for key in (*PRIVATE_ENV, "QUANT_DATA_DIR", "QUANT_RUNS_DIR"):
         monkeypatch.delenv(key, raising=False)
     return script
+
+
+def test_qlib_readback_selects_first_stock_with_daily_bars_and_visible_roe(
+    validator: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for symbol in ("bj430001", "sh600000", "sh600001", "sh600002"):
+        pit = tmp_path / "financial" / symbol / "roe_wa_q.data"
+        pit.parent.mkdir(parents=True)
+        pit.touch()
+        if symbol != "bj430001":
+            close = tmp_path / "features" / symbol / "close.day.bin"
+            close.parent.mkdir(parents=True)
+            close.touch()
+
+    queried: list[str] = []
+
+    def features(symbols: list[str], fields: list[str]) -> pd.DataFrame:
+        (symbol,) = symbols
+        queried.append(symbol)
+        assert symbol != "BJ430001", "financial-only symbol was queried"
+        return pd.DataFrame(
+            {field: [None if (symbol, field) in unavailable else 1.0] for field in fields}
+        )
+
+    unavailable = {
+        ("SH600000", "$close / $factor"),
+        ("SH600001", "P($$roe_wa_q)"),
+    }
+    qlib = ModuleType("qlib")
+    qlib.init = lambda **_: None
+    data = ModuleType("qlib.data")
+    data.D = SimpleNamespace(calendar=lambda: ["2026-12-30"], features=features)
+    monkeypatch.setitem(sys.modules, "qlib", qlib)
+    monkeypatch.setitem(sys.modules, "qlib.data", data)
+    monkeypatch.setattr(sys, "argv", ["-c", str(tmp_path)])
+
+    exec(validator.QLIB_READBACK, {})
+
+    assert queried == ["SH600000", "SH600001", "SH600002", "SH000300"]
 
 
 @pytest.mark.parametrize(

@@ -42,13 +42,21 @@ root = Path(sys.argv[1])
 qlib.init(provider_uri=str(root), region="cn", expression_cache=None, dataset_cache=None)
 calendar = D.calendar()
 assert len(calendar), "empty Qlib calendar"
-pit = next(iter(sorted((root / "financial").glob("*/roe_wa_q.data"))), None)
-assert pit is not None, "no exported ROE PIT series"
 fields = ["$close / $factor", "$change", "$up_limit", "P($$roe_wa_q)"]
-stock = D.features([pit.parent.name.upper()], fields)
+for pit in sorted(root.glob("financial/*/roe_wa_q.data")):
+    symbol = pit.parent.name
+    if not (root / "features" / symbol / "close.day.bin").exists():
+        continue
+    try:
+        stock = D.features([symbol.upper()], fields)
+    except OSError as exc:
+        print(f"Skipping unreadable Qlib data for {symbol}: {exc}", file=sys.stderr)
+        continue
+    if stock[fields[0]].notna().any() and stock[fields[-1]].notna().any():
+        break
+else:
+    raise AssertionError("no stock has both readable daily bars and visible ROE in the calendar")
 index = D.features(["SH000300"], ["$close", "$change"])
-assert stock[fields[0]].notna().any(), "no readable stock bars"
-assert stock[fields[-1]].notna().any(), "no visible ROE in the exported calendar"
 assert index["$close"].notna().any(), "no readable benchmark bars"
 print(calendar[0], calendar[-1], stock.tail(), index.tail(), sep="\\n")
 """
