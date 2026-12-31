@@ -520,6 +520,47 @@ def test_tushare_dividends_multiday_ex_date_slices_and_page_size_2_overlap_dedup
     assert row_688981["div_listdate"] == date(2026, 6, 16)
 
 
+@pytest.mark.parametrize("second_page", ["missing", "duplicate", "null"])
+def test_tushare_dividend_checks_required_columns_before_combining_pages(
+    second_page: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qw.data.sources.tushare import TushareSource
+
+    client = FakeTushareClient()
+    day = date(2026, 6, 11)
+    base = {"ex_date": "20260611", "div_proc": "实施"}
+    middle = pd.DataFrame([{**base, "ts_code": "000002.SZ", "ex_date": None}])
+    if second_page == "missing":
+        middle = middle.drop(columns="ex_date")
+    elif second_page == "duplicate":
+        middle = middle[["ex_date", "ex_date", "ts_code", "div_proc"]]
+    pages = [
+        pd.DataFrame([{**base, "ts_code": "000001.SZ"}]),
+        middle,
+        pd.DataFrame([{**base, "ts_code": "000003.SZ"}]),
+        pd.DataFrame(),
+    ]
+    offsets: list[int] = []
+
+    def dividend(*, offset: int, **_: Any) -> pd.DataFrame:
+        offsets.append(offset)
+        return pages[offset]
+
+    monkeypatch.setattr(client, "dividend", dividend)
+    source = TushareSource(client=client, dividend_page_size=1)
+    if second_page == "null":
+        assert source.fetch_dividends(day, day)["instrument_id"].tolist() == [
+            "XSHE:000001",
+            "XSHE:000003",
+        ]
+        assert offsets == [0, 1, 2, 3]
+    else:
+        with pytest.raises(errors.QuantError, match=r"tushare dividend: .*ex_date") as exc:
+            source.fetch_dividends(day, day)
+        assert exc.value.code == errors.CFG_INVALID
+        assert offsets == [0, 1]
+
+
 @pytest.mark.parametrize("bad_max_pages", [0, -1, -50])
 def test_tushare_max_pages_validation(bad_max_pages: int) -> None:
     from qw.data.sources.tushare import TushareSource

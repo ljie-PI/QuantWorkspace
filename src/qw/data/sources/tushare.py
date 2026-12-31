@@ -9,7 +9,7 @@ import re
 import ssl
 import time
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -60,6 +60,7 @@ from qw.data.sources._common import (
     parse_optional_date,
     parse_required_date,
     redact_token,
+    require_columns,
     require_stock_code,
     stock_code_sample,
     stock_rows,
@@ -780,6 +781,7 @@ class TushareSource:
         endpoint: str,
         *,
         page_size: int,
+        required_columns: Sequence[str] = (),
         **kwargs: Any,
     ) -> pd.DataFrame:
         if page_size <= 0:
@@ -800,6 +802,8 @@ class TushareSource:
         while True:
             page = self._call_api(endpoint, stock=True, limit=page_size, offset=offset, **kwargs)
             page_num += 1
+            if not page.empty:
+                require_columns(page, self.name, endpoint, required_columns)
             if prev_page is not None and not page.empty and _pages_equal(page, prev_page):
                 raise QuantError(
                     code=SOURCE_UNSUPPORTED,
@@ -927,6 +931,7 @@ class TushareSource:
         raw = self._fetch_paginated(
             "namechange",
             page_size=self.namechange_page_size,
+            required_columns=("ts_code", "name", "start_date"),
             fields=_NAMECHANGE_FIELDS,
         )
         if raw.empty:
@@ -1101,6 +1106,7 @@ class TushareSource:
             slice_df = self._fetch_paginated(
                 "dividend",
                 page_size=self.dividend_page_size,
+                required_columns=("ts_code", "ex_date", "div_proc"),
                 ex_date=fmt_date(cursor),
                 fields=_DIVIDEND_FIELDS,
             )
@@ -1193,11 +1199,13 @@ class TushareSource:
         hist_part = self._fetch_paginated(
             "index_member_all",
             page_size=self.industry_page_size,
+            required_columns=("ts_code",),
             is_new="N",
         )
         curr_part = self._fetch_paginated(
             "index_member_all",
             page_size=self.industry_page_size,
+            required_columns=("ts_code",),
             is_new="Y",
         )
         frames = [part for part in (hist_part, curr_part) if not part.empty]
@@ -1376,7 +1384,10 @@ class TushareSource:
         if report_type is not None:
             kwargs["report_type"] = report_type
         raw = self._fetch_paginated(
-            endpoint, page_size=_FINANCIAL_PAGE_SIZE, **kwargs
+            endpoint,
+            page_size=_FINANCIAL_PAGE_SIZE,
+            required_columns=("ts_code", "end_date"),
+            **kwargs,
         )
         if raw.empty:
             return []

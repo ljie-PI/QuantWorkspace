@@ -250,9 +250,21 @@ def warn_excluded_stock_rows(
         logging.getLogger(__name__).warning("stock rows excluded: %s", fields, extra=fields)
 
 
+def require_columns(
+    raw: pd.DataFrame, provider: str, dataset: str, required_columns: Sequence[str]
+) -> None:
+    if not len(raw) and not len(raw.columns):
+        return
+    counts = Counter(raw.columns)
+    invalid = [name for name in required_columns if counts[name] != 1]
+    if invalid:
+        raise QuantError(
+            CFG_INVALID, f"{provider} {dataset}: missing or duplicate columns {invalid}"
+        )
+
+
 def require_stock_code(raw: pd.DataFrame, provider: str, dataset: str, code_column: str) -> None:
-    if (len(raw) or len(raw.columns)) and list(raw.columns).count(code_column) != 1:
-        raise QuantError(CFG_INVALID, f"{provider} {dataset}: expected one {code_column} column")
+    require_columns(raw, provider, dataset, (code_column,))
 
 
 def stock_rows(
