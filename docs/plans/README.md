@@ -9,6 +9,8 @@
 
 Phase 1 的增量规范：[Phase 1.5：Qlib 日频缺口与财报 PIT 桥接](p1.5-qlib-daily-gaps-and-financial-pit.md) → [Phase 1.6：数据加固、就绪与只读可视化](p1.6-data-hardening-readiness-and-viz.md)（[任务树 #79](https://github.com/ljie-PI/QuantWorkspace/issues/79)）。Phase 1.5 实现是 Phase 1.6 的基线；Phase 1 在线收口及进入 Phase 2 以 [Phase 1.6 Exit Gates](p1.6-data-hardening-readiness-and-viz.md#exit-gates) 为准。
 
+可执行验证步骤见 [Phase 1 验证指南](../phase1-validation.md)。
+
 Phase 1.6 文档 PR 合入 `main` 后才实施；#79 记录 PR URL 与 merge/spec commit SHA，届时恢复 #80–#88 的 `ready-for-agent`，按原生 `blocked_by` 派发。波次只提供并行建议。
 
 | 阶段文档 | 覆盖包 | 核心交付目标 | 进入条件 | 出口门禁（Gate） |
