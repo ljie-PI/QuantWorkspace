@@ -122,6 +122,45 @@ def test_https_pagination_handles_empty_page_with_has_more(
     conn.request.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("first_page", "last_page"),
+    [(("S", "R"), ("S",)), (("S",), ("R", "S")), (("R",), ("S",))],
+    ids=["overlap", "reverse-overlap", "resumption-first"],
+)
+def test_suspend_pagination_preserves_halts_in_the_canonical_store(
+    fake_https: tuple[Mock, Mock],
+    tmp_path: Path,
+    first_page: tuple[str, ...],
+    last_page: tuple[str, ...],
+) -> None:
+    _, conn = fake_https
+    fields = ["ts_code", "trade_date", "suspend_type"]
+    first_rows = [["600000.SH", "20260706", status] for status in first_page]
+    last_rows = [["600000.SH", "20260706", status] for status in last_page] + [
+        ["600001.SH", "20260706", "R"],
+        ["600002.SH", "20260706", "RESUMED"],
+        ["600002.SH", "20260706", "UNKNOWN"],
+        ["600003.SH", "20260706", None],
+    ]
+    conn.getresponse.side_effect = [
+        _reply({"code": 0, "data": {"fields": fields, "items": first_rows, "has_more": True}}),
+        _reply({"code": 0, "data": {"fields": fields, "items": last_rows, "has_more": False}}),
+    ]
+    fetched = TushareSource(token=_SECRET, daily_page_size=6).fetch_suspend_by_date(_DAY)
+    store = DataStore(tmp_path / "store")
+    store.write_canonical("suspend", fetched, source="tushare")
+    persisted = store.read_canonical("suspend")
+
+    expected = [
+        (_DAY, "XSHG:600000", "S", "tushare"),
+        (_DAY, "XSHG:600001", "R", "tushare"),
+        (_DAY, "XSHG:600002", "UNKNOWN", "tushare"),
+        (_DAY, "XSHG:600003", "S", "tushare"),
+    ]
+    assert list(persisted.itertuples(index=False, name=None)) == expected
+    assert list(fetched.itertuples(index=False, name=None)) == expected
+
+
 def test_redirect_does_not_read_body_or_send_second_request(fake_https: tuple[Mock, Mock]) -> None:
     connect, conn = fake_https
     response = _reply(_RAW_DETAIL, status=307)

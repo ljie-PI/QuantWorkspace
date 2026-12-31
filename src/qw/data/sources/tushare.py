@@ -34,6 +34,7 @@ from qw.core.errors import (
 )
 from qw.core.models import EndpointCapability, derive_board, normalize_instrument_id
 from qw.core.run_log import SHANGHAI_TZ
+from qw.data._pit_helpers import is_suspend_type
 from qw.data.financial_pit_policy import (
     FINANCIAL_REPORT_TYPE_PRIORITY,
     SUPPORTED_FINANCIAL_REPORT_TYPES,
@@ -1217,12 +1218,14 @@ class TushareSource:
                     "source": self.name,
                 }
             )
-        # A halt and a resumption on the same day are distinct upstream events.
-        df = pd.DataFrame(rows, columns=SUSPEND_COLS).drop_duplicates(
-            subset=["trade_date", "instrument_id", "suspend_type"]
-        )
-        return df.sort_values(["trade_date", "instrument_id"], kind="mergesort").reset_index(
-            drop=True
+        keys = ["trade_date", "instrument_id"]
+        df = pd.DataFrame(rows, columns=SUSPEND_COLS)
+        df["_is_halt"] = df["suspend_type"].map(is_suspend_type)
+        # Break ties within the same status class by normalized type, not page order.
+        return (
+            df.sort_values([*keys, "_is_halt", "suspend_type"], ascending=[True, True, False, True])
+            .drop_duplicates(subset=keys)[SUSPEND_COLS]
+            .reset_index(drop=True)
         )
 
     @_validate_fields
