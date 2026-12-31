@@ -26,11 +26,12 @@ from qw.data.sources._common import (
     INDEX_DAILY_COLS,
     INDUSTRY_MAP_COLS,
     TRADE_CAL_COLS,
+    admit_stock_code,
     first_present,
     fmt_date,
-    infer_a_share_instrument_id,
     parse_optional_date,
     require_float,
+    stock_rows,
     to_decimal,
     to_optional_float,
     today_shanghai,
@@ -145,10 +146,8 @@ class AKShareSource:
         for attempt in range(attempts):
             try:
                 raw = fn(**kwargs)
-                if raw is None:
-                    return pd.DataFrame()
                 if not isinstance(raw, pd.DataFrame):
-                    return pd.DataFrame(raw)
+                    raise QuantError(CFG_INVALID, f"invalid AKShare table for {endpoint}")
                 return raw
             except QuantError:
                 raise
@@ -287,16 +286,9 @@ class AKShareSource:
 
     def fetch_market_spot_snapshot(self) -> pd.DataFrame:
         raw = self._call_api("stock_zh_a_spot_em")
-        if raw.empty:
-            return pd.DataFrame(columns=DAILY_COLS)
-
         snap_date = self._today_fn()
         rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
-            instrument_id = infer_a_share_instrument_id(rec.get("代码"))
-            if instrument_id is None:
-                continue
-
+        for instrument_id, rec in stock_rows(raw, self.name, "market_spot", "代码"):
             close_val = to_optional_float(rec.get("最新价"))
             if close_val is None:
                 continue
@@ -345,7 +337,9 @@ class AKShareSource:
         """
         if start > end:
             return pd.DataFrame(columns=DAILY_COLS)
-        canonical = normalize_instrument_id(instrument_id)
+        canonical, reason = admit_stock_code(instrument_id)
+        if canonical is None:
+            raise QuantError(CFG_INVALID, f"invalid AKShare daily stock instrument: {reason}")
         _, code = canonical.split(":")
         raw = self._call_api(
             "stock_zh_a_hist",
@@ -358,8 +352,12 @@ class AKShareSource:
         if raw.empty:
             return pd.DataFrame(columns=DAILY_COLS)
 
+        code_column = "股票代码" if "股票代码" in raw.columns else "代码"
+        if code_column not in raw.columns:
+            # Some single-symbol responses omit the code bound to the request.
+            raw = raw.assign(**{code_column: canonical})
         rows: list[dict[str, Any]] = []
-        for rec in raw.to_dict(orient="records"):
+        for _, rec in stock_rows(raw, self.name, "daily", code_column, expected_id=canonical):
             td = parse_optional_date(first_present(rec, ("日期", "date")))
             if td is None or td < start or td > end:
                 continue
@@ -435,21 +433,15 @@ class AKShareSource:
         periods = _dividend_report_periods(start, end, upper_bound=self._today_fn())
         for period in periods:
             raw = self._call_api("stock_fhps_em", date=period)
-            if raw.empty:
-                continue
             period_date = parse_optional_date(period)
 
-            for rec in raw.to_dict(orient="records"):
+            for instrument_id, rec in stock_rows(raw, self.name, "dividend", "代码"):
                 progress = first_present(rec, ("方案进度", "进度"))
                 if progress is not None and "实施" not in str(progress):
                     continue
 
                 ex_d = parse_optional_date(first_present(rec, ("除权除息日", "ex_date")))
                 if ex_d is None or ex_d < start or ex_d > end:
-                    continue
-
-                instrument_id = infer_a_share_instrument_id(rec.get("代码"))
-                if instrument_id is None:
                     continue
 
                 cash_per_10 = to_decimal(
@@ -551,13 +543,7 @@ class AKShareSource:
             if not board_name:
                 continue
             cons = self._call_api("stock_board_industry_cons_em", symbol=board_name)
-            if cons.empty:
-                continue
-            code_col = "代码" if "代码" in cons.columns else cons.columns[0]
-            for raw_code in cons[code_col].tolist():
-                instrument_id = infer_a_share_instrument_id(raw_code)
-                if instrument_id is None:
-                    continue
+            for instrument_id, _ in stock_rows(cons, self.name, "industry_map", "代码"):
                 rows.append(
                     {
                         "instrument_id": instrument_id,
