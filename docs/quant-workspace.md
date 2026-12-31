@@ -1,9 +1,9 @@
 # QuantWorkspace 个人 A 股量化数据、真实回测与实盘执行系统设计
 
-> 版本：v3.0（个人实盘精简版） · 2026-12-28 · 待实施范围：Phase 2–4
+> 版本：v3.0（个人实盘精简版） · 2026-12-28 · 状态：设计定稿，待分阶段实施
 > 目标场景：个人 A 股股票、现金账户、纯多头、无杠杆、日频（周/月调仓为主）。
 > 核心定位：**作为上游 Qlib 研究环境的配套系统，专注补足 Qlib 在个人 A 股实盘链路上的五大短板**（A 股 PIT 数据、防多日标签泄漏与统计虚高、真实 A 股日频回测与账本、个人资金可交易组合构建、单券商目标文件实盘与对账）。
-> 注：v2.2 机构级 24 模块完整设计稿保留于 git 历史（`e69f939`）；本次重构决策见 [ADR-0001](adr.md#adr-0001)。
+> 注：v2.2 机构级 24 模块完整设计稿保留于 git 历史（`e69f939`）；本次重构决策见 [`docs/adr/`](adr/)。
 
 ---
 
@@ -45,8 +45,13 @@ Qlib 已经把**因子表达式（Alpha158/360）与机器学习建模（LightGB
 
 ```mermaid
 flowchart LR
+    subgraph Sources["多数据源（可插拔）"]
+        TS["Tushare Pro (2000 积分历史主库)"]
+        AK["AKShare (免费补充 / 盘后快照校验 / 模拟盘实时行情)"]
+    end
+
     subgraph Core["QuantWorkspace 核心系统（5 个核心模块）"]
-        Data["1. data/\n已发布的 PIT 研究与交易数据"]
+        Data["1. data/\nParquet + DuckDB 真相源\n分层质检 · PIT 股票池 · 本地复权"]
         Research["2. research/\nsignals 校验 · Purged-CV\nHAC 稳健统计 · 资金敏感性"]
         Portfolio["3. portfolio/\n个人资金可交易 Top-K\n可选 CVXPY · 先卖后买差额"]
         Backtest["4. backtest/\nA 股规则库 · 5元最低佣金\n未复权账本 · 原生日频回测"]
@@ -62,7 +67,9 @@ flowchart LR
         PT["PTrade 云端沙箱\n(目标文件跟随)"]
     end
 
-    Data -- "经质检的 Qlib 数据快照" --> QE
+    TS --> Data
+    AK --> Data
+    Data -- "export-qlib\n(PIT 后复权 + 股票池)" --> QE
     QE -- "signals.parquet\n(date, id, score)" --> Research
     Data --> Research
     Research --> Portfolio
@@ -77,10 +84,30 @@ flowchart LR
     PT -- "全量快照对账" --> Live
 ```
 
-### 待实现模块的目录结构
+### 目录结构
 
 ```text
 src/qw/
+├── __init__.py
+├── __main__.py                  # CLI 入口（[project.scripts] qw = "qw.__main__:main"）
+├── core/                        # 轻量共享模型、配置、交易日历、错误码、run_meta 日志、共享 .fin 原子包契约
+│   ├── models.py
+│   ├── config.py
+│   ├── calendar.py
+│   ├── errors.py
+│   ├── run_log.py
+│   └── atomic_package.py        # 共享 FinMarker / sha256 / 原子写出与校验契约（Phase 4 复用）
+├── data/                        # 【模块 1】多源数据底座与 Qlib 导出
+│   ├── sources/
+│   │   ├── base.py              # DataSource Protocol
+│   │   ├── tushare.py           # Tushare Pro（按 trade_date 批量拉取、限流退避、断点续传）
+│   │   ├── akshare.py           # AKShare（行业/指数补充、盘后快照校验、模拟盘实时行情）
+│   │   └── probe.py             # Tushare/AKShare 权限探针 → config/capabilities.yaml
+│   ├── store.py                 # Parquet 分区归档 + DuckDB 统一视图
+│   ├── quality.py               # 三层实用质检（单源硬质检 / 盘后快照对账 / 异常复核）
+│   ├── universe.py              # 历史 PIT 股票池（退市/ST/停牌/次新/流动性/行业）
+│   ├── adjust.py                # PIT 后复权全收益序列与持有期标签
+│   └── qlib_export.py           # 单向导出 Qlib 数据目录
 ├── research/                    # 【模块 2】Qlib 上游桥接与统计防坑
 │   ├── signals.py               # signals.parquet 契约加载与校验
 │   ├── splits.py                # Purged + Embargo 切分与标签成熟度校验
@@ -116,12 +143,71 @@ src/qw/
 
 ---
 
-## 3. 跨阶段数据约定
+## 3. 模块 1：多源数据底座与 Qlib 导出（`data/`）
 
-- **标识与单位**：`instrument_id` 使用 `{EXCHANGE}:{CODE}`，日期按交易所本地交易日解释；价格、成交额与市值以元计，成交量以股计，换手率以小数表示。
-- **样本、候选与持仓**：研究样本覆盖当时在市的证券，包括之后退市的标的；决策候选只按当时可见的交易状态筛选。持仓调出候选池后仍须估值并按规则退出，不能直接清零。
-- **研究时点与交易价格**：用经质检的 PIT 快照训练，并按 `label_available_time` 校验标签成熟度。退市或长期停牌按终值政策处理，不把不可用的标签填零或静默删除。回测撮合与实盘账本使用未复权原价和真实公司行动；价格与财报口径见 [ADR-0003](adr.md#adr-0003) 和 [ADR-0006](adr.md#adr-0006)。
-- **缺失交易状态**：回测可按生效规则推导缺失的涨跌停价，并将无有效日 bar 的证券视为不可交易；这些推断不能代替实盘权威行情。
+### 3.1 统一标识、单位与原始/规范分离
+
+| 逻辑字段 | 规范格式与单位 | Tushare 转换 | AKShare 转换 |
+|---|---|---|---|
+| `instrument_id` | `{EXCHANGE}:{CODE}`（如 `XSHG:600000`） | `.SH→XSHG`、`.SZ→XSHE`、`.BJ→XBSE` | 交易所前缀规则映射 |
+| `trade_date` | `YYYY-MM-DD`（交易所本地交易日） | `YYYYMMDD` 解析 | 日期解析 |
+| `open/high/low/close` | **未复权原价**，CNY（Decimal/float64） | `daily` 原价（元） | 未复权 `adjust=""`（元） |
+| `volume_shares` | **股**（`int64`） | `daily.vol × 100`（原单位：手） | 按接口显式换算为股 |
+| `turnover_cny` | **元**（CNY） | `daily.amount × 1000`（原单位：千元） | 原单位元 |
+| `adj_factor` | 无量纲乘数（float64） | `adj_factor.adj_factor` | 不与 Tushare 混拼 |
+| `circ_mv_cny` / `total_mv_cny` | **元**（CNY） | `daily_basic.circ_mv × 10,000`（万元） | 统一为元 |
+| `turnover_rate` | **小数**（`0.05` 表示 5%） | `daily_basic.turnover_rate ÷ 100` | 统一为小数 |
+
+### 3.2 Tushare 2,000 积分 + AKShare 多源分工与合并规则
+
+> 说明：QMT 行情采集已移除（见 ADR-0003 Amendment）；QMT 仅保留 Phase 4 目标文件实盘跟随设计（ADR-0005）。
+
+1. **权限探针先行（`qw data probe`）**：实测计划使用的全部 Tushare/AKShare 接口可用性，输出 `config/capabilities.yaml`，标明每个数据源的 `verified / denied / rate_limit`。
+2. **Tushare 2,000 积分按 `trade_date` 批量拉取（历史全量研究主库）**：`daily`、`adj_factor`、`daily_basic`、`stk_limit`、`suspend_d` 一律按交易日维度批量拉取（1 天 1 次请求覆盖全市场 ~5,000 股，10 年历史仅 ~2,430 次请求；支持断点续传与限流退避；之后每日盘后增量只需 ~5 次请求）。
+3. **AKShare（免费补充、盘后快照校验与模拟盘实时行情源）**：
+   - 补充 Tushare 2,000 积分受限接口的缺口（如行业分类，显式标记 `industry_pit_quality: current_snapshot_approx`）；
+   - 作为 `daily_verify` 默认源提供 1 次全市场盘后批量快照请求，用于 Layer 2 收盘价/成交额轻对账；
+   - 作为模拟盘实时价格与异常标的复核源。**能力边界**：AKShare **不提供权威的盘前涨跌停价或停牌状态**；在接入独立权威数据源前，盘前涨跌停/停牌校验必须处于降级/人工确认模式，不得将其当作交易所权威状态。
+4. **数据集分工与兜底合并**：
+   - `raw/{provider}/{dataset}/` 按来源严格隔离存档，互不覆盖。
+   - 通过 `config/sources.yaml` 为每个数据集声明 `primary`、`fallback`、`daily_verify` 与 `missing_policy`：
+     - 历史研究主库（Tushare）：`trade_cal`、`stock_basic(L/D/P 全量含退市)`、`namechange(重建历史 ST 区间)`、`daily`、`adj_factor`、`dividend`、`daily_basic`、`stk_limit`、`suspend_d`、`index_daily`、`index_weight`；
+     - 免费补充与校验源（AKShare）：`trade_cal`/`daily`/`dividend`/`index_daily`/`industry_map` 的缺行兜底，盘后 `daily_verify` 快照对账与模拟盘实时行情；
+     - `stk_limit` 与 `suspend` 以 Tushare 为主源、`fallback: []`（当前无权威备源），保留 `missing_policy: derive_in_backtest` / `infer_missing_bar`；同步被 skip 或显式失败的断点在 Layer 1 质检中以 warning 可见。
+   - **同表兜底合并**：主源当日缺行或故障时，仅用备源填充缺失的 `(instrument_id, trade_date)` 行，每行保留 `source` 标记并写降级日志；**绝不静默覆盖主源已有记录**。
+   - **复权因子禁混铁律**：同一只标的的 `adj_factor` 全历史必须来自单一数据源（默认 Tushare），严禁将 AKShare 的复权因子与 Tushare 拼接。
+
+### 3.3 原价与本地 PIT 复权（`data/adjust.py`）
+
+- 采集层**禁止**将供应商 `qfq`/`hfq` 价格作为主表入库。
+- 信号与 Qlib 导出使用本地算出的 **PIT 后复权全收益序列**：在决策日 `T`，仅用 `trade_date <= T` 已公布的 `adj_factor` 计算 `P_tr(t) = P_raw(t) × adj_factor(t)`（乘数复权保证历史上 `P_tr` 不因未来分红改写，无前视泄漏）。
+- 回测撮合与实盘记账全程使用 `P_raw` + `dividend` 表（记录股权登记日、除权除息日、派息到账日、每股现金股息 `cash_div`、送转比例 `bonus_ratio`）。
+- 持有期开盘到开盘研究标签（`h >= 1` 个交易日）：
+  $$y_{i,t,h} = \frac{P^{TR}_{i,t+1+h,\text{open}}}{P^{TR}_{i,t+1,\text{open}}} - 1$$
+  每条标签显式附带 `entry_date`、`exit_date` 与 `label_available_time`（读取 `quality_log.parquet` 的 `available_at`：当日增量取实测质检通过时间 `observed`，历史补拉取保守盘后时间 `exit_date 16:30+08:00` 标 `estimated`）。持有期内退市或长期停牌按终值政策给出确定值或标记 `unavailable`，严禁填 0 或直接删除亏损样本。
+
+### 3.4 三层实用数据质检（`data/quality.py`）
+
+1. **Layer 1：每日全市场 DuckDB 硬质检（秒级，阻断发布）**
+   - 价格序：`high >= max(open, close) >= min(open, close) >= low > 0`；
+   - **反单位错乱校验**：有成交时，成交均价 `turnover_cny / volume_shares` 必须落在 `[low * 0.99, high * 1.01]`（立即抓出手/股、千元/元换算错误）；
+   - 覆盖完整度：对照交易日历检查缺失交易日与当日股票数骤降（如较前 5 日均值跌超 5% 阻断）；
+   - 除权自洽：除权日 `adj_factor[t] / adj_factor[t-1]` 与 `dividend` 分红送转理论乘数一致性校验。
+2. **Layer 2：每日盘后轻量双源对账（默认 `daily_verify: [akshare]`）**
+   - 收盘后按配置的 `daily_verify` 顺序尝试来源（默认 **AKShare 1 次全市场批量快照请求**），核对 Tushare 当日 `daily`：未复权 `close` 绝对容差 `<= 0.01 CNY`，`turnover_cny` 相对容差 `<= 0.1%`（或 `<= 1,000 CNY` 以兼容 Tushare 千元取整）。`SOURCE_UNSUPPORTED` / `SOURCE_DATA_NOT_READY` 等源级不可用可回退下一源，`DATA_QUALITY_BLOCKER` 绝不静默回退。异常行输出差异表并告警。
+3. **Layer 3：按需精准复核**
+   - 历史回填或发现异常跳变（如单日复权收益 `|r| > 25%` 且非新股/北交所）时，仅对异常标的调用备源复核；复权因子核对比较基期无关的**相邻日比值** `adj[t] / adj[t-1]`。
+
+### 3.5 历史 PIT 股票池（`data/universe.py`）
+
+清晰区分三类集合：
+- **研究样本**：`T` 日已上市且未退市的全部股票（含未来会退市的股票，消除幸存者偏差）；
+- **决策候选**：在 `T` 日按当时已知状态过滤——排除由 `namechange` 重建的当时 `ST`/`*ST`、上市不足 `N` 个交易日（如 250 日或可配置）、停牌（`suspend_d` 或当日无成交）、过去 20 日均成交额（ADV）低于阈值；
+- **账户现有持仓**：即使已调出候选池（如突遇 ST 或停牌），仍保留在账户中估值并受规则管理退出。
+
+### 3.6 Qlib 单向导出（`data/qlib_export.py`）
+
+`qw data export-qlib --output <qlib_dir>` 将质检通过的本地 DuckDB 数据按 Qlib 目录结构导出（交易日历、历史股票池成分、后复权 OHLCV 与 `factor`、市值/换手等辅助字段），供独立 Qlib 环境直接 `qlib.init(provider_uri=<qlib_dir>)` 使用。
 
 ---
 
@@ -253,7 +339,7 @@ cash_buffer_weight: 0.02
 content_sha256: "<canonical payload sha256>"
 ```
 
-- **原子文件交换**：目标包与券商快照复用 `qw.core.atomic_package` 的 `.fin` 契约（见 [ADR-0005](adr.md#adr-0005)）；读端只受理就绪且完整性校验通过的文件。
+- **原子文件交换**：先写同目录隐藏临时文件 → `flush()` + `os.fsync()` → `os.replace()` 原子改名 → 再原子写同名 `.fin` 标志文件；读端仅在 `.fin` 就绪后读取。该 `.fin` 契约（`FinMarker` Schema、sha256、`verify_fin_and_read_bytes`、原子写出）由中性核心 `qw.core.atomic_package` 统一提供。
 - **QMT 内置策略薄脚本**：零第三方依赖，仅用 QMT 内置 Python 标准库 + `passorder`、`get_trade_detail_data`、`run_time` 定时器（主线程定时扫描 `.fin`、拒绝重复/过期 `package_id`、先卖后买、定时导出全量 `account/orders/fills` 快照与心跳），**不安装、不依赖 `xtquant`**。
 - **PTrade 薄脚本**：遵守平台库白名单，在 `before_trading_start` 校验并加载目标包，`handle_data` 先卖后买，`after_trading_end` 导出委托/成交/持仓快照。
 
@@ -261,7 +347,7 @@ content_sha256: "<canonical payload sha256>"
 
 ```text
 [T 日 15:40 盘后]  qw live prepare
-  ├─ 更新当日行情，确认 Layer 1 硬质检及 Layer 2 盘后对账
+  ├─ 拉取当日 Tushare 数据 → Layer1 硬质检 + Layer2 AKShare 快照对账
   ├─ 加载当日 signals.parquet → 结合当前真实持仓生成 TargetPortfolio 与预估调仓单
   └─ 推送调仓预览到微信/钉钉/飞书（含调出/调入明细、预计费用、跳过的高价/停牌股、任何警告）
 
@@ -292,10 +378,11 @@ content_sha256: "<canonical payload sha256>"
 | 可选 extras | `[sources]`(`tushare`,`akshare`)、`[research]`(`statsmodels`,`scikit-learn`,`lightgbm`)、`[optimize]`(`cvxpy`,`clarabel`,`osqp`)、`[dev]`(`pytest`,`ruff`,`mypy`) | 按需安装，离线测试零外网依赖 |
 | 存储 | Parquet + DuckDB（行情/因子/信号）；SQLite WAL（实盘状态/账本/防重） | 单机零运维 |
 
-### 8.2 后续阶段落地顺序（详见 `docs/plans/`）
+### 8.2 四阶段落地顺序（详见 `docs/plans/`）
 
 | 阶段 | 文档 | 核心交付 | 验收标准 |
 |---|---|---|---|
+| **Phase 1** | [`p1-data-and-qlib-bridge.md`](plans/p1-data-and-qlib-bridge.md) | 工程初始化、`core/`、`data/`（Tushare 2,000 积分探针与按日拉取、AKShare 适配、Parquet/DuckDB、三层质检、PIT 股票池、本地复权、`export-qlib`） | 离线 Fixture 测试全绿；真实 2,000 积分探针跑通并成功导出 Qlib 目录 |
 | **Phase 2** | [`p2-research-validation-and-portfolio.md`](plans/p2-research-validation-and-portfolio.md) | `research/`（`signals.parquet` 契约、Purged-CV、HAC、5 元最低佣金敏感性、Qlib 模板）+ `portfolio/`（可交易 Top-K、可选 CVXPY、`position_diff`） | 独立校验多日标签泄漏拦截、HAC 数值、20 万资金整手可买性与停牌锁仓 |
 | **Phase 3** | [`p3-native-backtest-and-ledger.md`](plans/p3-native-backtest-and-ledger.md) | `backtest/`（版本化 A 股规则库、5 元最低佣金成本模型、未复权事件账本、无前视日 bar 撮合器、原生日频回测引擎、Qlib 双轨差异归因） | 5 场景黄金算例精确到 `0.01 CNY`、未来扰动零漂移、无摩擦曲线与 Qlib 对齐 |
 | **Phase 4** | [`p4-paper-and-live-execution.md`](plans/p4-paper-and-live-execution.md) | `live/`（SQLite 防重与 Kill Switch、盘前风控、模拟盘偏差日报、统一 `TargetFilePackage`、QMT 内置 / PTrade 薄脚本与适配器、盘后对账与告警） | 脱敏录像演练（超时查单、重复/过期包拒单、重复成交去重、账实不平 Kill Switch）全通过；小资金实盘对账一致 |
