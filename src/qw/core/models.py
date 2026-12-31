@@ -196,6 +196,7 @@ class QualityCheckItem(BaseModel):
     message: str
     affected_count: int = 0
     sample_uri: str | None = None
+    details: dict[str, int | float] | None = None
 
 
 class _QualitySummaryBase(BaseModel):
@@ -213,6 +214,7 @@ class _QualitySummaryBase(BaseModel):
 class QualityReport(_QualitySummaryBase):
     checks: list[QualityCheckItem]
     report_uri: str | None = None
+    verified: bool = True
 
 
 class QualityLogRecord(_QualitySummaryBase):
