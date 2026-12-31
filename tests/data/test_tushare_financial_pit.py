@@ -36,7 +36,7 @@ from qw.core.models import RunMeta
 from qw.data.cli import EXIT_BLOCKED, EXIT_OK
 from qw.data.sources._common import FINANCIAL_PIT_COLS
 from qw.data.sources.akshare import AKShareSource
-from qw.data.sources.tushare import TushareSource
+from qw.data.sources.tushare import FINANCIAL_PIT_FIELD_MAPPINGS, TushareSource
 from qw.data.store import DataStore
 from qw.data.sync import sync, update
 
@@ -241,6 +241,62 @@ class FakeFinancialTushareClient:
     def index_member_all(self, **kwargs: Any) -> pd.DataFrame:
         self._record_and_check("index_member_all", kwargs)
         return pd.DataFrame()
+
+
+@pytest.mark.parametrize("vip", [False, True])
+def test_financial_requests_explicit_fields_and_persists_both_revision_flags(
+    vip: bool, tmp_path: Path
+) -> None:
+    class ExplicitUpdateFlagClient(FakeFinancialTushareClient):
+        def _financial_rows(self, endpoint: str, kwargs: dict[str, Any]) -> pd.DataFrame:
+            frame = super()._financial_rows(endpoint, kwargs)
+            if "update_flag" not in kwargs.get("fields", "").split(","):
+                return frame.drop(columns=["update_flag"], errors="ignore")
+            return frame
+
+    original = {
+        "ts_code": "600000.SH",
+        "end_date": "20240331",
+        "ann_date": "20240425",
+        "update_flag": 0,
+        "roe_waa": 10.0,
+    }
+    client = ExplicitUpdateFlagClient(
+        data={"fina_indicator": [original, dict(original, update_flag=1, roe_waa=12.0)]}
+    )
+    source = TushareSource(client=client, financial_batch_mode="vip" if vip else "by_symbol")
+    period_end = date(2024, 3, 31)
+    if vip:
+        rows = source.fetch_financial_pit_by_period(period_end)
+    else:
+        rows = source.fetch_financial_pit_by_symbol("XSHG:600000")
+
+    suffix = "_vip" if vip else ""
+    assert {endpoint for endpoint, _ in client.calls} == {
+        f"{statement}{suffix}" for statement in _FINANCIAL_ENDPOINT_ALLOWED_KWARGS
+    }
+    for endpoint, kwargs in client.calls:
+        statement = endpoint.removesuffix("_vip")
+        requested = kwargs["fields"].split(",")
+        expected = {"ts_code", "ann_date", "end_date", "update_flag"} | {
+            mapping.source_field
+            for mapping in FINANCIAL_PIT_FIELD_MAPPINGS
+            if mapping.statement == statement
+        }
+        if statement != "fina_indicator":
+            expected.update(("f_ann_date", "report_type"))
+        assert set(requested) == expected
+        assert len(requested) == len(expected)
+
+    store = DataStore(tmp_path / "store")
+    store.write_canonical("financial_pit", rows, source="tushare")
+    stored = store.read_canonical("financial_pit").sort_values("update_flag")
+    assert stored["instrument_id"].tolist() == ["XSHG:600000"] * 2
+    assert stored["report_period_end"].tolist() == [period_end] * 2
+    assert stored["ann_date"].tolist() == [date(2024, 4, 25)] * 2
+    assert stored["field"].tolist() == ["roe_wa"] * 2
+    assert stored["update_flag"].tolist() == [0, 1]
+    assert stored["value"].tolist() == pytest.approx([0.10, 0.12])
 
 
 def _row(

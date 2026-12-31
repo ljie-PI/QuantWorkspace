@@ -251,6 +251,26 @@ _FINANCIAL_MAPPINGS_BY_STATEMENT: dict[str, tuple[FinancialFieldMapping, ...]] =
     for stmt in _FINANCIAL_STATEMENTS
 }
 
+_FINANCIAL_FIELDS_BY_STATEMENT: dict[str, str] = {
+    capability.statement: ",".join(
+        (
+            "ts_code",
+            "ann_date",
+            *(
+                ("f_ann_date", "end_date", "report_type")
+                if capability.supports_report_type
+                else ("end_date",)
+            ),
+            "update_flag",
+            *(
+                mapping.source_field
+                for mapping in _FINANCIAL_MAPPINGS_BY_STATEMENT[capability.statement]
+            ),
+        )
+    )
+    for capability in FINANCIAL_STATEMENT_CAPABILITIES
+}
+
 
 def _to_tushare_code(instrument_id: str) -> str:
     canonical = normalize_instrument_id(instrument_id)
@@ -1485,6 +1505,7 @@ class TushareSource:
             endpoint,
             page_size=_FINANCIAL_PAGE_SIZE,
             required_columns=("ts_code", "end_date"),
+            fields=_FINANCIAL_FIELDS_BY_STATEMENT[capability.statement],
             **kwargs,
         )
         if raw.empty:
