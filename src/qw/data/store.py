@@ -1543,12 +1543,51 @@ class DataStore:
                 for fld in spec.schema
             )
             cols_sql = ", ".join(spec.columns)
+            required = ", ".join(f"'{col}'" for col in spec.columns if col != "suspend_timing")
+            schema_order = (
+                "PARTITION BY file_name ORDER BY column_id "
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING"
+            )
             con.execute(
-                f"CREATE OR REPLACE VIEW {spec.name} AS "
-                f"SELECT {cols_sql} FROM ("
-                f"SELECT {typed_cols} WHERE FALSE UNION ALL BY NAME "
-                f"SELECT * FROM read_parquet('{glob_expr}', "
-                f"hive_partitioning=false, union_by_name=true))"
+                f"""
+                CREATE OR REPLACE VIEW {spec.name} AS
+                -- Materialize the zero-or-error offset even if a filter prunes all data rows.
+                WITH schema_guard AS MATERIALIZED (
+                    SELECT COALESCE((
+                        SELECT error('canonical suspend Parquet ' || file_name ||
+                            ' missing required column(s): ' || array_to_string(missing, ', ')
+                        )::BIGINT
+                        FROM (
+                            SELECT file_name, list_filter([{required}], lambda col:
+                                NOT list_contains(COALESCE(list(name) FILTER (
+                                    WHERE column_id > 0 AND
+                                        (previous_min IS NULL OR balance < previous_min)
+                                ), []), col)
+                            ) AS missing
+                            FROM (
+                                -- New lows in the preorder child balance start root columns.
+                                SELECT *, min(balance) OVER ({schema_order}) AS previous_min
+                                FROM (
+                                    SELECT file_name, name, column_id,
+                                        sum(COALESCE(num_children, 0) - 1)
+                                            OVER ({schema_order}) AS balance
+                                    FROM parquet_schema('{glob_expr}')
+                                )
+                            )
+                            GROUP BY file_name
+                        )
+                        WHERE len(missing) > 0
+                        LIMIT 1
+                    ), 0) AS row_offset
+                )
+                SELECT {cols_sql} FROM (
+                    SELECT {typed_cols} WHERE FALSE
+                    UNION ALL BY NAME
+                    SELECT * FROM read_parquet('{glob_expr}',
+                        hive_partitioning=false, union_by_name=true)
+                )
+                OFFSET (SELECT row_offset FROM schema_guard)
+                """
             )
             return
 

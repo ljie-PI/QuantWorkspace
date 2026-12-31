@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+import duckdb
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -444,6 +445,59 @@ class TestDuckDBViewsAndCheckpoints:
         refreshed = store.query(select)
         rows = list(zip(refreshed["trade_date"].dt.date, refreshed["suspend_timing"], strict=True))
         assert rows == expected
+
+    @pytest.mark.parametrize(
+        ("missing", "nested"),
+        [
+            ("trade_date", False),
+            ("instrument_id", False),
+            ("suspend_type", False),
+            ("source", False),
+            pytest.param("instrument_id", True, id="nested-instrument_id"),
+        ],
+    )
+    @pytest.mark.parametrize("empty", [False, True], ids=["rows", "no-row-groups"])
+    def test_suspend_view_rejects_missing_required_column(
+        self, tmp_path: Path, missing: str, nested: bool, empty: bool
+    ) -> None:
+        _publish_suspend_partition(tmp_path, date(2024, 12, 31))
+        store = DataStore(tmp_path)
+        path = _publish_suspend_partition(tmp_path, date(2025, 1, 2), "14:00-14:30")
+        malformed = pq.ParquetFile(path).read().drop([missing])
+        if nested:
+            malformed = malformed.append_column(
+                "meta", pa.array([{"instrument_id": "XSHG:600000"}])
+            )
+        if empty:
+            with pq.ParquetWriter(path, malformed.schema):
+                pass
+        else:
+            pq.write_table(malformed, path)
+
+        with store.duckdb_connection() as con:
+            for sql in (
+                "SELECT * FROM suspend",
+                "SELECT * FROM suspend WHERE instrument_id = 'XSHG:600000'",
+                "SELECT * FROM suspend WHERE instrument_id = 'XSHE:000001'",
+                "SELECT count(*) FROM suspend WHERE instrument_id = 'XSHE:000001'",
+            ):
+                with pytest.raises(duckdb.Error, match="missing required column") as exc:
+                    con.execute(sql).fetchall()
+                assert missing in str(exc.value)
+                assert str(path) in str(exc.value)
+
+    def test_suspend_view_accepts_present_required_column_with_null_value(
+        self, tmp_path: Path
+    ) -> None:
+        day = date(2025, 1, 2)
+        path = _publish_suspend_partition(tmp_path, day)
+        table = pq.ParquetFile(path).read().set_column(
+            3, "source", pa.array([None], type=pa.string())
+        )
+        pq.write_table(table, path)
+
+        with DataStore(tmp_path).duckdb_connection() as con:
+            assert con.execute("SELECT trade_date, source FROM suspend").fetchall() == [(day, None)]
 
     def test_sync_checkpoints_upsert_query_and_clear(self, tmp_path: Path) -> None:
         store = DataStore(tmp_path)
